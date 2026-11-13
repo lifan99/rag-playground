@@ -1,0 +1,126 @@
+"""HTTP success contracts; storage dictionaries remain independent of Pydantic.
+
+Use a distinct detail model so summary responses omit ``text`` while detail
+responses always include it, including JSON null for unparsed documents.
+"""
+from typing import Literal
+
+from pydantic import BaseModel
+
+from .contracts import Outcome
+
+
+class DocumentSummary(BaseModel):
+    original_filename: str
+    byte_size: int
+    page_count: int | None
+    text_length: int | None
+
+
+class DocumentMetadata(BaseModel):
+    source_path: str
+    total_pages: int
+    title: str | None
+    author: str | None
+
+
+class DocumentProvenance(BaseModel):
+    source_url: str | None
+    document_version: str | None
+
+
+class DocumentError(BaseModel):
+    code: str
+    message: str
+
+
+class DocumentResponse(BaseModel):
+    document_id: str
+    status: Literal["received", "parsed", "failed"]
+    summary: DocumentSummary
+    metadata: DocumentMetadata | None
+    provenance: DocumentProvenance
+    error: DocumentError | None
+    index_status: Literal["not_indexed", "indexing", "ready", "failed"]
+    index_error: str | None
+    queryable: bool
+    created_at: str
+    updated_at: str
+
+
+class DocumentDetailResponse(DocumentResponse):
+    text: str | None
+
+
+class DocumentListResponse(BaseModel):
+    items: list[DocumentResponse]
+    total: int
+    limit: int
+    offset: int
+
+
+class PageResponse(BaseModel):
+    document_id: str
+    page_number: int
+    text: str
+    document: DocumentResponse
+
+
+class Citation(BaseModel):
+    citation_id: int
+    document_id: str
+    document_title: str
+    page_number: int
+    section: str | None
+    document_version: str | None
+    source_url: str | None
+    quote: str
+
+
+class SearchResponse(BaseModel):
+    outcome: Outcome
+    answer: str
+    follow_up_questions: list[str]
+    citations: list[Citation]
+
+
+class AskResponse(SearchResponse):
+    generation: dict
+
+
+class ComparisonCell(BaseModel):
+    text: str
+    citation_ids: list[int]
+
+
+class ComparisonRow(BaseModel):
+    topic: str
+    a: ComparisonCell
+    b: ComparisonCell
+    difference: ComparisonCell
+
+
+class ComparisonCitation(Citation):
+    side: Literal['a', 'b']
+
+
+class CompareResponse(BaseModel):
+    outcome: Literal['compared', 'insufficient_evidence']
+    document_ids: list[str]
+    notice: str
+    rows: list[ComparisonRow]
+    citations: list[ComparisonCitation]
+    generation: dict
+
+
+class DeletionResponse(BaseModel):
+    document_id: str
+    status: Literal["deleted"]
+    already_deleted: bool
+
+
+class DeletionStateResponse(BaseModel):
+    document_id: str
+    state: Literal["pending", "complete"]
+    created_at: str
+    updated_at: str

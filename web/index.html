@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>知援 · 文档问答</title>
+  <link rel="stylesheet" href="/assets/styles.css">
+</head>
+<body data-view="ask">
+  <a class="skip-link" href="#main">跳到主要内容</a>
+  <div class="app-shell">
+    <aside class="sidebar" id="sidebar" aria-label="问答导航与历史">
+      <a class="brand" href="#ask" aria-label="知援文档问答"><span class="brand-symbol" aria-hidden="true">知</span><span>知援<small>本地文档问答</small></span></a>
+      <button type="button" class="new-question" id="newQuestion"><span aria-hidden="true">＋</span>新建问答</button>
+      <nav class="main-nav" aria-label="主导航">
+        <a href="#ask" data-view="ask" class="active" aria-current="page"><span data-icon="search"></span>问答</a>
+        <a href="#manage" data-view="manage"><span data-icon="settings"></span>管理</a>
+      </nav>
+      <div class="history-area">
+        <p class="history-hint" id="historyHint">对话保存在本机；追问发送最近最多 4 轮有效背景</p>
+        <section class="history-panel" id="historyPanel" aria-label="最近提问"></section>
+      </div>
+      <div class="sidebar-bottom">
+        <div class="runtime"><span class="status-dot" aria-hidden="true"></span><span id="runtimeLabel">正在连接本地服务…</span></div>
+        <p id="runtimeDescription">正在确认可用功能</p>
+        <button type="button" class="text-button help-button" id="helpBtn"><span data-icon="help"></span>使用说明</button>
+      </div>
+    </aside>
+    <button type="button" class="menu-backdrop" id="menuBackdrop" aria-label="关闭导航" hidden></button>
+    <div class="workspace">
+      <header class="topbar">
+        <button type="button" class="icon-button mobile-menu" id="menuBtn" aria-label="打开导航与历史" aria-controls="sidebar" aria-expanded="false"><span data-icon="menu"></span></button>
+        <div class="breadcrumb"><span>知援</span><span aria-hidden="true">/</span><strong id="breadcrumbCurrent">问答</strong></div>
+        <span class="local-label">本地单用户演示</span>
+      </header>
+      <main id="main" tabindex="-1">
+        <div id="connectionBanner" class="connection-banner" role="alert">前端模块尚未加载。请通过本地服务打开页面；若已使用服务地址，请检查界面资源是否完整。<a href="http://127.0.0.1:8765/#ask">打开本地问答 ↗</a></div>
+        <header class="page-heading"><h1 id="pageTitle">从文档中找到答案</h1><p id="pageSubtitle">描述你的问题，再用来源引用核对结果。</p></header>
+
+        <section id="askView" aria-label="文档问答">
+          <div class="chat-toolbar" id="chatToolbar"><p id="chatStatus">新对话 · 不会自动调用模型</p><button type="button" id="deleteConversation" class="text-button" hidden>删除对话</button></div>
+          <section id="chatTranscript" class="chat-transcript" data-chat="enabled" aria-label="对话记录"></section>
+          <div id="questionGrid" class="question-grid">
+            <div class="question-card">
+              <div class="question-card-heading"><label for="questionInput">你的问题</label><span class="mode-badge" id="modeNote">正在确认服务</span></div>
+              <form id="askForm">
+                <textarea id="questionInput" maxlength="1000" placeholder="描述问题，或继续追问…" rows="2" aria-describedby="questionNotice"></textarea>
+                <details class="query-options" id="queryOptions"><summary>文档范围</summary><label for="askScope">在这些资料中查找</label><select id="askScope"><option value="all">全部可检索文档</option></select></details>
+                <div class="compare-options" id="compareOptions" hidden>
+                  <div class="compare-selectors"><label for="compareA">PDF A<select id="compareA"><option value="">选择已就绪的 PDF</option></select></label><label for="compareB">PDF B<select id="compareB"><option value="">选择另一篇已就绪的 PDF</option></select></label></div>
+                  <p class="field-help">选择两篇不同的已就绪 PDF，在问题框描述要比较的内容。按提问分别检索证据后生成对比，不是全文逐页差异检查；未找到依据不代表文档中不存在相关内容。</p>
+                  <p id="compareAvailability" class="field-help" role="status"></p>
+                </div>
+                  <details class="query-options" id="strategyOptions"><summary>回答方式</summary>
+                    <label for="generationStrategy">生成回答时使用</label><select id="generationStrategy">
+                      <option value="fixed">固定 RAG（基线，1 次模型请求）</option>
+                      <option value="tools">只读工具调用（最多 2 次模型请求 / 1 次工具）</option>
+                      <option value="agent">有限 Agent（最多 3 次模型请求 / 3 次工具）</option>
+                    </select><p class="field-help">工具只检索文档和读取原文页，总时限最多 60 秒。请选择支持原生工具调用的 OpenAI 兼容模型并关闭思考模式；不同服务的真实兼容性需分别验证。未指定单篇文档时，工具范围限定为首次检索命中的文档。</p>
+                  </details>
+                  <div class="composer-footer">
+                  <label class="mode-select"><span class="sr-only">结果类型</span><select id="answerMode" aria-label="结果类型"><option value="search">原文证据</option><option value="ask" disabled>生成回答</option><option value="compare">PDF 对比</option></select></label>
+                  <span class="keyboard-hint">Ctrl / ⌘ + Enter</span>
+                  <button class="ask-button" type="submit"><span id="askAction">查找证据</span><span data-icon="arrow-right"></span></button>
+                </div>
+              </form>
+              <div class="question-feedback"><p id="questionNotice" role="status">模型未配置时可检索原文证据，不生成回答。</p><button type="button" id="stopQuestion" class="secondary-button" hidden>停止等待</button></div>
+            </div>
+          </div>
+          <p class="trust-note">生成对话保存在本机，刷新或重启后可恢复。发送时携带最近最多 4 轮有效背景；引用每轮重新取得。Key 仅在临时会话内保存。原文检索仍是独立查询。</p>
+          <section class="answer-panel" id="answerPanel" aria-live="polite" aria-label="本次结果" hidden></section>
+        </section>
+
+        <section id="manageView" aria-label="文档与模型管理" hidden>
+          <p id="operationNote" class="operation-note" role="status"></p>
+          <div id="contentGrid">
+            <section class="documents-panel" aria-labelledby="documentTitle">
+              <div class="section-heading"><div><h2 id="documentTitle">知识库 <span id="documentTotal" class="count-badge">—</span></h2><p id="documentSubtitle">正在读取文档状态…</p></div><button type="button" class="primary-button" id="importBtn"><span data-icon="upload"></span>上传 PDF</button></div>
+              <div class="document-tools"><div class="category-tabs" id="categoryTabs" aria-label="文档状态"></div><button type="button" class="text-button" id="sortBtn" title="刷新文档与索引状态"><span id="sortLabel">刷新</span></button></div>
+              <label class="document-search" id="docSearchWrap"><span data-icon="search"></span><input id="docSearch" type="search" placeholder="筛选当前页文档…" aria-label="筛选当前页文档"></label>
+              <div id="documentList"></div>
+              <div class="list-footer"><span id="listCount"></span><span id="pager" class="page-controls"></span></div>
+            </section>
+          </div>
+
+          <section id="indexJobsPanel" class="settings-panel" aria-labelledby="indexJobsTitle" hidden>
+            <div class="section-heading"><div><h2 id="indexJobsTitle">索引任务</h2><p id="indexJobsDescription">任务接受后可关闭页面。仅取消尚未执行的索引任务，原 PDF 会保留。</p></div><button type="button" class="text-button" id="refreshIndexJobs">刷新任务与回执</button></div>
+            <p id="indexJobsStatus" class="index-jobs-status" role="status"></p>
+            <p id="indexJobsStorage" class="index-jobs-status state-error" role="status"></p>
+            <div id="uploadRequestsPanel" hidden><h3>上传回执</h3><div id="uploadRequestsList" class="index-jobs-list"></div></div>
+            <div id="indexJobsList" class="index-jobs-list"></div>
+            <p class="index-jobs-note">分别显示最近 100 条及本页跟踪的上传回执、索引任务。进行中或尚未确认的记录共用每 5 秒一次、最多 60 次的刷新；页面隐藏时暂停。刷新只查询，不会重新上传、投递或重试。浏览器仅保存请求 UUID。</p>
+          </section>
+
+          <section id="modelPanel" class="settings-panel" aria-label="模型设置">
+            <details id="modelDetails">
+              <summary><span>模型与 API 配置</span><small>会话内保存</small></summary>
+              <div class="settings-body">
+                <form id="modelForm" autocomplete="off">
+                  <div class="form-grid">
+                    <label class="field-label" for="modelProvider">模型服务<select class="field-select" id="modelProvider"><option value="openai_compatible_a">兼容服务 A</option><option value="openai_compatible_b">兼容服务 B</option><option value="ollama">本地 Ollama</option><option value="qwen">Qwen · 阿里云百炼</option><option value="kimi">Kimi · 月之暗面</option><option value="deepseek">DeepSeek</option></select></label>
+                    <label class="field-label" for="modelName">模型名称<input class="field-select" id="modelName" maxlength="200" required placeholder="服务提供的 model ID"></label>
+                    <label class="field-label full-width" for="modelEndpoint">服务 base URL<input class="field-select" id="modelEndpoint" type="url" required maxlength="2048" placeholder="https://供应商地址/v1"></label>
+                    <label class="field-label" for="modelKey">API Key<input class="field-select" id="modelKey" type="password" maxlength="4096" autocomplete="off" aria-describedby="modelKeyHint" placeholder="仅本次会话；更换服务或地址需重填"><small id="modelKeyHint">密钥只保存在本次服务会话内存中；保存后输入框会安全清空。</small></label>
+                    <label class="field-label" for="modelContext">上下文窗口 tokens<input id="modelContext" class="field-select" type="number" min="1024" max="1048576" required placeholder="按模型资料核实"></label>
+                  </div>
+                  <p class="field-help" id="modelPresetNote" role="status">选择具名服务可填入初始预设；不会自动保存或调用模型。</p>
+                  <details class="advanced-fields"><summary>输出与协议选项</summary>
+                    <div class="form-grid">
+                      <label class="field-label" for="modelOutput">输出上限 tokens<input id="modelOutput" class="field-select" type="number" min="1" max="8192" value="1024" required></label>
+                      <label class="field-label" for="modelTimeout">请求总时限 秒<input id="modelTimeout" class="field-select" type="number" min="10" max="60" value="60" required></label>
+                      <label class="field-label full-width" for="modelOutputField">输出上限字段<select id="modelOutputField" class="field-select"><option value="max_tokens">max_tokens</option><option value="max_completion_tokens">max_completion_tokens</option></select></label>
+                    </div>
+                    <label class="checkbox-label"><input type="checkbox" id="modelJson" checked>服务支持 JSON 模式（关闭后仍严格校验输出）</label>
+                  </details>
+                  <p class="field-help">保存不发请求。生成时发送本次问题、选中证据及当前对话最近最多 4 轮有效背景，不发送整库；请使用获准外发的资料。缺少用量或价格时，费用显示未知。</p>
+                  <div class="model-actions"><button class="primary-button" type="submit" id="saveModel">保存配置</button><button class="secondary-button" type="button" id="checkModel">验证连接（可能计费）</button><button class="text-button" type="button" id="clearModel">清除配置</button></div>
+                  <div class="model-secondary-actions"><button class="text-button" type="button" id="refreshModel">刷新摘要</button><button class="text-button" type="button" id="loadModelForm">载入当前配置到表单</button></div>
+                </form>
+              </div>
+            </details>
+            <div class="settings-feedback"><p id="modelStatus" role="status">正在读取模型会话…</p><p id="modelFeedback" role="status" aria-live="polite" aria-atomic="true"></p></div>
+          </section>
+
+          <details class="settings-panel" id="retrievalAdvanced">
+            <summary><span>高级设置</span><small>检索方式与索引诊断</small></summary>
+            <div class="settings-body">
+              <div class="retrieval-controls"><label class="field-label" for="retrievalMode">检索方式<select class="field-select" id="retrievalMode"><option value="lexical">词法 · TF / BM25（默认）</option><option value="dense">向量 · 本地 BGE</option><option value="hybrid">混合 · 词法 + 向量</option></select></label><button class="text-button" type="button" id="refreshRetrieval">刷新状态</button></div>
+              <div id="retrievalStatus" class="retrieval-status" role="status" data-state="unknown">正在读取检索状态…</div>
+              <button type="button" id="prepareRetrieval" class="secondary-button">准备向量索引</button>
+              <p class="field-help">只有显式准备才会构建向量；模型配置不触发此操作。词法检索不需要向量索引。</p>
+            </div>
+          </details>
+        </section>
+        <footer class="page-footer">回答以文档为依据，请核对原文与物理页码。</footer>
+      </main>
+    </div>
+  </div>
+
+  <dialog id="articleDialog" class="article-dialog" aria-label="引用原文">
+    <div class="dialog-top"><span><span data-icon="book"></span>原文核对</span><button type="button" class="icon-button" data-close="articleDialog" aria-label="关闭文档"><span data-icon="x"></span></button></div><div id="articleContent"></div>
+  </dialog>
+  <dialog id="importDialog" class="modal" aria-labelledby="importTitle">
+    <div class="modal-header"><h2 id="importTitle">上传 PDF</h2><button type="button" class="icon-button" data-close="importDialog" aria-label="关闭上传"><span data-icon="x"></span></button></div>
+    <p id="importIntro" class="modal-intro">选择文件后自动上传、解析并建立词法索引。已有的全部向量索引会失效，需另行手动重建；开始前可以取消。</p>
+    <p id="importModeNote" class="import-note">上传和解析仍需等待响应。若已启用后台索引，须看到任务已接受后再关闭页面；在上传完成与任务接受之间关闭，可能留下已保存但未索引的 PDF。重新打开后请核对文档与任务状态，不会自动继续提交。</p>
+    <p id="importRequestId" class="import-note" hidden></p><button type="button" class="text-button" id="importNewUpload" hidden>明确改为一次新上传</button>
+    <label class="field-label" for="sourceUrl">来源地址（可选）</label><input class="field-select" id="sourceUrl" type="url" maxlength="2048" placeholder="https://…">
+    <label class="field-label" for="documentVersion">文档版本（可选）</label><input class="field-select" id="documentVersion" maxlength="100" placeholder="未知可留空">
+    <label class="dropzone" id="dropzone"><span class="upload-circle" data-icon="upload"></span><strong>选择 PDF 并上传</strong><span>也可拖到这里 · 每次一个 · 最大 10 MiB</span><input type="file" id="fileInput" accept=".pdf,application/pdf" aria-label="选择一个 PDF 上传"></label>
+    <div id="importFeedback" role="status"></div><p class="import-note">需可提取文字、无需密码的 PDF。原文件保存在本机；原文证据检索不调用外部模型。</p>
+    <div class="modal-actions"><button type="button" class="secondary-button" data-close="importDialog">关闭</button></div>
+  </dialog>
+  <dialog id="infoDialog" class="modal" aria-labelledby="infoTitle"><div class="modal-header"><h2 id="infoTitle"></h2><button type="button" class="icon-button" data-close="infoDialog" aria-label="关闭说明"><span data-icon="x"></span></button></div><div id="infoContent"></div></dialog>
+  <dialog id="deleteDialog" class="modal" aria-labelledby="deleteTitle">
+    <div class="modal-header"><h2 id="deleteTitle">删除文档</h2><button type="button" class="icon-button" id="deleteClose" aria-label="取消删除">×</button></div>
+    <p>删除文档「<strong id="deleteFilename"></strong>」？</p><p class="article-details">文档 UUID：<span id="deleteUuid"></span></p>
+    <p>将移除此文档及其原 PDF、页级正文、检索索引，并清理包含它的本地查询轨迹。混合引用其他文档的轨迹也会整条清理。</p><p>此操作不能在应用内撤销；已下载或导出的副本不会撤回。</p>
+    <div class="modal-actions"><button type="button" class="secondary-button" id="deleteCancel" autofocus>取消</button><button type="button" class="danger-button" id="deleteConfirm">删除文档</button></div>
+  </dialog>
+  <dialog id="prepareDialog" class="modal" aria-labelledby="prepareTitle">
+    <div class="modal-header"><h2 id="prepareTitle">重建向量索引</h2><button type="button" class="icon-button" data-close="prepareDialog" aria-label="取消重建">×</button></div>
+    <p>为当前全部已解析文档重建本地检索索引。不会调用生成模型或发送文档到外部服务。</p>
+    <label class="field-label" for="prepareChunking">切分方式</label><select id="prepareChunking" class="field-select"><option value="fixed900">900 字符 / 重叠 120（默认）</option><option value="token256">256 token / 无重叠</option></select>
+    <p>900/120 块若超出模型输入上限会明确失败，保留原索引。可根据错误改选 token 切分后手动重试。</p><p>重建期间请暂停查询和文档操作。请求断开时结果可能仍在处理，请完成后刷新状态。</p>
+    <div class="modal-actions"><button type="button" class="secondary-button" data-close="prepareDialog">取消</button><button type="button" class="primary-button" id="confirmPreparation">确认重建</button></div>
+  </dialog>
+  <div class="toast" id="toast" role="status" hidden></div>
+  <script type="module" src="/assets/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,301 @@
+"""Read one index snapshot, rank evidence, return citations. No trace-store dependency."""
+import json
+import re
+from ..config import (MAX_CITATIONS, MAX_QUERY_TERMS, MAX_SEARCH_CANDIDATES, retrieval_spec,
+                      LEXICAL_LITERAL_VERSION, LEXICAL_LITERAL_MAX_LENGTH, LEXICAL_LITERAL_SUFFIXES)
+from ..documents.evidence import candidate_record, decode_profile, fingerprint
+from ..documents.processing import lexical_tokens
+from ..errors import ServiceError
+from ..lifecycle import DocumentBusy
+from .fusion import rrf, select_spans
+from .index import load_vectors, metadata
+from .embedding import validate_vectors
+
+
+_SYMBOLIC_IDENTIFIER = re.compile(r'(?<![A-Za-z0-9_])([A-Za-z_][A-Za-z0-9_]*)([*+#]+)')
+
+
+def _identifier_character(character):
+    return character.isascii() and (character.isalnum() or character == '_')
+
+
+def _literal_boundary(text, start, end):
+    # ASCII identifier boundaries allow Chinese prose beside the literal.
+    # A qualified member or a longer symbolic suffix is not this bare literal.
+    if start and (_identifier_character(text[start - 1]) or text[start - 1] in '.*+#'):
+        return False
+    if end < len(text):
+        if _identifier_character(text[end]) or text[end] in '*+#':
+            return False
+        if text[end] == '.' and end + 1 < len(text) and _identifier_character(text[end + 1]):
+            return False
+    return True
+
+
+def _contains_literal(text, literal):
+    start = text.find(literal)
+    while start != -1:
+        if _literal_boundary(text, start, start + len(literal)):
+            return True
+        start = text.find(literal, start + 1)
+    return False
+
+
+def _literal_policy(question, tokens, lexical):
+    """Query-only eligibility; stored tokenization and FTS candidates stay unchanged."""
+    context = {'version': LEXICAL_LITERAL_VERSION, 'state': 'none', 'literal': None, 'folded_terms': []}
+    matches = list(_SYMBOLIC_IDENTIFIER.finditer(question))
+    if not matches:
+        return context
+    if any(len(match[0]) > LEXICAL_LITERAL_MAX_LENGTH or match[2] not in LEXICAL_LITERAL_SUFFIXES
+           or not _literal_boundary(question, match.start(), match.end()) for match in matches):
+        return {**context, 'state': 'unsupported'}
+    if len({match[0] for match in matches}) != 1:
+        return {**context, 'state': 'multiple'}
+    literal, base = matches[0][0], matches[0][1]
+    remainder, previous = [], 0
+    for match in matches:
+        remainder.extend((question[previous:match.start()], ' '))
+        previous = match.end()
+    remainder.append(question[previous:])
+    remaining_text = ''.join(remainder)
+    # Preserve existing comparison behavior if the bare base was also written.
+    # This is a conservative syntactic check, not natural-language intent detection.
+    if any(_literal_boundary(remaining_text, match.start(), match.end())
+           for match in re.finditer(re.escape(base), remaining_text, flags=re.IGNORECASE)):
+        return {**context, 'state': 'comparison'}
+    folded = sorted(set(lexical_tokens(literal, lexical, query=True)) & set(tokens))
+    if not folded:
+        return {**context, 'state': 'unindexable'}
+    return {**context, 'state': 'active', 'literal': literal, 'folded_terms': folded}
+
+
+def citations(rows):
+    result = []
+    for citation_id, row in enumerate(rows, 1):
+        result.append({
+            'citation_id': citation_id,
+            'document_id': row['document_id'],
+            'document_title': json.loads(row['metadata_json']).get('title') or row['original_filename'],
+            'page_number': row['page_number'],
+            'section': None,
+            'document_version': row['document_version'],
+            'source_url': row['source_url'],
+            'quote': row['text'],
+        })
+    return result
+
+
+def result(rows, *, clarification=False):
+    if clarification:
+        return {'outcome': 'needs_clarification', 'answer': '请补充具体错误码、产品名称或问题现象。',
+                'follow_up_questions': ['遇到的具体错误或异常现象是什么？'], 'citations': []}
+    return {'outcome': 'evidence_found' if rows else 'insufficient_evidence',
+            'answer': '以下为原文证据，未进行模型生成。' if rows else '当前可检索资料中没有足够相关的原文依据。',
+            'follow_up_questions': [], 'citations': citations(rows)}
+
+
+def search(store, question, ids=None, *, mode='lexical', encoder=None, trace=None):
+    if mode not in ('lexical', 'dense', 'hybrid'):
+        raise ValueError('Unknown retrieval mode')
+    try:
+        with store.gate.operation():
+            return _search(store, question, ids, mode, encoder, trace)
+    except DocumentBusy:
+        raise ServiceError(409, 'DOCUMENT_BUSY', '文档删除或索引正在进行，请稍后重试。') from None
+
+
+def _search(store, question, ids, mode, encoder, trace):
+    # 1. 先确认指定文档可查询，再准备查询词或查询向量。
+    if trace is not None:
+        trace.update(status='running', candidates=[])
+    for ident in ids or []:
+        try:
+            document = store.get(ident, include_text=False)
+        except ServiceError as error:
+            error.document_id = None
+            raise
+        if not document['queryable']:
+            raise ServiceError(409, 'DOCUMENT_NOT_QUERYABLE', '指定文档尚未建立可用索引。')
+    if not question.strip():
+        return result([], clarification=True)
+    query_vector, query_token_counts = None, []
+    if mode != 'lexical':
+        if encoder is None:
+            raise ServiceError(503, 'EMBEDDING_NOT_CONFIGURED', '本地向量模型未配置，词法仍可用。')
+        query_vector, query_token_counts = encoder.encode([question], 'query')
+        validate_vectors(query_vector, 1)
+
+    # 2. 原文、词法命中和文档向量取自同一次 SQLite 读事务，避免混用不同快照。
+    with store.connection() as connection:
+        connection.execute('BEGIN')
+        index_info = metadata(connection)
+        source_chunks = [dict(row) for row in connection.execute('''SELECT ch.*, d.original_filename,d.metadata_json,
+            d.source_url,d.document_version,p.text AS page_text,e.document_id AS evidence_document_id,
+            e.identity_version,e.source_sha256,e.parser_spec_json,e.page_manifest_json,e.revision_id,
+            e.chunking_spec_json AS evidence_chunking_spec_json
+            FROM chunks ch JOIN documents d ON d.document_id=ch.document_id
+            JOIN pages p ON p.document_id=ch.document_id AND p.page_number=ch.page_number
+            LEFT JOIN document_evidence e ON e.document_id=ch.document_id
+            WHERE d.status='parsed' AND d.index_status='ready'
+            AND NOT EXISTS(SELECT 1 FROM document_deletions x WHERE x.document_id=d.document_id)
+            ORDER BY ch.chunk_id''')]
+        allowed_document_ids = set(ids) if ids is not None else {row['document_id'] for row in source_chunks}
+        query_terms = lexical_tokens(question, index_info['lexical'], query=True)[:MAX_QUERY_TERMS]
+        lexical_hits = []
+        if mode != 'dense' and query_terms and allowed_document_ids:
+            match = ' OR '.join('"' + token.replace('"','""') + '"' for token in query_terms)
+            placeholders = ','.join('?' for _ in allowed_document_ids)
+            lexical_hits = [(row[0], row[1]) for row in connection.execute(f'''SELECT ch.chunk_id,bm25(chunks_fts)
+                FROM chunks_fts JOIN chunks ch ON ch.chunk_id=chunks_fts.rowid
+                WHERE chunks_fts MATCH ? AND ch.document_id IN ({placeholders})
+                ORDER BY bm25(chunks_fts),ch.chunk_id LIMIT ?''', [match,*sorted(allowed_document_ids),MAX_SEARCH_CANDIDATES])]
+        document_vectors = load_vectors(source_chunks, index_info['embedding'], encoder) if mode != 'lexical' else None
+    config = retrieval_spec(store.chunking, mode=mode, selection=store.selection,
+                            lexical=index_info['lexical'], active_chunking=index_info['chunking'])
+    literal_policy = _literal_policy(question, query_terms, index_info['lexical']) if mode == 'lexical' else None
+    if trace is not None:
+        trace.update(config=config, config_sha256=fingerprint(config), index_id=index_info['index_id'],
+                     snapshot_scope='single_active_index_sql_read_transaction', lexical_mode=index_info['lexical'],
+                     query_terms=query_terms, query_input_tokens=query_token_counts, ready_document_count=len({r['document_id'] for r in source_chunks}),
+                     literal_policy=literal_policy)
+    if mode == 'lexical' and not query_terms:
+        return result([], clarification=True)
+
+    # 3. 先限制向量候选范围再排序，然后为两路候选补齐经过核验的来源信息。
+    chunks_by_id = {row['chunk_id']: row for row in source_chunks}
+    dense_hits = []
+    if document_vectors is not None:
+        allowed_positions = []
+        for position, row in enumerate(source_chunks):
+            if row['document_id'] in allowed_document_ids:
+                allowed_positions.append(position)
+        # 向量矩阵与 source_chunks 逐行对应；保留这个位置映射，不能把局部序号当块 ID。
+        scores = document_vectors[allowed_positions] @ query_vector[0]
+        scored_chunks = []
+        for score_position, row_position in enumerate(allowed_positions):
+            chunk_id = source_chunks[row_position]['chunk_id']
+            scored_chunks.append((chunk_id, float(scores[score_position])))
+        scored_chunks.sort(key=lambda hit: (-hit[1], hit[0]))
+        dense_hits = scored_chunks[:MAX_SEARCH_CANDIDATES]
+    hits_by_branch = {}
+    if mode != 'dense':
+        hits_by_branch['lexical'] = lexical_hits
+    if mode != 'lexical':
+        hits_by_branch['dense'] = dense_hits
+
+    document_profiles = {}
+    branches = {}
+    for branch_name, hits in hits_by_branch.items():
+        verified_candidates = []
+        for rank, (chunk_id, score) in enumerate(hits, 1):
+            row = chunks_by_id[chunk_id]
+            ident = row['document_id']
+            if ident not in document_profiles:
+                profile_input = dict(row)
+                profile_input['chunking_spec_json'] = row['evidence_chunking_spec_json']
+                document_profiles[ident] = decode_profile(profile_input)
+
+            # 两路候选可能引用同一块：在副本上补字段，不修改共享的快照行。
+            candidate_input = dict(row)
+            candidate_input['rank'] = score if branch_name == 'lexical' else None
+            candidate_observation = candidate_record(candidate_input, rank, document_profiles[ident])
+            identity = candidate_observation['identity']
+            if identity['identity_status'] == 'invalid':
+                raise ServiceError(409, 'SOURCE_IDENTITY_INVALID', '来源身份或页内位置不匹配，未返回引文。')
+
+            candidate = dict(row)
+            candidate.update(
+                index_id=index_info['index_id'], revision_id=identity['revision_id'],
+                raw_score=float(score),
+                score_direction='lower' if branch_name == 'lexical' else 'higher',
+                branch=branch_name, branch_rank=rank, observed=candidate_observation,
+            )
+            verified_candidates.append(candidate)
+        branches[branch_name] = verified_candidates
+
+    # 4. 词法模式按重叠词与互补规则选证据；向量/混合模式融合排名后按区间和预算选择。
+    if mode == 'lexical':
+        selected_evidence, observations = select_lexical(branches['lexical'], query_terms, index_info['lexical'], store.selection,
+                                                        literal_policy=literal_policy)
+    else:
+        ranked_candidates = rrf(branches)
+        page_texts = {(r['document_id'],r['page_number']):r['page_text'] for r in source_chunks}
+        selected_evidence, selection_decisions, evidence_tokens = select_spans(ranked_candidates, page_texts, encoder.token_count)
+        decisions_by_chunk = {item['chunk_id']: item for item in selection_decisions}
+        observations = []
+        for row in ranked_candidates:
+            decision = decisions_by_chunk[row['chunk_id']]
+            observation = dict(row['observed'])
+            observation.update(decision)
+            observation['fused_score'] = row['fused_score']
+            observations.append(observation)
+        if trace is not None:
+            branch_traces = {}
+            for branch_name, candidates in branches.items():
+                branch_traces[branch_name] = []
+                for candidate in candidates:
+                    branch_traces[branch_name].append({
+                        'chunk_id': candidate['chunk_id'],
+                        'rank': candidate['branch_rank'],
+                        'raw_score': candidate['raw_score'],
+                    })
+            trace.update(evidence_tokens=evidence_tokens, branch_candidates=branch_traces)
+
+    # 5. 返回前复查删除状态；trace 只记录本次选择，引文仍来自已选原文块。
+    if store.has_deleted_documents({row['document_id'] for row in selected_evidence}):
+        raise ServiceError(409, 'SOURCE_REVOKED', '来源已删除，请重新查询。')
+    if trace is not None:
+        trace['candidates'] = observations
+        snapshot = []
+        selection_fields = {'decision', 'citation_id', 'overlap_terms', 'effective_overlap_terms', 'literal_match'}
+        for observation in observations:
+            snapshot.append({key: value for key, value in observation.items()
+                             if key not in selection_fields})
+        trace['candidate_snapshot_sha256'] = fingerprint(snapshot)
+    return result(selected_evidence)
+
+
+def select_lexical(candidates, tokens, lexical, policy, *, literal_policy=None):
+    """Apply the narrow literal exception, then retain complementary full quotes."""
+    selected, observed = [], []
+    active_literal = literal_policy is not None and literal_policy['state'] == 'active'
+    for candidate in candidates:
+        # 直接补充候选已有的观测对象；达到上限后保留其未评估状态。
+        observation = candidate['observed']
+        observed.append(observation)
+        if len(selected) == MAX_CITATIONS:
+            continue
+        overlap = set(tokens) & set(lexical_tokens(candidate['text'], lexical, query=True))
+        observation['overlap_terms'] = sorted(overlap)
+        literal_match = False
+        if active_literal:
+            literal_match = _contains_literal(candidate['text'], literal_policy['literal'])
+            if not literal_match:
+                overlap.difference_update(literal_policy['folded_terms'])
+            observation.update(literal_match=literal_match, effective_overlap_terms=sorted(overlap))
+        # The threshold always uses the ORIGINAL query terms, never a reduced
+        # empty query. A collapsed numeric base cannot supply the digit exception.
+        if not literal_match and ((active_literal and not overlap) or len(overlap) < min(2, len(tokens))):
+            has_numeric_term = any(any(character.isdigit() for character in term) for term in overlap)
+            if not has_numeric_term:
+                observation['decision'] = 'insufficient_term_overlap'
+                continue
+
+        duplicate = False
+        for previous in selected:
+            same_page = (previous['document_id'] == candidate['document_id']
+                         and previous['page_number'] == candidate['page_number'])
+            if not same_page:
+                continue
+            if (policy == 'legacy_page'
+                    or candidate['text'].strip() in previous['text'].strip()
+                    or previous['text'].strip() in candidate['text'].strip()):
+                duplicate = True
+                break
+        if duplicate:
+            observation['decision'] = 'duplicate_document_page'
+            continue
+        selected.append(candidate)
+        observation.update(decision='selected', citation_id=len(selected))
+    return selected, observed

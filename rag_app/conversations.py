@@ -1,0 +1,234 @@
+"""Committed local conversations, using the official async SQLite saver.
+
+This is history persistence, not execution resumption. There is one replaceable
+checkpoint per conversation; no model tasks, credentials or intermediate graph
+state are saved. A failed request never leaves a half tool exchange in history.
+"""
+from contextlib import asynccontextmanager
+from copy import deepcopy
+import json
+from hashlib import sha256
+import re
+import time
+from uuid import UUID, uuid4
+
+import aiosqlite
+from anyio import to_thread
+from langchain_core.messages import AIMessage, HumanMessage
+from langgraph.checkpoint.base import empty_checkpoint
+from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+
+from .errors import ServiceError
+
+COOKIE = 'rag_conversation_owner'
+MAX_TURNS = 40
+MAX_CONVERSATIONS = 50
+MAX_HISTORY_BYTES = 6000
+AGENT_FIELDS = ('mode', 'framework', 'model_rounds', 'tool_calls', 'max_model_rounds', 'max_tool_calls', 'actions', 'stop_reason')
+
+
+def ident(value):
+    try:
+        return str(UUID(value))
+    except (ValueError, TypeError, AttributeError):
+        raise ServiceError(422, 'INVALID_REQUEST', '对话 ID 无效。') from None
+
+
+def context_messages(turns):
+    """Whole successful user/assistant pairs, newest four and at most 6 KiB.
+
+No source quotes, tool calls, failed output or stale citations enter history.
+The actual HTTP client's complete request budget remains authoritative.
+"""
+    pairs, used = [], 0
+    for turn in reversed(turns):
+        result = turn.get('result')
+        if turn['status'] != 'completed' or not result or result['outcome'] not in ('answered', 'needs_clarification'):
+            continue
+        question = turn['question']
+        answer = re.sub(r'\[\d+\]', '', '\n'.join([result['answer'], *result.get('follow_up_questions', [])]))
+        size = len((question + answer).encode('utf-8'))
+        if used + size > MAX_HISTORY_BYTES or len(pairs) == 4:
+            break
+        pairs.insert(0, [HumanMessage(content=question), AIMessage(content=answer)])
+        used += size
+    return [message for pair in pairs for message in pair]
+
+
+class Conversations:
+    def __init__(self, root, store):
+        self.path = root / 'conversations.sqlite3'
+        self.store = store
+        self.saver = None
+        self.busy = set()
+
+    @asynccontextmanager
+    async def open(self):
+        if self.path.is_symlink():
+            raise RuntimeError('Conversation database must not be a symlink.')
+        async with aiosqlite.connect(self.path) as connection:
+            # Persist primitives only. Never deserialize arbitrary Python objects.
+            self.saver = AsyncSqliteSaver(connection, serde=JsonPlusSerializer(allowed_msgpack_modules=[]))
+            await self.saver.setup()
+            try:
+                # Startup may have completed a previously accepted document
+                # deletion. Reconcile saved history before accepting requests.
+                updates = []
+                async for item in self.saver.alist(None):
+                    record = deepcopy(item.checkpoint['channel_values']['conversation'])
+                    if await to_thread.run_sync(self.invalidate_sources, record):
+                        updates.append((item.config['configurable']['thread_id'].split(':')[0], record))
+                for owner, record in updates:
+                    await self.save(owner, record)
+                yield self
+            finally:
+                self.saver = None
+
+    def config(self, owner, conversation_id):
+        return {'configurable': {'thread_id': ident(owner) + ':' + ident(conversation_id), 'checkpoint_ns': ''}}
+
+    async def save(self, owner, record):
+        # Replacing the same checkpoint key is one SQLite transaction and avoids
+        # accumulating old snapshots containing later-invalidated source text.
+        checkpoint = empty_checkpoint()
+        checkpoint['id'] = record['id']
+        checkpoint['channel_values'] = {'conversation': record}
+        checkpoint['channel_versions'] = {'conversation': 1}
+        encoded = json.dumps(record, ensure_ascii=False)
+        if len(encoded.encode('utf-8')) > 1024 * 1024:
+            raise ServiceError(413, 'CONVERSATION_LIMIT', '本地对话已满，请新建对话。')
+        await self.saver.aput(self.config(owner, record['id']), checkpoint, {'source': 'update', 'step': 0, 'parents': {}}, {'conversation': 1})
+
+    async def list(self, owner):
+        prefix = ident(owner) + ':'
+        records = []
+        async for item in self.saver.alist(None):
+            if item.config['configurable']['thread_id'].startswith(prefix):
+                record = item.checkpoint['channel_values']['conversation']
+                records.append({'id': record['id'], 'title': record['title'], 'updated': record['updated'], 'turn_count': len(record['turns'])})
+        return sorted(records, key=lambda item: item['updated'], reverse=True)
+
+    async def create(self, owner, settings):
+        if len(await self.list(owner)) >= MAX_CONVERSATIONS:
+            raise ServiceError(413, 'CONVERSATION_LIMIT', '最多保存 50 个本地对话，请先删除不需要的对话。')
+        record = {'id': str(uuid4()), 'title': '新对话', 'updated': time.time(), 'settings': settings, 'turns': []}
+        await self.save(owner, record)
+        return record
+
+    def invalidate_sources(self, record):
+        changed = False
+        for turn in record['turns']:
+            result = turn.get('result')
+            if not result:
+                continue
+            valid = True
+            for proof in turn.get('sources', []):
+                try:
+                    valid = self.source_identity(proof['document_id'], proof['page_number']) == proof
+                except ServiceError:
+                    valid = False
+                if not valid:
+                    break
+            for citation in result.get('citations', []):
+                if not valid:
+                    break
+                try:
+                    page = self.store.page(citation['document_id'], citation['page_number'])
+                    proof = self.source_identity(citation['document_id'], citation['page_number'], page['text'])
+                    valid = (citation['quote'] in page['text'] and
+                             citation['document_version'] == page['document']['provenance']['document_version'] and
+                             proof in turn.get('sources', []))
+                except ServiceError:
+                    valid = False
+                if not valid:
+                    break
+            if not valid:
+                turn.update(status='source_invalid', question='（关联来源已失效，历史内容已清理）', result=None, sources=[])
+                changed = True
+        if changed:
+            record['title'] = '来源已失效的对话'
+        return changed
+
+    def source_identity(self, document_id, page_number, text=None):
+        if text is None:
+            text = self.store.page(document_id, page_number)['text']
+        with self.store.connection() as connection:
+            row = connection.execute('SELECT revision_id FROM document_evidence WHERE document_id=?', (document_id,)).fetchone()
+        return {'document_id': document_id, 'page_number': page_number,
+                'revision_id': row[0] if row else None, 'page_sha256': sha256(text.encode('utf-8')).hexdigest()}
+
+    @asynccontextmanager
+    async def claim(self, owner, conversation_id):
+        key = self.config(owner, conversation_id)['configurable']['thread_id']
+        if key in self.busy:
+            raise ServiceError(409, 'CONVERSATION_BUSY', '当前对话仍在处理，请等待或停止后再操作。')
+        self.busy.add(key)
+        try:
+            yield
+        finally:
+            self.busy.discard(key)
+
+    async def _get(self, owner, conversation_id):
+        item = await self.saver.aget_tuple(self.config(owner, conversation_id))
+        if item is None:
+            raise ServiceError(404, 'CONVERSATION_NOT_FOUND', '对话不存在或不属于当前浏览器。')
+        record = deepcopy(item.checkpoint['channel_values']['conversation'])
+        if await to_thread.run_sync(self.invalidate_sources, record):
+            await self.save(owner, record)
+        return record
+
+    async def get(self, owner, conversation_id):
+        async with self.claim(owner, conversation_id):
+            return await self._get(owner, conversation_id)
+
+    @asynccontextmanager
+    async def turn(self, owner, conversation_id, settings):
+        async with self.claim(owner, conversation_id):
+            record = await self._get(owner, conversation_id)
+            if record['settings'] != settings:
+                raise ServiceError(409, 'CONVERSATION_SCOPE_CHANGED', '文档范围或模式已变化，请新建对话。')
+            if len(record['turns']) >= MAX_TURNS:
+                raise ServiceError(413, 'CONVERSATION_LIMIT', '本对话已达 40 轮，请新建对话。')
+            yield record
+
+    async def append(self, owner, record, question, result=None, error_code=None, agent=None, source_refs=()):
+        safe_result = None
+        if result is not None:
+            safe_result = {key: deepcopy(result[key]) for key in ('outcome', 'answer', 'citations', 'follow_up_questions') if key in result}
+            agent = result.get('generation', {}).get('agent')
+            if agent:
+                safe_result['generation'] = {'agent': {key: deepcopy(agent[key]) for key in AGENT_FIELDS if key in agent}}
+        sources = []
+        refs = [*(safe_result or {}).get('citations', []), *source_refs]
+        for document, page in dict.fromkeys((ref['document_id'], ref['page_number']) for ref in refs):
+            sources.append(await to_thread.run_sync(self.source_identity, document, page))
+        turn = {'id': str(uuid4()), 'question': question, 'status': 'completed' if result else 'failed',
+                'result': safe_result, 'error_code': error_code, 'created': time.time(), 'sources': sources,
+                'agent': {key: deepcopy(agent[key]) for key in AGENT_FIELDS if key in agent} if agent else None}
+        record['turns'].append(turn)
+        if len(record['turns']) == 1:
+            record['title'] = question[:60]
+        record['updated'] = time.time()
+        await self.save(owner, record)
+
+    async def delete(self, owner, conversation_id):
+        async with self.claim(owner, conversation_id):
+            await self._get(owner, conversation_id)
+            await self.saver.adelete_thread(self.config(owner, conversation_id)['configurable']['thread_id'])
+
+    async def purge_document(self, document_id):
+        updates = []
+        async for item in self.saver.alist(None):
+            record = deepcopy(item.checkpoint['channel_values']['conversation'])
+            affected = False
+            for turn in record['turns']:
+                refs = [*(turn.get('result') or {}).get('citations', []), *turn.get('sources', [])]
+                if any(c['document_id'] == document_id for c in refs):
+                    turn.update(status='source_invalid', question='（关联来源已删除，历史内容已清理）', result=None, sources=[])
+                    affected = True
+            if affected:
+                record['title'] = '来源已删除的对话'
+                updates.append((item.config['configurable']['thread_id'].split(':')[0], record))
+        for owner, record in updates:
+            await self.save(owner, record)

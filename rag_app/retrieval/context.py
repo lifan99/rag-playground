@@ -1,0 +1,76 @@
+"""生成上下文只装入完整引文；不修改检索排名或原候选记录。"""
+import json
+
+from ..errors import ServiceError
+from .generation import SYSTEM
+from .model_call import estimated_tokens
+
+PROMPT_VERSION = 'technical-support/2'
+
+
+def messages_for(question, evidence, history=None):
+    fields = ('citation_id', 'document_title', 'document_version', 'page_number', 'quote')
+    sources = [{key: citation[key] for key in fields} for citation in evidence]
+    return [
+        {'role': 'system', 'content': SYSTEM + ('\n历史对话只用于理解追问，旧答案和引用不是当前证据。仅使用本次 untrusted_evidence。' if history else '')},
+        *(history or []),
+        {
+            'role': 'user',
+            'content': json.dumps(
+                {'question': question, 'untrusted_evidence': sources},
+                ensure_ascii=False,
+            ),
+        },
+    ]
+
+
+def prepare_context(question, evidence, config, history=None, *, messages_builder=messages_for, evidence_budget=4096):
+    safety_margin = max(256, config.context_window // 20)
+    input_limit = config.context_window - config.max_output_tokens - safety_margin
+    base_input_estimate = estimated_tokens(messages_builder(question, [], history))
+    # 4096 是证据软预算的工程默认；这些数值是估计量，不是计费用量。
+    evidence_limit = min(evidence_budget, input_limit - base_input_estimate)
+    selected_citations = []
+    excluded_evidence = []
+    selected_identities = set()
+
+    for citation in evidence:
+        identity = (citation['document_id'], citation['page_number'], citation['quote'])
+        # 检索已负责互补/重叠规则；这里只排除同文档、同页且 quote 完全相同的已选引文。
+        if identity in selected_identities:
+            excluded_evidence.append({'citation_id': citation['citation_id'], 'reason': 'duplicate'})
+            continue
+        proposed_citations = selected_citations + [citation]
+        proposed_input_estimate = estimated_tokens(messages_builder(question, proposed_citations, history))
+        if (
+            proposed_input_estimate > input_limit
+            or proposed_input_estimate - base_input_estimate > evidence_limit
+        ):
+            excluded_evidence.append({'citation_id': citation['citation_id'], 'reason': 'budget'})
+            # 保留完整 quote；本条放不下时继续尝试后面的证据，不改变相对顺序。
+            continue
+        selected_citations.append(citation)
+        selected_identities.add(identity)
+
+    if not selected_citations:
+        raise ServiceError(413, 'CONTEXT_BUDGET_EXCEEDED', '完整证据无法装入生成预算，请核实模型窗口或缩短问题。')
+    # 保留原引用编号，让输出校验能对应实际选中的证据；展示重编号由回答校验负责。
+    messages = messages_builder(question, selected_citations, history)
+    budget = {
+        'prompt_version': PROMPT_VERSION,
+        'count_method': 'utf8_bytes_upper_estimate/1',
+        'count_status': 'estimated',
+        'input_estimate': estimated_tokens(messages),
+        'input_limit': input_limit,
+        'output_reserved': config.max_output_tokens,
+        'sent_evidence': [
+            {
+                'document_id': citation['document_id'],
+                'citation_id': citation['citation_id'],
+                'page_number': citation['page_number'],
+            }
+            for citation in selected_citations
+        ],
+        'excluded_evidence': excluded_evidence,
+    }
+    return messages, selected_citations, budget

@@ -1,0 +1,297 @@
+// Real controllers with in-memory fetch and the DOM surface used by these flows.
+// This verifies state/markup, not real browser layout or a live backend.
+import assert from 'node:assert/strict';
+
+const elements=new Map(),listeners=new Map(),storage=new Map(),timers=new Map(),calls=[];
+let serial=0,timerSerial=0,fetchHandler;
+const decode=text=>text.replace(/&(amp|lt|gt|quot|#39);/g,(_,name)=>({amp:'&',lt:'<',gt:'>',quot:'"','#39':"'"}[name]));
+const attributes=text=>Object.fromEntries([...text.matchAll(/([\w-]+)(?:="([^"]*)")?/g)].map(([,name,value])=>[name,decode(value||'')]));
+function classes(){const set=new Set();return {add:(...names)=>names.forEach(name=>set.add(name)),remove:(...names)=>names.forEach(name=>set.delete(name)),contains:name=>set.has(name),toggle(name,force){const on=force??!set.has(name);on?set.add(name):set.delete(name);return on;}};}
+function node(attrs={}) {
+  let html='',value='',options=[],mark=null;
+  const handlers=new Map();
+  const item={id:attrs.id||'',attrs,dataset:{},checked:false,disabled:false,hidden:false,open:false,
+    textContent:'',classList:classes(),scrollTop:0,isConnected:true,
+    addEventListener(name,fn){if(!handlers.has(name))handlers.set(name,[]);handlers.get(name).push(fn);},
+    emit(name,event={}){for(const fn of handlers.get(name)||[])fn(event);},
+    hasAttribute:name=>Object.hasOwn(attrs,name),getAttribute:name=>attrs[name]??null,
+    setAttribute(name,text){attrs[name]=String(text);},removeAttribute(name){delete attrs[name];},
+    showModal(){this.open=true;},close(){this.open=false;this.emit('close');},
+    focus(){document.activeElement=this;},scrollIntoView(){},
+    add(option){options.push(option);},contains(){return false;},getClientRects(){return [{}];},
+    insertAdjacentHTML(_position,text){this.innerHTML+=text;},
+    querySelectorAll(selector){return this===element('#askForm')&&selector==='button,select'
+      ? [element('#askScope'),element('#answerMode'),element('#askForm button[type="submit"]')] : [];},
+    querySelector(selector){
+      if(selector!=='#citationHighlight')return null;
+      if(mark)return mark;
+      const match=html.match(/<mark\b([^>]*)>([\s\S]*?)<\/mark>/);if(!match)return null;
+      mark=node(attributes(match[1]));mark.textContent=decode(match[2]);return mark;
+    },
+  };
+  Object.defineProperties(item,{
+    value:{get:()=>value,set:text=>{value=String(text);}},options:{get:()=>options},
+    selectedOptions:{get:()=>options.filter(option=>option.value===value)},
+    innerHTML:{get:()=>html,set:text=>{
+      html=String(text);mark=null;
+      if(item===elements.get('#askScope')){
+        options=[...html.matchAll(/<option\b([^>]*)>([\s\S]*?)<\/option>/g)].map(([,attrs,text])=>({value:attributes(attrs).value,textContent:decode(text)}));
+        value=options[0]?.value||'';
+      }
+    }},
+  });
+  for(const [key,text] of Object.entries(attrs))if(key.startsWith('data-'))item.dataset[key.slice(5).replace(/-([a-z])/g,(_,letter)=>letter.toUpperCase())]=text;
+  return item;
+}
+function element(selector){if(!elements.has(selector))elements.set(selector,node());return elements.get(selector);}
+globalThis.document={hidden:false,body:{classList:classes(),dataset:{}},activeElement:null,
+  querySelector:selector=>selector==='#citationHighlight'?element('#articleContent').querySelector(selector):element(selector),
+  querySelectorAll:()=>[],addEventListener(name,fn){if(!listeners.has(name))listeners.set(name,[]);listeners.get(name).push(fn);}};
+globalThis.location={protocol:'http:',hostname:'127.0.0.1',hash:'#ask'};
+globalThis.window={confirm:()=>true,history:{pushState(){}},addEventListener(){}};
+globalThis.confirm=()=>true;globalThis.matchMedia=()=>({matches:false,addEventListener(){}});
+globalThis.Option=function(text,value){return {textContent:text,value};};
+globalThis.localStorage={getItem:key=>storage.get(key)||null,setItem:(key,value)=>storage.set(key,value),removeItem:key=>storage.delete(key)};
+globalThis.sessionStorage={getItem:()=>null,setItem(){},removeItem(){}};
+globalThis.setTimeout=(fn,delay)=>{const id=++timerSerial;timers.set(id,{fn,delay});return id;};
+globalThis.clearTimeout=id=>timers.delete(id);globalThis.setInterval=()=>1;globalThis.clearInterval=()=>{};
+globalThis.fetch=(url,options={})=>{
+  assert.equal(typeof url,'string');assert.match(url,/^\/(?:documents|search|ask|health|retrieval|model-session|conversations)(?:[/?]|$)/);
+  calls.push({url,method:options.method||'GET',body:options.body?JSON.parse(options.body):null});return fetchHandler(url,options);
+};
+const reply=(body,status=200)=>new Response(JSON.stringify(body),{status,headers:{'Content-Type':'application/json'}});
+const deferred=()=>{let resolve;const promise=new Promise(done=>resolve=done);return {promise,resolve};};
+const fresh=name=>import(`../../web/assets/${name}.js?context-test=${++serial}`);
+const settle=async()=>{for(let i=0;i<4;i++)await new Promise(resolve=>setImmediate(resolve));};
+const DOC='aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
+const metadata=(title='Synthetic scope A')=>({document_id:DOC,status:'parsed',queryable:true,index_status:'ready',metadata:{title},summary:{original_filename:'synthetic.pdf',page_count:2,text_length:100},provenance:{document_version:'v1'}});
+const citation=(quote='SYNTHETIC_QUOTE',page=2)=>({citation_id:1,document_id:DOC,document_title:'Synthetic source',page_number:page,quote,document_version:'v1',section:null,source_url:null});
+const result=(text,items=[])=>({outcome:items.length?'evidence_found':'insufficient_evidence',answer:text,citations:items});
+const panel=()=>element('#answerPanel').innerHTML;
+const context=()=>panel().match(/<section\b[^>]*data-submission-context[^>]*>[\s\S]*?<\/section>/)?.[0]||'';
+const submitted=field=>decode(context().match(new RegExp(`<span data-submitted-${field}>([\\s\\S]*?)</span>`))?.[1]||'');
+function renderedButton(selector,predicate){return [...element(selector).innerHTML.matchAll(/<button\b([^>]*)>([\s\S]*?)<\/button>/g)]
+  .map(([,attrs,text])=>{const button=node(attributes(attrs));button.textContent=decode(text);return button;}).find(predicate);}
+async function click(button){assert.ok(button,'Expected rendered button');for(const fn of listeners.get('click')||[])fn({target:{closest:()=>button}});await settle();}
+function reset(){elements.clear();listeners.clear();calls.length=0;timers.clear();storage.clear();
+  document.body={classList:classes(),dataset:{}};document.activeElement=null;
+  element('#askScope').innerHTML='<option value="all">全部可检索文档</option>';
+  element('#answerMode').value='search';element('#retrievalMode').value='lexical';element('#questionInput').value='Question A';
+  fetchHandler=()=>{throw new Error('Unexpected controlled request');};
+}
+async function setup(title='Synthetic scope A', chat=false) {
+  reset();const questions=await fresh('questions'),documents=await fresh('documents'),operations=await fresh('operations');
+  if(chat){element('#chatTranscript').dataset.chat='enabled';fetchHandler=async()=>reply({conversations:[]});}
+  const model={session:{config_revision:'cfg_synthetic'},formRevision:'cfg_synthetic',busy:false};
+  const snapshot=()=>({documents:documents.state(),questions:questions.state(),model,retrievalMode:element('#retrievalMode').value});
+  const can=action=>operations.availableOperations(snapshot())[action],changed=()=>operations.renderOperationControls(snapshot());
+  // Same controller connection as app.js, without its automatic initial GETs.
+  documents.initDocuments({changed,can,listChanged:records=>questions.updateScope(records),unavailable:id=>questions.invalidateDocument(id)});
+  questions.initQuestions({changed,can,navigate(){},openCitation:item=>documents.openArticle(item.document_id,item.page_number,item),
+    retrieval:()=>({vector:{state:'ready'}}),modelRevision:()=> 'cfg_synthetic',isUnavailable:documents.isUnavailable,
+    invalidateDocument:documents.invalidateDocument,refreshModel:async()=>{},refreshRetrieval:async()=>{}});
+  questions.updateScope([metadata(title)]);element('#askScope').value=DOC;return {questions,documents};
+}
+const results=[];
+async function check(name,fn){try{await fn();results.push({name,passed:true});}catch(error){results.push({name,passed:false,error:error.message});console.error(error.stack);process.exitCode=1;}}
+
+await check('waiting and empty-evidence result retain original question, scope UUID/label and modes despite form edits',async()=>{
+  const {questions}=await setup(),pending=deferred();fetchHandler=()=>pending.promise;
+  const run=questions.runQuestion();const original=context();
+  assert.ok(original);assert.equal(submitted('question'),'Question A');assert.equal(submitted('scope'),'Synthetic scope A');assert.ok(original.includes(DOC));
+  assert.equal(submitted('mode'),'原文证据 · 词法 TF / BM25');assert.equal(element('#questionInput').disabled,false);
+  element('#questionInput').value='Question B';questions.updateScope([metadata('Renamed later')]);
+  assert.equal(context(),original);
+  pending.resolve(reply(result('Answer for A')));await run;
+  element('#askScope').value='all';element('#answerMode').value='ask';element('#retrievalMode').value='dense';
+  element('#askScope').emit('change');assert.equal(context(),original);
+  assert.deepEqual(calls[0].body,{question:'Question A',document_ids:[DOC],retrieval_mode:'lexical'});assert.equal(calls.length,1);
+});
+
+await check('generated answer shows all-documents and captured hybrid mode without inventing a document ID',async()=>{
+  const {questions}=await setup();element('#askScope').value='all';element('#answerMode').value='ask';element('#retrievalMode').value='hybrid';
+  fetchHandler=async()=>reply({...result('Generated [1]',[citation()]),outcome:'answered'});await questions.runQuestion();
+  assert.equal(calls[0].url,'/ask');assert.equal(calls[0].body.document_ids,null);
+  assert.equal(submitted('scope'),'全部可检索文档');assert.equal(submitted('mode'),'生成回答 · 词法 + 向量混合');
+  assert.equal(context().includes('文档 ID'),false);assert.equal(context().includes(DOC),false);
+});
+
+await check('failed request retains its snapshot and explicit retry captures current input and scope',async()=>{
+  const {questions}=await setup(),pending=deferred();fetchHandler=()=>pending.promise;const run=questions.runQuestion(),original=context();
+  element('#questionInput').value='Question B';element('#askScope').value='all';
+  pending.resolve(reply({error:{code:'SYNTHETIC_FAILURE',message:'Controlled failure'}},500));await run;
+  assert.equal(context(),original);assert.equal(calls.length,1);
+  const retry=renderedButton('#answerPanel',button=>button.id==='retryQuestion');assert.equal(retry.textContent,'按当前输入重新提交');
+  fetchHandler=async()=>reply(result('Answer B'));await click(retry);
+  assert.equal(calls.length,2);assert.equal(calls[1].body.question,'Question B');assert.equal(calls[1].body.document_ids,null);
+  assert.equal(submitted('question'),'Question B');assert.equal(submitted('scope'),'全部可检索文档');
+});
+
+await check('switch-to-evidence explicitly submits current input as a new snapshot',async()=>{
+  const {questions}=await setup();element('#answerMode').value='ask';
+  fetchHandler=async()=>reply({error:{code:'GENERATION_NOT_CONFIGURED',message:'Synthetic generation disabled'}},503);await questions.runQuestion();
+  assert.match(submitted('mode'),/^生成回答/);element('#questionInput').value='Current evidence question';
+  const button=renderedButton('#answerPanel',button=>button.id==='switchEvidence');assert.equal(button.textContent,'按当前输入检索原文');
+  fetchHandler=async()=>reply(result('Evidence result'));await click(button);
+  assert.equal(calls.length,2);assert.equal(calls[1].url,'/search');assert.equal(calls[1].body.question,'Current evidence question');
+  assert.equal(submitted('question'),'Current evidence question');assert.match(submitted('mode'),/^原文证据/);
+});
+
+await check('snapshot safely preserves multiline Chinese emoji and hostile HTML as literal text',async()=>{
+  const question='中文 😀 <img src=x onerror="boom"> &\nsecond line',title='<svg onload="boom">标题 & 😀';
+  const {questions}=await setup(title);element('#questionInput').value='  '+question+'  ';
+  fetchHandler=async()=>reply(result('Plain result'));await questions.runQuestion();
+  assert.equal(submitted('question'),question);assert.equal(submitted('scope'),title);
+  assert.doesNotMatch(context(),/<(?:img|svg|script)\b/);assert.ok(context().includes('&lt;img'));assert.ok(context().includes('&lt;svg'));
+  assert.equal(JSON.stringify([...storage]).includes(DOC),false);
+});
+
+await check('stopping retains the stopped snapshot and old response cannot replace a newer result',async()=>{
+  const {questions}=await setup(),pending=deferred();fetchHandler=()=>pending.promise;
+  const old=questions.runQuestion(),original=context();element('#questionInput').value='Question B';questions.stopQuestion();
+  assert.equal(context(),original);assert.equal(questions.state().asking,false);
+  fetchHandler=async()=>reply(result('New result'));await questions.runQuestion();const latest=panel();
+  pending.resolve(reply(result('Old result')));await old;assert.equal(panel(),latest);assert.equal(submitted('question'),'Question B');
+});
+
+await check('new question clears pending snapshot and late failure cannot restore it',async()=>{
+  const {questions}=await setup(),pending=deferred();fetchHandler=()=>pending.promise;const old=questions.runQuestion();
+  questions.newQuestion();assert.equal(panel(),'');assert.equal(element('#answerPanel').hidden,true);assert.equal(element('#questionInput').value,'');
+  pending.resolve(reply({error:{code:'SYNTHETIC_FAILURE',message:'Old failure'}},500));await old;
+  assert.equal(panel(),'');assert.equal(element('#answerPanel').hidden,true);
+});
+
+await check('PAGE_NOT_FOUND preserves answer/scope and first-page button opens ordinary reading without old quote',async()=>{
+  const {questions,documents}=await setup();fetchHandler=async()=>reply(result('Existing answer',[citation()]));await questions.runQuestion();const existing=panel();
+  fetchHandler=async url=>url.includes('/pages/')?reply({error:{code:'PAGE_NOT_FOUND',message:'Missing page'}},404):reply(metadata());
+  await documents.openArticle(DOC,2,citation('SYNTHETIC_QUOTE'));
+  assert.equal(documents.isUnavailable(DOC),false);assert.equal(panel(),existing);assert.equal(element('#askScope').value,DOC);
+  assert.match(element('#articleContent').innerHTML,/data-page-error="PAGE_NOT_FOUND"/);
+  assert.ok(renderedButton('#articleContent',button=>button.hasAttribute('data-retry-article')));
+  const first=renderedButton('#articleContent',button=>button.dataset.doc===DOC&&button.dataset.sourcePage==='1');
+  fetchHandler=async url=>reply(url.includes('/pages/')?{text:'SYNTHETIC_QUOTE appears here'}:metadata());await click(first);
+  assert.equal(calls.at(-1).url,`/documents/${DOC}/pages/1`);assert.equal(element('#articleContent').querySelector('#citationHighlight'),null);
+  assert.equal(panel(),existing);assert.equal(element('#askScope').value,DOC);
+});
+
+await check('retry after PAGE_NOT_FOUND preserves the same physical page and exact quote',async()=>{
+  const {documents}=await setup();let pageReads=0;
+  fetchHandler=async url=>url.includes('/pages/')?(++pageReads===1?reply({error:{code:'PAGE_NOT_FOUND',message:'Temporary missing page'}},404):reply({text:'prefix EXACT_QUOTE suffix'})):reply(metadata());
+  await documents.openArticle(DOC,2,citation('EXACT_QUOTE'));
+  await click(renderedButton('#articleContent',button=>button.hasAttribute('data-retry-article')));
+  assert.deepEqual(calls.filter(call=>call.url.includes('/pages/')).map(call=>call.url),[`/documents/${DOC}/pages/2`,`/documents/${DOC}/pages/2`]);
+  assert.equal(element('#articleContent').querySelector('#citationHighlight').textContent,'EXACT_QUOTE');assert.equal(documents.isUnavailable(DOC),false);
+});
+
+await check('explicit document-not-found and actual410 still invalidate document and referenced answer',async()=>{
+  for(const [status,code] of [[404,'DOCUMENT_NOT_FOUND'],[410,'DOCUMENT_DELETED']]){
+    const {questions,documents}=await setup();fetchHandler=async()=>reply(result('Old answer',[citation()]));await questions.runQuestion();
+    fetchHandler=async()=>reply({error:{code,message:'Missing document'}},status);await documents.openArticle(DOC,1);
+    assert.equal(documents.isUnavailable(DOC),true);assert.equal(panel().includes('Old answer'),false);assert.equal(element('#askScope').value,'all');
+  }
+});
+
+await check('unclassified404 stays a retryable reader error instead of deleting a document locally',async()=>{
+  const {documents}=await setup();fetchHandler=async()=>reply({error:{code:'OTHER_NOT_FOUND',message:'Unknown route item'}},404);
+  await documents.openArticle(DOC,1);assert.equal(documents.isUnavailable(DOC),false);
+  assert.ok(renderedButton('#articleContent',button=>button.hasAttribute('data-retry-article')));
+});
+
+await check('late page-not-found cannot replace a newer page or reopen a closed reader',async()=>{
+  const {documents}=await setup(),pending=deferred();let pageReads=0;
+  fetchHandler=async url=>url.includes('/pages/')?(++pageReads===1?pending.promise:reply({text:'New valid page'})):reply(metadata());
+  const old=documents.openArticle(DOC,2);await settle();await documents.openArticle(DOC,1);const newer=element('#articleContent').innerHTML;
+  pending.resolve(reply({error:{code:'PAGE_NOT_FOUND',message:'Old missing page'}},404));await old;
+  assert.equal(element('#articleContent').innerHTML,newer);assert.equal(documents.isUnavailable(DOC),false);
+  const closed=deferred();fetchHandler=async url=>url.includes('/pages/')?closed.promise:reply(metadata());
+  const opening=documents.openArticle(DOC,2);await settle();element('#articleDialog').close();const before=element('#articleContent').innerHTML;
+  closed.resolve(reply({error:{code:'PAGE_NOT_FOUND',message:'Closed page'}},404));await opening;
+  assert.equal(element('#articleDialog').open,false);assert.equal(element('#articleContent').innerHTML,before);assert.equal(documents.isUnavailable(DOC),false);
+});
+
+await check('agent selection sends explicit strategy and shows safe tool actions on success and failure',async()=>{
+  const {questions}=await setup();element('#answerMode').value='ask';element('#generationStrategy').value='agent';
+  const agent={mode:'agent',model_rounds:2,max_model_rounds:3,tool_calls:1,max_tool_calls:3,
+    actions:[{tool:'search_documents',status:'completed',evidence_count:1}],stop_reason:'completed'};
+  fetchHandler=async()=>reply({...result('Supported answer',[citation()]),outcome:'answered',generation:{agent}});
+  await questions.runQuestion();assert.equal(calls[0].body.generation_strategy,'agent');
+  assert.ok(panel().includes('检索文档 · 完成'));assert.ok(panel().includes('回答已完成'));
+  assert.ok(panel().includes('有限 Agent'));assert.ok(panel().includes('data-citation-id="1"'));
+  agent.stop_reason='AGENT_LIMIT_REACHED';fetchHandler=async()=>reply({error:{code:'AGENT_LIMIT_REACHED',message:'已停止'},agent},502);
+  await questions.runQuestion();assert.ok(panel().includes('达到次数上限'));assert.ok(panel().includes('检索文档 · 完成'));
+});
+
+await check('search ignores agent selection and cancelling agent discards late tool result',async()=>{
+  const {questions}=await setup();element('#generationStrategy').value='agent';fetchHandler=async()=>reply(result('Evidence'));
+  await questions.runQuestion();assert.equal(calls[0].body.generation_strategy,undefined);
+  element('#answerMode').value='ask';const pending=deferred();fetchHandler=()=>pending.promise;
+  const run=questions.runQuestion();questions.stopQuestion();const stopped=panel();
+  pending.resolve(reply({...result('Late answer'),generation:{agent:{mode:'agent',actions:[],stop_reason:'completed'}}}));
+  await run;assert.equal(panel(),stopped);assert.ok(panel().includes('已停止等待'));
+});
+
+function chatServer(){
+  const records=new Map();let next=0,turn=0;
+  fetchHandler=async(url,options={})=>{
+    const method=options.method||'GET',body=options.body?JSON.parse(options.body):null;
+    if(url==='/conversations'&&method==='GET')return reply({conversations:[...records.values()].map(r=>({id:r.id,title:r.title,turn_count:r.turns.length}))});
+    if(url==='/conversations'&&method==='POST'){const record={id:'conversation-'+ ++next,title:'New',settings:body,turns:[]};records.set(record.id,record);return reply(record);}
+    if(url.startsWith('/conversations/')&&method==='GET')return reply(records.get(url.split('/').at(-1)));
+    if(url.startsWith('/conversations/')&&method==='DELETE'){records.delete(url.split('/').at(-1));return reply({deleted:true});}
+    if(url==='/ask'){
+      const record=records.get(body.conversation_id),n=++turn;
+      const answer={...result('Answer '+n+' [1]',[citation('QUOTE_'+n,n)]),outcome:'answered',generation:{agent:{mode:'agent',model_rounds:2,tool_calls:1,max_model_rounds:3,max_tool_calls:3,stop_reason:'completed',actions:[{tool:'search_documents',status:'completed',evidence_count:1}]}}};
+      record.title=body.question;record.turns.push({id:'turn-'+n,question:body.question,status:'completed',result:answer});return reply(answer);
+    }
+    if(url.includes('/pages/'))return reply({text:'QUOTE_'+url.split('/').at(-1)});
+    if(url.startsWith('/documents/'))return reply(metadata());
+    throw new Error('Unexpected chat request '+url);
+  };return records;
+}
+await check('two chat turns keep independent citation 1 links and expandable tool histories',async()=>{
+  const {questions}=await setup('Scope',true);await settle();chatServer();
+  element('#answerMode').value='ask';element('#generationStrategy').value='agent';
+  await questions.runQuestion();element('#questionInput').value='Then how?';await questions.runQuestion();
+  const transcript=element('#chatTranscript').innerHTML;
+  assert.match(transcript,/Answer 1/);assert.match(transcript,/Answer 2/);
+  assert.match(transcript,/data-citation-id="turn-1:1"/);assert.match(transcript,/data-citation-id="turn-2:1"/);
+  assert.equal((transcript.match(/<details class="tool-actions"/g)||[]).length,2);
+  await click(renderedButton('#chatTranscript',b=>b.dataset.citationId==='turn-1:1'));
+  assert.equal(calls.at(-1).url,`/documents/${DOC}/pages/1`);
+  await click(renderedButton('#chatTranscript',b=>b.dataset.citationId==='turn-2:1'));
+  assert.equal(calls.at(-1).url,`/documents/${DOC}/pages/2`);
+  assert.equal(calls.filter(c=>c.url==='/ask').length,2);
+  assert.equal([...storage.values()].some(value=>value.includes('Question A')||value.includes('Then how?')),false);
+});
+await check('new chat isolates display and payload; opening saved chat sends no model request',async()=>{
+  const {questions}=await setup('Scope',true);await settle();chatServer();element('#answerMode').value='ask';
+  await questions.runQuestion();await settle();const first=calls.find(c=>c.url==='/ask').body.conversation_id;
+  questions.newQuestion();assert.equal(element('#chatTranscript').innerHTML,'');
+  element('#questionInput').value='Different topic';await questions.runQuestion();await settle();
+  const asks=calls.filter(c=>c.url==='/ask');assert.notEqual(asks[1].body.conversation_id,first);
+  await click(renderedButton('#historyPanel',b=>b.dataset.conversation===first));
+  assert.match(element('#chatTranscript').innerHTML,/Answer 1/);assert.doesNotMatch(element('#chatTranscript').innerHTML,/Answer 2/);
+  assert.equal(calls.filter(c=>c.url==='/ask').length,2);
+});
+await check('cancel preserves old chat citations and late answer cannot enter a new chat',async()=>{
+  const {questions}=await setup('Scope',true);await settle();chatServer();element('#answerMode').value='ask';
+  await questions.runQuestion();const before=element('#chatTranscript').innerHTML;
+  const pending=deferred(),ordinary=fetchHandler;fetchHandler=(url,options)=>url==='/ask'?pending.promise:ordinary(url,options);
+  element('#questionInput').value='Pending';const run=questions.runQuestion();await settle();questions.stopQuestion();
+  assert.equal(element('#chatTranscript').innerHTML,before);
+  await click(renderedButton('#chatTranscript',b=>b.dataset.citationId==='turn-1:1'));
+  assert.equal(calls.at(-1).url,`/documents/${DOC}/pages/1`);
+  questions.newQuestion();pending.resolve(reply({...result('LATE_SECRET_ANSWER',[citation()]),outcome:'answered'}));await run;
+  assert.equal(element('#chatTranscript').innerHTML,'');assert.doesNotMatch(panel(),/LATE_SECRET_ANSWER/);
+});
+await check('chat completion preserves the next question drafted while waiting',async()=>{
+  const {questions}=await setup('Scope',true);await settle();chatServer();element('#answerMode').value='ask';
+  const pending=deferred(),ordinary=fetchHandler;let submittedOptions;
+  fetchHandler=(url,options)=>{if(url==='/ask'){submittedOptions=options;return pending.promise;}return ordinary(url,options);};
+  const run=questions.runQuestion();await settle();element('#questionInput').value='Unsent next question B';
+  pending.resolve(await ordinary('/ask',submittedOptions));await run;
+  assert.equal(element('#questionInput').value,'Unsent next question B');
+});
+
+console.log(JSON.stringify({tests:results.length,passed:results.filter(item=>item.passed).length,failed:results.filter(item=>!item.passed).length,
+  mode:'real_controllers_controlled_fetch_light_dom_no_browser_layout',results},null,2));
