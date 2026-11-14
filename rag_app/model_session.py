@@ -94,6 +94,10 @@ def validated_config(settings: ModelSettings, previous: ModelConfig | None) -> M
         endpoint_allowed = False
     if not endpoint_allowed:
         raise ServiceError(422, 'MODEL_ENDPOINT_NOT_ALLOWED', '远端服务需 HTTPS；仅本地 Ollama 允许回环 HTTP，不接受账号、查询参数或片段。')
+    # This field is a base URL: the protocol appends its own operation path.
+    operation_path = '/chat/completions' if settings.protocol == 'openai' else '/api/chat'
+    if url.path.rstrip('/').endswith(operation_path):
+        raise ServiceError(422, 'MODEL_ENDPOINT_NOT_ALLOWED', '请填写服务基址，不要包含完整的对话接口路径。')
     if settings.output_limit_field not in ('max_tokens', 'max_completion_tokens'):
         raise ServiceError(422, 'MODEL_CAPABILITY_UNVERIFIED', '请核对输出上限字段。')
     if settings.context_window <= settings.max_output_tokens + 512:
@@ -109,7 +113,7 @@ def validated_config(settings: ModelSettings, previous: ModelConfig | None) -> M
         key = previous.api_key
     if settings.protocol == 'openai' and not key:
         raise ServiceError(422, 'INVALID_REQUEST', '请为所选服务输入凭据；切换服务或地址不能沿用旧凭据。')
-    if key is not None and (not key or any(ord(char) < 32 or ord(char) > 126 for char in key)):
+    if key is not None and (not key or key != key.strip() or any(ord(char) < 32 or ord(char) > 126 for char in key)):
         raise ServiceError(422, 'INVALID_REQUEST', '凭据格式不符合 HTTP 请求头要求。')
     if settings.protocol == 'ollama' and key:
         raise ServiceError(422, 'INVALID_REQUEST', '本地 Ollama 配置不使用远端 Key。')

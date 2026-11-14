@@ -127,6 +127,19 @@ def _diagnostic(attempt, branch, **shape):
         attempt['response_diagnostic'] = safe_response_diagnostic({**previous, 'branch': branch, **shape})
 
 
+
+# Exception names are a fixed vocabulary, never arbitrary class names or text.
+_TRANSPORT_ERRORS = frozenset(('ConnectError', 'ReadError', 'WriteError', 'CloseError',
+    'ProxyError', 'UnsupportedProtocol', 'LocalProtocolError', 'RemoteProtocolError',
+    'DecodingError', 'HTTPStatusError', 'ConnectTimeout', 'ReadTimeout', 'WriteTimeout',
+    'PoolTimeout', 'TimeoutError', 'CancelledError', 'ServiceError'))
+
+
+def _transport_failure(diagnostic, error):
+    name = type(error).__name__
+    diagnostic['error_type'] = name if name in _TRANSPORT_ERRORS else 'other'
+
+
 def _json_type(value):
     return {dict: 'object', list: 'array', str: 'string', int: 'number',
             float: 'number', bool: 'boolean', type(None): 'null'}.get(type(value), 'other')
@@ -288,6 +301,11 @@ class ModelClient:
 
         started = time.monotonic()
         execution_kind = 'live' if type(self.client._transport) is httpx.AsyncHTTPTransport else 'mock_or_custom_transport'
+        # This phase includes DNS/TCP/TLS, sending and waiting for headers;
+        # it must not be reported as a proven connection failure.
+        transport_diagnostic = {'phase': 'request_or_headers'}
+        if attempt is not None:
+            attempt['transport_diagnostic'] = transport_diagnostic
         try:
             async with asyncio.timeout(remaining_seconds):
                 # 记录发起尝试，不代表上游已收到或成功；前置预算/取消失败不会到此处。
@@ -297,22 +315,33 @@ class ModelClient:
                     'POST', endpoint, json=payload, headers=headers,
                     timeout=httpx.Timeout(min(45, remaining_seconds), connect=min(5, remaining_seconds)),
                 ) as response:
+                    transport_diagnostic.update(phase='response_status', status_code=response.status_code)
                     if response.status_code in (401, 403):
                         raise ServiceError(503, 'UPSTREAM_AUTH_FAILED', '上游拒绝凭据或权限，请维护者检查当前配置。')
                     if response.status_code == 429:
                         raise ServiceError(503, 'UPSTREAM_RATE_LIMITED', '上游限流，请稍后手动重试。')
                     response.raise_for_status()
                     # 外部服务可能忽略输出上限；按解码后的字节限制响应内存。
+                    transport_diagnostic['phase'] = 'response_body'
                     data = bytearray()
                     async for piece in response.aiter_bytes(65536):
                         data.extend(piece)
                         if len(data) > 2 * 1024 * 1024:
                             _diagnostic(attempt, 'response_size_rejected')
                             raise ServiceError(502, 'GENERATION_INVALID_OUTPUT', '上游响应超过本地大小限制。')
-        except (TimeoutError, httpx.TimeoutException):
+                    transport_diagnostic['phase'] = 'response_close'
+                transport_diagnostic['phase'] = 'response_complete'
+        except (TimeoutError, httpx.TimeoutException) as error:
+            _transport_failure(transport_diagnostic, error)
             raise ServiceError(504, 'UPSTREAM_TIMEOUT', '本次模型等待超时，上游可能已经计费。') from None
-        except httpx.HTTPError:
+        except httpx.HTTPError as error:
+            _transport_failure(transport_diagnostic, error)
             raise ServiceError(503, 'GENERATION_UNAVAILABLE', '模型连接失败或服务不可用，请手动重试。') from None
+        except BaseException as error:
+            _transport_failure(transport_diagnostic, error)
+            raise
+        finally:
+            transport_diagnostic['elapsed_ms'] = round(min(3600000, max(0, (time.monotonic() - started) * 1000)), 3)
 
         # 4. 解码协议后再做本地隐私检查；缺失或无效用量保持 unknown，不能填零。
         parsed = _parse_response(data, config.protocol, attempt=attempt, allow_tools=tools is not None)

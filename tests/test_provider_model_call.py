@@ -252,3 +252,37 @@ class ProviderModelCallTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class ConfigurationBoundaryRegressionTests(unittest.TestCase):
+    def test_surrounding_whitespace_is_rejected_without_echo_or_mutation(self):
+        for value in (' synthetic-boundary-marker', 'synthetic-boundary-marker ', '  '):
+            original = settings('deepseek', thinking='disabled', api_key=value)
+            with self.assertRaises(ServiceError) as caught:
+                validated_config(original, None)
+            self.assertEqual(caught.exception.http_status, 422)
+            self.assertNotIn('synthetic-boundary-marker', json.dumps(caught.exception.body()))
+            self.assertEqual(original.api_key.get_secret_value(), value)
+
+    def test_operation_urls_rejected_but_roots_versions_and_custom_bases_work(self):
+        cases = [('deepseek', 'openai', 'https://api.deepseek.com', '/chat/completions', {'thinking':'disabled'}),
+                 ('ollama', 'ollama', 'http://127.0.0.1:11434', '/api/chat', {})]
+        for provider, protocol, base, suffix, extra in cases:
+            for path in (suffix, suffix+'/', '/custom'+suffix):
+                with self.subTest(provider=provider,path=path):
+                    with self.assertRaises(ServiceError) as caught:
+                        validated_config(settings(provider, protocol=protocol, endpoint=base+path,
+                            api_key=None if protocol=='ollama' else KEY, **extra), None)
+                    self.assertEqual(caught.exception.code,'MODEL_ENDPOINT_NOT_ALLOWED')
+                    self.assertNotIn(base,json.dumps(caught.exception.body()))
+            for path in ('', '/', '/v1/', '/custom/base'):
+                config=validated_config(settings(provider, protocol=protocol, endpoint=base+path,
+                    api_key=None if protocol=='ollama' else KEY, **extra),None)
+                self.assertEqual(config.endpoint,(base+path).rstrip('/'))
+
+    def test_valid_credential_and_destination_reuse_unchanged(self):
+        first=validated_config(settings('deepseek',thinking='disabled'),None)
+        same=validated_config(settings('deepseek',thinking='disabled',api_key=None),first)
+        self.assertEqual(same.api_key,first.api_key)
+        with self.assertRaises(ServiceError):
+            validated_config(settings('deepseek',thinking='disabled',api_key=None,endpoint='https://other.invalid/v1'),first)

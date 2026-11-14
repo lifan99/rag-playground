@@ -137,3 +137,81 @@ class ResponsePrivacyTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(caught.exception.code,'GENERATION_INVALID_OUTPUT')
             self.assertEqual(attempt['response_diagnostic']['branch'],'response_privacy_rejected')
             self.assertNotIn(PRIVATE,json.dumps(attempt)+json.dumps(caught.exception.body()))
+
+
+class TransportFailureDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
+    async def invoke_transport(self, handler):
+        attempt={}
+        config=ModelConfig('deepseek','openai','synthetic','https://model.invalid/'+PRIVATE,None,thinking='disabled')
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler),trust_env=False) as client:
+            with self.assertRaises(ServiceError) as caught:
+                await ModelClient(client).call([{'role':'user','content':'public'}],'json',config,time.monotonic()+2,attempt=attempt)
+        self.assertNotIn(PRIVATE,json.dumps(attempt)+json.dumps(caught.exception.body()))
+        diagnostic=attempt['transport_diagnostic']
+        self.assertTrue(0 <= diagnostic['elapsed_ms'] <= 3600000)
+        return diagnostic,caught.exception.code
+
+    async def test_before_headers_is_not_mislabelled_as_connection_failure(self):
+        for kind in (httpx.ConnectError,httpx.ReadError,httpx.RemoteProtocolError,httpx.ReadTimeout):
+            def fail(request):
+                raise kind(PRIVATE,request=request)
+            d,code=await self.invoke_transport(fail)
+            self.assertEqual(d['phase'],'request_or_headers')
+            self.assertEqual(d['error_type'],kind.__name__)
+            self.assertNotIn('status_code',d)
+            self.assertEqual(code,'UPSTREAM_TIMEOUT' if kind==httpx.ReadTimeout else 'GENERATION_UNAVAILABLE')
+
+    async def test_http_rejection_retains_status_and_original_public_contract(self):
+        for status,code in [(400,'GENERATION_UNAVAILABLE'),(401,'UPSTREAM_AUTH_FAILED'),
+            (403,'UPSTREAM_AUTH_FAILED'),(404,'GENERATION_UNAVAILABLE'),(422,'GENERATION_UNAVAILABLE'),
+            (429,'UPSTREAM_RATE_LIMITED'),(500,'GENERATION_UNAVAILABLE')]:
+            d,actual=await self.invoke_transport(lambda request:httpx.Response(status,text=PRIVATE))
+            self.assertEqual(actual,code)
+            self.assertEqual(d['phase'],'response_status')
+            self.assertEqual(d['status_code'],status)
+
+    async def test_status_is_recorded_before_body_and_body_error_is_distinct(self):
+        class BrokenBody(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield b'prefix'
+                raise httpx.ReadError(PRIVATE)
+        d,code=await self.invoke_transport(lambda request:httpx.Response(200,stream=BrokenBody()))
+        self.assertEqual(code,'GENERATION_UNAVAILABLE')
+        self.assertEqual(d['phase'],'response_body')
+        self.assertEqual(d['status_code'],200)
+        self.assertEqual(d['error_type'],'ReadError')
+
+    async def test_protocol_validation_failure_still_has_complete_transport(self):
+        d,code=await self.invoke_transport(lambda request:httpx.Response(200,text=PRIVATE))
+        self.assertEqual(code,'GENERATION_INVALID_OUTPUT')
+        self.assertEqual(d['phase'],'response_complete')
+        self.assertEqual(d['status_code'],200)
+        self.assertNotIn('error_type',d)
+
+    async def test_unknown_exception_name_is_not_saved(self):
+        from rag_app.retrieval.model_call import _transport_failure
+        d={};_transport_failure(d,type(PRIVATE,(Exception,),{})(PRIVATE))
+        self.assertEqual(d,{'error_type':'other'})
+
+
+class TransportTracePrivacyTests(unittest.TestCase):
+    def test_http_trace_and_logs_never_contain_transport_canary(self):
+        import io,logging
+        output=io.StringIO();root=logging.getLogger();previous=root.level
+        handler=logging.StreamHandler(output);root.addHandler(handler);root.setLevel(logging.WARNING)
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                def failure(request):
+                    raise httpx.ConnectError(PRIVATE,request=request)
+                app=create_app(directory,generation_enabled=True,model_transport=httpx.MockTransport(failure))
+                with TestClient(app) as client:
+                    doc=app.state.store.ingest(pdf_bytes(),'synthetic.pdf')['document_id']
+                    rebuild(app.state.store,[doc])
+                    configure_model(client,'openai',endpoint='https://model.invalid/'+PRIVATE)
+                    response=client.post('/ask',json={'question':'ZX768 proxy timeout','document_ids':[doc]})
+                    self.assertEqual(response.status_code,503)
+                    trace=client.get('/query-traces/'+response.headers['X-Trace-ID']).json()
+                    self.assertEqual(trace['generation']['transport_diagnostic']['error_type'],'ConnectError')
+                    self.assertNotIn(PRIVATE,json.dumps(trace)+response.text+output.getvalue())
+        finally:
+            root.removeHandler(handler);root.setLevel(previous)
