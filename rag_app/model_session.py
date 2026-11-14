@@ -74,7 +74,7 @@ def validated_config(settings: ModelSettings, previous: ModelConfig | None) -> M
         _ = url.port
         endpoint_allowed = bool(
             url.hostname and not url.username and not url.password
-            and not url.query and not url.fragment
+            and '?' not in settings.endpoint and '#' not in settings.endpoint
         )
         is_loopback = url.hostname == 'localhost'
         if url.hostname and not is_loopback:

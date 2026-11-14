@@ -187,7 +187,7 @@ await check('explicit document-not-found and actual410 still invalidate document
   for(const [status,code] of [[404,'DOCUMENT_NOT_FOUND'],[410,'DOCUMENT_DELETED']]){
     const {questions,documents}=await setup();fetchHandler=async()=>reply(result('Old answer',[citation()]));await questions.runQuestion();
     fetchHandler=async()=>reply({error:{code,message:'Missing document'}},status);await documents.openArticle(DOC,1);
-    assert.equal(documents.isUnavailable(DOC),true);assert.equal(panel().includes('Old answer'),false);assert.equal(element('#askScope').value,'all');
+    assert.equal(documents.isUnavailable(DOC),true);assert.equal(panel().includes('Old answer'),false);assert.equal(element('#askScope').value,DOC);
   }
 });
 
@@ -303,6 +303,61 @@ await check('fixed retry sends explicit strategy and displays actual request cou
   element('#answerMode').value='search';fetchHandler=async()=>reply(result('Evidence'));
   await questions.runQuestion();assert.equal(calls.at(-1).url,'/search');
   assert.equal(calls.at(-1).body.generation_strategy,undefined);
+});
+
+
+await check('refresh keeps an unavailable PDF selected and submit never widens its scope',async()=>{
+  const {questions}=await setup();
+  questions.updateScope([{...metadata(),queryable:false}]);
+  await questions.runQuestion();assert.equal(calls.length,0);
+  assert.equal(element('#askScope').value,DOC);
+  assert.match(element('#toast').textContent,/不可|就绪|选择/);
+  element('#askScope').value='all';fetchHandler=async()=>reply(result('All explicitly selected'));
+  await questions.runQuestion();assert.equal(calls.at(-1).body.document_ids,null);
+});
+await check('a selected PDF absent from the current page keeps its explicit ID',async()=>{
+  const {questions}=await setup();questions.updateScope([]);
+  fetchHandler=async()=>reply(result('Cross-page result'));
+  await questions.runQuestion();assert.deepEqual(calls.at(-1).body.document_ids,[DOC]);
+});
+await check('confirmed missing scope stays blocked until an explicit replacement',async()=>{
+  const {questions}=await setup();fetchHandler=async()=>reply({error:{code:'DOCUMENT_NOT_FOUND',message:'Missing'}},404);
+  await questions.runQuestion();const before=calls.length;
+  await questions.runQuestion();assert.equal(calls.length,before);
+  assert.equal(element('#askScope').value,DOC);
+  element('#askScope').value='all';fetchHandler=async()=>reply(result('All explicitly selected'));
+  await questions.runQuestion();assert.equal(calls.at(-1).body.document_ids,null);
+});
+await check('saved-history GET failure cannot turn a rendered successful ask into generation failure',async()=>{
+  const {questions}=await setup('Scope',true);await settle();chatServer();
+  const ordinary=fetchHandler;
+  fetchHandler=(url,options)=>url.startsWith('/conversations/')&&(!options?.method||options.method==='GET')
+    ? reply({error:{code:'INTERNAL_ERROR',message:'History unavailable'}},503):ordinary(url,options);
+  element('#answerMode').value='ask';await questions.runQuestion();
+  assert.match(panel(),/Answer 1/);assert.doesNotMatch(panel(),/本次请求失败|id="retryQuestion"/);
+  assert.match(element('#toast').textContent,/历史.*刷新/);
+  assert.equal(calls.filter(c=>c.url==='/ask').length,1);
+  fetchHandler=async url=>url.includes('/pages/')?reply({text:'QUOTE_1'}):reply(metadata());
+  await click(renderedButton('#answerPanel',b=>b.dataset.citationId==='1'));
+  assert.equal(calls.at(-1).url,`/documents/${DOC}/pages/1`);
+});
+
+
+await check('a failed ask POST still shows generation failure and never claims history refresh failure',async()=>{
+  const {questions}=await setup('Scope',true);await settle();chatServer();const ordinary=fetchHandler;
+  fetchHandler=(url,options)=>url==='/ask'?reply({error:{code:'GENERATION_UNAVAILABLE',message:'Model unavailable'}},503):ordinary(url,options);
+  element('#answerMode').value='ask';await questions.runQuestion();
+  assert.match(panel(),/本次请求失败/);assert.match(panel(),/id="retryQuestion"/);
+  assert.doesNotMatch(element('#toast').textContent,/历史.*刷新/);
+});
+await check('late history failure cannot restore a completed answer after new question',async()=>{
+  const {questions}=await setup('Scope',true);await settle();chatServer();const ordinary=fetchHandler,pending=deferred();
+  fetchHandler=(url,options)=>url.startsWith('/conversations/')?pending.promise:ordinary(url,options);
+  element('#answerMode').value='ask';const run=questions.runQuestion();await settle();
+  assert.match(panel(),/Answer 1/);questions.newQuestion();
+  pending.resolve(reply({error:{code:'INTERNAL_ERROR',message:'Late history failure'}},503));await run;
+  assert.doesNotMatch(panel(),/Answer 1|本次请求失败/);
+  assert.doesNotMatch(element('#toast').textContent,/历史.*刷新/);
 });
 
 console.log(JSON.stringify({tests:results.length,passed:results.filter(item=>item.passed).length,failed:results.filter(item=>!item.passed).length,

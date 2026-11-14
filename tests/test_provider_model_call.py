@@ -286,3 +286,17 @@ class ConfigurationBoundaryRegressionTests(unittest.TestCase):
         self.assertEqual(same.api_key,first.api_key)
         with self.assertRaises(ServiceError):
             validated_config(settings('deepseek',thinking='disabled',api_key=None,endpoint='https://other.invalid/v1'),first)
+
+
+    def test_empty_query_fragment_delimiters_rejected_without_rejecting_escaped_paths(self):
+        for provider,protocol,base,extra in [('deepseek','openai','https://api.deepseek.com',{'thinking':'disabled'}),
+                ('ollama','ollama','http://127.0.0.1:11434',{})]:
+            for tail in ('?','#','?q=1','#part'):
+                with self.subTest(provider=provider,tail=tail):
+                    with self.assertRaises(ServiceError):
+                        validated_config(settings(provider,protocol=protocol,endpoint=base+'/v1'+tail,
+                            api_key=None if protocol=='ollama' else KEY,**extra),None)
+            for tail in ('','/','/v1','/custom/base','/custom%3Fbase%23part'):
+                config=validated_config(settings(provider,protocol=protocol,endpoint=base+tail,
+                    api_key=None if protocol=='ollama' else KEY,**extra),None)
+                self.assertEqual(config.endpoint,(base+tail).rstrip('/'))

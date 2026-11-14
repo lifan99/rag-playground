@@ -60,10 +60,13 @@ async def answer_question(
     # Historical assistant claims never become retrieval evidence.
     prior_questions = [m.content for m in (conversation_messages or []) if m.type == 'human'][-2:]
     retrieval_question = '\n'.join([*prior_questions, question])
+    # Preserve the original dense input; only lexical term selection prioritizes the new question.
+    priority = question if prior_questions and generation_strategy in ('fixed', 'fixed_retry') and mode != 'dense' else None
     snapshot = {} if generation_strategy == 'fixed_retry' else None
     evidence = await _retrieve_before_deadline(
         retrieval_question, document_ids, mode=mode, store=store, encoder=encoder,
         trace=trace, deadline=deadline, **({"snapshot": snapshot} if snapshot is not None else {}),
+        **({"priority_question": priority} if priority is not None else {}),
     )
     retrieval_ms = (time.monotonic() - started) * 1000
     record = trace.record
@@ -229,6 +232,7 @@ async def _retrieve_before_deadline(
     trace: QueryTrace,
     deadline: float,
     snapshot: dict | None = None,
+    priority_question: str | None = None,
 ) -> SearchResult:
     """在绝对截止时刻前等待检索；停止等待后，读取线程仍负责自己的结束清理。"""
     # 线程只能写副本。超时响应归档后，迟到读取不能再把 trace 改成成功。
@@ -240,7 +244,8 @@ async def _retrieve_before_deadline(
         try:
             return search_documents(store, question, document_ids,
                                     mode=mode, encoder=encoder, trace=snapshot_trace,
-                                    **({"snapshot": snapshot} if snapshot is not None else {}))
+                                    **({"snapshot": snapshot} if snapshot is not None else {}),
+                                    **({"priority_question": priority_question} if priority_question is not None else {}))
         finally:
             # 不能放在外层 await 的 finally：请求先超时，线程却可能仍在读资料。
             store.gate.leave()

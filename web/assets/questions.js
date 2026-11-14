@@ -37,11 +37,16 @@ export function updateScope(records = scopeRecords) {
   const previous = $('#askScope').value;
   const previousLabel = $('#askScope').selectedOptions[0]?.textContent;
   const current = records.find(doc => doc.document_id === previous);
-  const unavailable = hooks.isUnavailable(previous) || (current && !current.queryable);
-  $('#askScope').innerHTML = '<option value="all">全部可检索文档</option>' + records.filter(doc => doc.queryable).map(doc => `<option value="${esc(doc.document_id)}">${esc(docTitle(doc))}</option>`).join('');
-  // 分页列表缺少一个 ID 不能证明它已删除，保留仍有效的跨页选择。
-  if (previous !== 'all' && !current && !unavailable && previousLabel) $('#askScope').add(new Option(previousLabel, previous));
-  if (!unavailable && [...$('#askScope').options].some(option => option.value === previous)) $('#askScope').value = previous;
+  const unavailable = hooks.isUnavailable(previous) || (current ? !current.queryable : $('#askScope').selectedOptions[0]?.disabled);
+  $('#askScope').innerHTML = '<option value="all">全部可检索文档</option>' + records.filter(doc => doc.queryable && !hooks.isUnavailable(doc.document_id)).map(doc => `<option value="${esc(doc.document_id)}">${esc(docTitle(doc))}</option>`).join('');
+  // A missing page entry is not deletion. Even an unavailable selection stays explicit.
+  if (previous && previous !== 'all' && ![...$('#askScope').options].some(option => option.value === previous)) {
+    const option = new Option(previousLabel || '已选文档', previous);
+    option.disabled = !!unavailable;
+    if (unavailable && !option.textContent.endsWith('（不可用，请重新选择）')) option.textContent += '（不可用，请重新选择）';
+    $('#askScope').add(option);
+  }
+  if ([...$('#askScope').options].some(option => option.value === previous)) $('#askScope').value = previous;
   for (const side of ['A', 'B']) {
     const select = $('#compare' + side);
     if (!select) continue;
@@ -215,6 +220,10 @@ export async function runQuestion() {
   const question = $('#questionInput').value.trim();
   if (!question) { toast('请先描述问题。'); $('#questionInput').focus(); return; }
   const mode = $('#answerMode').value, scope = $('#askScope').value, retrievalMode = $('#retrievalMode').value;
+  const selected = scopeRecords.find(doc => doc.document_id === scope);
+  if (mode !== 'compare' && scope !== 'all' && (!scope || hooks.isUnavailable(scope) || selected?.queryable === false || $('#askScope').selectedOptions[0]?.disabled)) {
+    toast('所选文档不可检索，请显式选择其他已就绪文档或全部范围。'); return;
+  }
   if (retrievalMode !== 'lexical' && hooks.retrieval()?.vector.state !== 'ready') { toast('所选检索方式尚未就绪，请刷新状态或准备索引。'); return; }
   const strategy = $('#generationStrategy')?.value || 'fixed';
   const submission = {question, scope, mode, retrievalMode, strategy,
@@ -248,9 +257,15 @@ export async function runQuestion() {
     if (sequence !== questionSequence) return;
     renderResult(result, submission);
     if (mode === 'ask' && payload.conversation_id) {
-      const saved = await api('/conversations/' + encodeURIComponent(payload.conversation_id));
+      let saved;
+      try {
+        saved = await api('/conversations/' + encodeURIComponent(payload.conversation_id));
+      } catch (error) {
+        if (sequence !== questionSequence) return;
+        toast('回答已完成，但历史未能刷新；当前答案和引用已保留，请勿重复生成。');
+      }
       if (sequence !== questionSequence) return;
-      conversation = saved; renderConversation();
+      if (saved) { conversation = saved; renderConversation(); }
       if ($('#questionInput').value.trim() === submission.question) $('#questionInput').value = '';
     }
     if (!payload.conversation_id && mode !== 'compare') rememberQuestion(question);
@@ -260,7 +275,7 @@ export async function runQuestion() {
     if (['MODEL_CONFIG_CHANGED','MODEL_SESSION_EXPIRED','MODEL_SESSION_MISSING'].includes(error.code)) await hooks.refreshModel();
     if (sequence !== questionSequence) return;
     if (mode !== 'compare' && scope !== 'all' && (error.status === 410 || error.code === 'DOCUMENT_NOT_FOUND')) {
-      hooks.invalidateDocument(scope); updateScope(); toast('范围文档已删除或不存在，已切回全部可检索文档；不会自动重问。');
+      hooks.invalidateDocument(scope); updateScope(); toast('范围文档已删除或不存在，请显式选择新范围；不会自动重问。');
     }
     $('#answerPanel').innerHTML = `${submissionContext(submission)}${toolActions(error.agent)}<div class="qa-empty-state state-error"><h3>本次请求失败</h3><p>${esc(error.message)}${error.traceId ? ' · 诊断编号 ' + esc(error.traceId) : ''}</p><button class="secondary-button" id="retryQuestion">按当前输入重新提交</button>${error.code === 'GENERATION_NOT_CONFIGURED' ? '<button class="secondary-button" id="switchEvidence">按当前输入检索原文</button>' : ''}</div>`;
     await hooks.refreshRetrieval();

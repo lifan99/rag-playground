@@ -31,6 +31,22 @@ class AnsweringLifecycleTests(unittest.IsolatedAsyncioTestCase):
             model_client=self.model, generation_enabled=True,
         )
 
+    async def test_priority_only_changes_fixed_lexical_selection_not_dense_input_or_agent(self):
+        from langchain_core.messages import HumanMessage
+        for strategy,mode,priority in [('fixed','lexical','new topic'),('fixed_retry','hybrid','new topic'),
+            ('fixed','dense',None),('fixed_retry','dense',None),('agent','lexical',None),('tools','lexical',None)]:
+            captured=[]
+            def read(store,question,ids,**kwargs):
+                captured.append((question,kwargs.get('priority_question')))
+                return {'outcome':'insufficient_evidence','answer':'No evidence','citations':[],'follow_up_questions':[]}
+            with patch('rag_app.answering.search_documents',side_effect=read):
+                await answer_question('new topic',None,mode=mode,store=self.store,encoder=None,
+                    trace=self.trace,sessions=self.sessions,session_id=None,expected_revision=None,
+                    model_client=self.model,generation_enabled=True,generation_strategy=strategy,
+                    conversation_messages=[HumanMessage(content='old topic')])
+            self.assertEqual(captured,[('old topic\nnew topic',priority)])
+        self.model.call.assert_not_called()
+
     async def test_external_cancel_keeps_worker_fence_and_discards_late_trace(self):
         entered = threading.Event()
         release = threading.Event()

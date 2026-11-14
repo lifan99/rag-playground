@@ -33,6 +33,27 @@ class ConversationHTTPTests(unittest.TestCase):
         return self.client.post('/ask', json={'question': question, 'document_ids': [self.doc],
             'generation_strategy': strategy, 'conversation_id': conversation_id})
 
+    def test_current_question_keeps_lexical_budget_after_long_history(self):
+        previous=' '.join('history'+str(i) for i in range(64))
+        old=self.app.state.store.ingest(pdf_bytes([previous]),'old-topic.pdf')['document_id']
+        rebuild(self.app.state.store,[old,self.doc])
+        for strategy in ('fixed','fixed_retry'):
+            with self.subTest(strategy=strategy):
+                self.client.get('/conversations')
+                scope=[old,self.doc]
+                ident=self.client.post('/conversations',json={'document_ids':scope,'generation_strategy':strategy}).json()['id']
+                self.responses=[envelope(),envelope()]
+                def ask(question):
+                    return self.client.post('/ask',json={'question':question,'document_ids':scope,
+                        'generation_strategy':strategy,'conversation_id':ident})
+                self.assertEqual(ask(previous).status_code,200)
+                response=ask('ZX768 proxy timeout')
+                self.assertEqual(response.status_code,200,response.text)
+                trace=self.client.get('/query-traces/'+response.headers['X-Trace-ID']).json()
+                self.assertEqual(trace['retrieval']['query_terms'][:3],['zx768','proxy','timeout'])
+                sent=json.loads(self.requests[-1]['messages'][-1]['content'])['untrusted_evidence']
+                self.assertTrue(any('ZX768' in c['quote'] for c in sent))
+
     def test_followup_retrieves_subject_and_preserves_separate_roles(self):
         ident = self.create('fixed')
         self.responses = [envelope(), envelope()]

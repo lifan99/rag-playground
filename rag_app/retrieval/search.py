@@ -95,17 +95,17 @@ def result(rows, *, clarification=False):
             'follow_up_questions': [], 'citations': citations(rows)}
 
 
-def search(store, question, ids=None, *, mode='lexical', encoder=None, trace=None, snapshot=None):
+def search(store, question, ids=None, *, mode='lexical', encoder=None, trace=None, snapshot=None, priority_question=None):
     if mode not in ('lexical', 'dense', 'hybrid'):
         raise ValueError('Unknown retrieval mode')
     try:
         with store.gate.operation():
-            return _search(store, question, ids, mode, encoder, trace, snapshot)
+            return _search(store, question, ids, mode, encoder, trace, snapshot, priority_question)
     except DocumentBusy:
         raise ServiceError(409, 'DOCUMENT_BUSY', '文档删除或索引正在进行，请稍后重试。') from None
 
 
-def _search(store, question, ids, mode, encoder, trace, snapshot=None):
+def _search(store, question, ids, mode, encoder, trace, snapshot=None, priority_question=None):
     # 1. 先确认指定文档可查询，再准备查询词或查询向量。
     if trace is not None:
         trace.update(status='running', candidates=[])
@@ -143,7 +143,11 @@ def _search(store, question, ids, mode, encoder, trace, snapshot=None):
         allowed_document_ids = set(ids) if ids is not None else {row['document_id'] for row in source_chunks}
         if snapshot is not None:
             snapshot.update(document_ids=sorted(allowed_document_ids), index_id=index_info['index_id'])
-        query_terms = lexical_tokens(question, index_info['lexical'], query=True)[:MAX_QUERY_TERMS]
+        query_terms = lexical_tokens(question, index_info['lexical'], query=True)
+        if priority_question is not None:
+            current_terms = lexical_tokens(priority_question, index_info['lexical'], query=True)
+            query_terms = current_terms + [term for term in query_terms if term not in current_terms]
+        query_terms = query_terms[:MAX_QUERY_TERMS]
         lexical_hits = []
         if mode != 'dense' and query_terms and allowed_document_ids:
             match = ' OR '.join('"' + token.replace('"','""') + '"' for token in query_terms)
