@@ -60,9 +60,10 @@ async def answer_question(
     # Historical assistant claims never become retrieval evidence.
     prior_questions = [m.content for m in (conversation_messages or []) if m.type == 'human'][-2:]
     retrieval_question = '\n'.join([*prior_questions, question])
+    snapshot = {} if generation_strategy == 'fixed_retry' else None
     evidence = await _retrieve_before_deadline(
         retrieval_question, document_ids, mode=mode, store=store, encoder=encoder,
-        trace=trace, deadline=deadline,
+        trace=trace, deadline=deadline, **({"snapshot": snapshot} if snapshot is not None else {}),
     )
     retrieval_ms = (time.monotonic() - started) * 1000
     record = trace.record
@@ -70,7 +71,10 @@ async def answer_question(
         # 无证据时不要求模型配置；业务响应与诊断状态的名称各按已有契约保留。
         record["generation"]["status"] = "not_run_no_evidence"
         result: AskResult = {**evidence, "generation": {"status": "not_called"}}
-        if generation_strategy != 'fixed':
+        if generation_strategy == 'fixed_retry':
+            result['generation']['retry'] = {'performed': False, 'model_requests': 0, 'stop_reason': 'needs_clarification' if evidence['outcome'] == 'needs_clarification' else 'no_initial_evidence'}
+            record['generation']['retry'] = result['generation']['retry']
+        elif generation_strategy in ('tools', 'agent'):
             rounds, tools = (2, 1) if generation_strategy == 'tools' else (3, 3)
             state = {'mode': generation_strategy, 'model_rounds': 0, 'tool_calls': 0,
                      'max_model_rounds': rounds, 'max_tool_calls': tools, 'actions': [],
@@ -97,6 +101,10 @@ async def answer_question(
             common['conversation_messages'] = conversation_messages
         if generation_strategy == 'fixed':
             result = await _generate_answer(question, evidence["citations"], **common)
+        elif generation_strategy == 'fixed_retry':
+            from .retrieval.fixed_retry import generate_with_retry
+            result = await generate_with_retry(question, evidence['citations'], snapshot,
+                retrieve=_retrieve_before_deadline, trace=trace, store=store, mode=mode, encoder=encoder, **common)
         else:
             # Optional dependency is loaded only for an explicitly selected tool mode.
             from .retrieval.tool_loop import generate_with_tools
@@ -220,6 +228,7 @@ async def _retrieve_before_deadline(
     encoder: RetrievalEncoder | None,
     trace: QueryTrace,
     deadline: float,
+    snapshot: dict | None = None,
 ) -> SearchResult:
     """在绝对截止时刻前等待检索；停止等待后，读取线程仍负责自己的结束清理。"""
     # 线程只能写副本。超时响应归档后，迟到读取不能再把 trace 改成成功。
@@ -230,7 +239,8 @@ async def _retrieve_before_deadline(
     def read_snapshot() -> SearchResult:
         try:
             return search_documents(store, question, document_ids,
-                                    mode=mode, encoder=encoder, trace=snapshot_trace)
+                                    mode=mode, encoder=encoder, trace=snapshot_trace,
+                                    **({"snapshot": snapshot} if snapshot is not None else {}))
         finally:
             # 不能放在外层 await 的 finally：请求先超时，线程却可能仍在读资料。
             store.gate.leave()

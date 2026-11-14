@@ -1,6 +1,6 @@
 import {esc} from './ui.js';
 
-export const strategyNames = {fixed:'固定 RAG（基线）', tools:'只读工具调用', agent:'有限 Agent'};
+export const strategyNames = {fixed:'固定 RAG（基线）', fixed_retry:'固定 RAG · 补查一次', tools:'只读工具调用', agent:'有限 Agent'};
 
 export function toolActions(agent) {
   if (!agent || !['tools','agent'].includes(agent.mode)) return '';
@@ -18,4 +18,14 @@ export function toolActions(agent) {
     ${actions.length ? `<ol>${actions.map(action => `<li>${esc(names[action.tool] || '未知工具')} · ${esc(states[action.status] || '已停止')}${Number.isInteger(action.evidence_count) ? ` · ${action.evidence_count} 条证据` : ''}</li>`).join('')}</ol>` : '<p>没有执行工具。</p>'}
     <p><strong>停止原因：</strong>${esc(reasons[agent.stop_reason] || '请求已停止，请查看错误提示。')}</p>
     <small>这里只显示工具动作；回答仍需核对引用。</small></details>`;
+}
+
+export function retryActions(retry) {
+  if (!retry) return '';
+  const reasons = {no_initial_evidence:'首查没有证据', needs_clarification:'需要补充问题',
+    answered_initially:'首轮证据已足够', no_grounded_anchor:'没有可核验的补查线索',
+    query_unchanged:'补查查询没有变化', insufficient_time:'剩余时间不足',
+    no_new_evidence:'补查没有新证据', new_evidence_excluded_by_budget:'新证据无法装入上下文',
+    answered_after_retry:'补查后完成回答', still_insufficient:'补查后仍缺少依据'};
+  return `<details class="tool-actions"><summary>补查${retry.performed ? '已执行' : '未执行'} · 模型请求 ${esc(retry.model_requests)} / 2 次</summary><p>${esc(reasons[retry.stop_reason] || '请求已停止')}</p></details>`;
 }

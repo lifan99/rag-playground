@@ -1,6 +1,6 @@
 import {$, esc, safeUrl, docTitle, toast, rememberQuestion, history, clearHistory} from './ui.js';
 import {api, jsonPost} from './http.js';
-import {strategyNames, toolActions} from './tool-actions.js';
+import {strategyNames, toolActions, retryActions} from './tool-actions.js';
 
 let asking = false, questionSequence = 0, questionController = null, lastResultIds = new Set();
 let currentCitations = new Map();
@@ -126,7 +126,7 @@ function renderResult(result, submission) {
       ${sourceUrl ? `<a href="${esc(sourceUrl)}" target="_blank" rel="noopener noreferrer">查看登记的来源 ↗</a>` : '<p>来源地址未提供</p>'}</details></article>`;
   }).join('');
   $('#answerPanel').innerHTML = `${submissionContext(submission)}<div class="qa-result-header"><h2>${title}</h2><span class="result-label">${found ? '未作模型生成' : result.outcome === 'answered' ? '请核对引用' : '不生成无依据结论'}</span></div>
-    ${toolActions(result.generation?.agent)}<div class="qa-body"><div class="answer-prose">${markdown(result.answer,sources)}</div>
+    ${toolActions(result.generation?.agent)}${retryActions(result.generation?.retry)}<div class="qa-body"><div class="answer-prose">${markdown(result.answer,sources)}</div>
     ${result.follow_up_questions?.length ? `<ul class="follow-up">${result.follow_up_questions.map(question => `<li>${esc(question)}</li>`).join('')}</ul><p class="qa-answer-note">请把必要信息补充到问题框，再重新提交。</p>` : ''}</div>
     ${sources.length ? `<section class="qa-evidence" aria-label="证据与来源"><h3>来源引用</h3>${sourceCards}</section>` : ''}
     <details class="result-details"><summary>检索信息</summary><span data-result-mode="${esc(retrievalMode)}">${esc(retrievalNames[retrievalMode])}</span></details>`;

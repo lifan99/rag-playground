@@ -293,5 +293,17 @@ await check('chat completion preserves the next question drafted while waiting',
   assert.equal(element('#questionInput').value,'Unsent next question B');
 });
 
+
+await check('fixed retry sends explicit strategy and displays actual request count without changing search',async()=>{
+  const {questions}=await setup();element('#answerMode').value='ask';element('#generationStrategy').value='fixed_retry';
+  fetchHandler=async()=>reply({...result('Supported answer',[citation()]),outcome:'answered',
+    generation:{retry:{performed:true,model_requests:2,stop_reason:'answered_after_retry'}}});
+  await questions.runQuestion();assert.equal(calls[0].body.generation_strategy,'fixed_retry');
+  assert.match(panel(),/补查后完成回答/);assert.match(panel(),/模型请求 2 \/ 2 次/);
+  element('#answerMode').value='search';fetchHandler=async()=>reply(result('Evidence'));
+  await questions.runQuestion();assert.equal(calls.at(-1).url,'/search');
+  assert.equal(calls.at(-1).body.generation_strategy,undefined);
+});
+
 console.log(JSON.stringify({tests:results.length,passed:results.filter(item=>item.passed).length,failed:results.filter(item=>!item.passed).length,
   mode:'real_controllers_controlled_fetch_light_dom_no_browser_layout',results},null,2));

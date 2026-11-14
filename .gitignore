@@ -188,3 +188,7 @@
 !/web/assets/tool-actions.js
 !/web/assets/ui.js
 !/web/index.html
+!/rag_app/retrieval/fixed_retry.py
+!/tests/test_fixed_retry.py
+!/tests/frontend/fixed-retry.mjs
+!/docs/fixed-retry.md

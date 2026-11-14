@@ -129,7 +129,7 @@ class Question(BaseModel):
 
 
 class AskQuestion(Question):
-    generation_strategy: Literal['fixed', 'tools', 'agent'] = 'fixed'
+    generation_strategy: Literal['fixed', 'fixed_retry', 'tools', 'agent'] = 'fixed'
     conversation_id: StrictStr | None = None
 
     @field_validator('conversation_id')
@@ -153,7 +153,7 @@ class ConversationSettings(BaseModel):
     model_config = ConfigDict(extra='forbid')
     document_ids: list[StrictStr] | None = None
     retrieval_mode: Literal['lexical', 'dense', 'hybrid'] = 'lexical'
-    generation_strategy: Literal['fixed', 'tools', 'agent'] = 'fixed'
+    generation_strategy: Literal['fixed', 'fixed_retry', 'tools', 'agent'] = 'fixed'
 
     @field_validator('document_ids')
     @classmethod

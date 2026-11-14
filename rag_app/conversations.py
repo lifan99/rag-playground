@@ -199,6 +199,9 @@ class Conversations:
             agent = result.get('generation', {}).get('agent')
             if agent:
                 safe_result['generation'] = {'agent': {key: deepcopy(agent[key]) for key in AGENT_FIELDS if key in agent}}
+        if safe_result is not None and result.get('generation', {}).get('retry'):
+            safe_result.setdefault('generation', {})['retry'] = {key: deepcopy(result['generation']['retry'][key])
+                for key in ('performed', 'model_requests', 'stop_reason') if key in result['generation']['retry']}
         sources = []
         refs = [*(safe_result or {}).get('citations', []), *source_refs]
         for document, page in dict.fromkeys((ref['document_id'], ref['page_number']) for ref in refs):

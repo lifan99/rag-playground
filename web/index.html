@@ -54,6 +54,7 @@
                   <details class="query-options" id="strategyOptions"><summary>回答方式</summary>
                     <label for="generationStrategy">生成回答时使用</label><select id="generationStrategy">
                       <option value="fixed">固定 RAG（基线，1 次模型请求）</option>
+                      <option value="fixed_retry">固定 RAG · 缺证据时补查一次（最多 2 次模型请求，可能增加耗时与用量）</option>
                       <option value="tools">只读工具调用（最多 2 次模型请求 / 1 次工具）</option>
                       <option value="agent">有限 Agent（最多 3 次模型请求 / 3 次工具）</option>
                     </select><p class="field-help">工具只检索文档和读取原文页，总时限最多 60 秒。请选择支持原生工具调用的 OpenAI 兼容模型并关闭思考模式；不同服务的真实兼容性需分别验证。未指定单篇文档时，工具范围限定为首次检索命中的文档。</p>

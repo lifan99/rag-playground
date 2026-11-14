@@ -95,17 +95,17 @@ def result(rows, *, clarification=False):
             'follow_up_questions': [], 'citations': citations(rows)}
 
 
-def search(store, question, ids=None, *, mode='lexical', encoder=None, trace=None):
+def search(store, question, ids=None, *, mode='lexical', encoder=None, trace=None, snapshot=None):
     if mode not in ('lexical', 'dense', 'hybrid'):
         raise ValueError('Unknown retrieval mode')
     try:
         with store.gate.operation():
-            return _search(store, question, ids, mode, encoder, trace)
+            return _search(store, question, ids, mode, encoder, trace, snapshot)
     except DocumentBusy:
         raise ServiceError(409, 'DOCUMENT_BUSY', '文档删除或索引正在进行，请稍后重试。') from None
 
 
-def _search(store, question, ids, mode, encoder, trace):
+def _search(store, question, ids, mode, encoder, trace, snapshot=None):
     # 1. 先确认指定文档可查询，再准备查询词或查询向量。
     if trace is not None:
         trace.update(status='running', candidates=[])
@@ -141,6 +141,8 @@ def _search(store, question, ids, mode, encoder, trace):
             AND NOT EXISTS(SELECT 1 FROM document_deletions x WHERE x.document_id=d.document_id)
             ORDER BY ch.chunk_id''')]
         allowed_document_ids = set(ids) if ids is not None else {row['document_id'] for row in source_chunks}
+        if snapshot is not None:
+            snapshot.update(document_ids=sorted(allowed_document_ids), index_id=index_info['index_id'])
         query_terms = lexical_tokens(question, index_info['lexical'], query=True)[:MAX_QUERY_TERMS]
         lexical_hits = []
         if mode != 'dense' and query_terms and allowed_document_ids:
