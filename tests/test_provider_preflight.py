@@ -60,7 +60,7 @@ class ProviderPreflightTests(unittest.IsolatedAsyncioTestCase):
             for case in preflight.CASES:
                 self.assertEqual(len({sample['input_hash'] for sample in manifest['samples'] if sample['case'] == case}), 1)
                 self.assertEqual(len({sample['prompt_hash'] for sample in manifest['samples'] if sample['case'] == case}), 1)
-            self.assertEqual(manifest['prompt_version'], 'technical-support/1')
+            self.assertEqual(manifest['prompt_version'], 'technical-support/2')
             encoded = ''.join(file.read_text() for file in out.iterdir())
             for forbidden in ('synthetic-offline-only-key', 'Authorization', 'api_key', 'messages', 'ZX9137'):
                 self.assertNotIn(forbidden, encoded)

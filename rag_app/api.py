@@ -18,7 +18,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.responses import Response
-from anyio import move_on_after, to_thread
+from anyio import CancelScope, move_on_after, to_thread
 from pydantic import BaseModel, ConfigDict, StrictBool, StrictStr, field_validator
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException
@@ -220,6 +220,25 @@ def create_app(data_dir=None, frontend=None, max_file_bytes=MAX_FILE_BYTES, *, t
     sessions = model_sessions or ModelSessionStore()
     from .conversations import Conversations, COOKIE as CONVERSATION_COOKIE, context_messages
     conversations = Conversations(store.root, store)
+    deletion_tasks = set()
+    closing = False
+
+    async def finish_deletions():
+        # Native writes cannot be killed safely. Keep their event loop and
+        # conversation saver alive until completion, even if shutdown is cancelled.
+        # This wait has no hard timeout; forced process exit uses pending recovery.
+        if not deletion_tasks:
+            return
+        pending = asyncio.gather(*deletion_tasks, return_exceptions=True)
+        interrupted = None
+        with CancelScope(shield=True):
+            while not pending.done():
+                try:
+                    await asyncio.shield(pending)
+                except asyncio.CancelledError as error:
+                    interrupted = error
+        if interrupted is not None:
+            raise interrupted
     traces = TraceArchive(Path(trace_dir) if trace_dir is not None else store.root / "traces",
                           blocked_documents=store.has_deleted_documents)
     if embedding_model_dir is not None and embedding_encoder is not None:
@@ -257,6 +276,8 @@ def create_app(data_dir=None, frontend=None, max_file_bytes=MAX_FILE_BYTES, *, t
 
     @asynccontextmanager
     async def lifespan(app):
+        nonlocal closing
+        closing = False
         # Optional job mode takes ownership before Store.initialize can recover
         # received uploads. The synchronous exit joins the actual worker thread.
         with worker if worker is not None else nullcontext():
@@ -285,10 +306,14 @@ def create_app(data_dir=None, frontend=None, max_file_bytes=MAX_FILE_BYTES, *, t
                 try:
                     yield
                 finally:
-                    sessions.close()
-                    expiry.cancel()
-                    with suppress(asyncio.CancelledError):
-                        await expiry
+                    closing = True
+                    try:
+                        await finish_deletions()
+                    finally:
+                        sessions.close()
+                        expiry.cancel()
+                        with suppress(asyncio.CancelledError):
+                            await expiry
 
     def recover_deletions():
         after, attempted = "", 0
@@ -621,7 +646,19 @@ def create_app(data_dir=None, frontend=None, max_file_bytes=MAX_FILE_BYTES, *, t
             # Store.delete holds the existing exclusive document gate while this
             # callback purges history. Failure preserves its pending-delete state.
             asyncio.run_coroutine_threadsafe(conversations.purge_document(document), loop).result()
-        return await run_owned(store.delete, ident, purge_history)
+        if closing:
+            raise ServiceError(503, 'SERVICE_STOPPING', '本地服务正在停止，不能开始新的删除操作。')
+        # Request cancellation abandons only the response, never this owned write.
+        task = asyncio.create_task(run_owned(store.delete, ident, purge_history))
+        deletion_tasks.add(task)
+        def finished(completed):
+            deletion_tasks.discard(completed)
+            if not completed.cancelled():
+                error = completed.exception()
+                if error is not None:
+                    log_failure('delete_request_finish', ident, error)
+        task.add_done_callback(finished)
+        return await asyncio.shield(task)
 
     @app.get("/document-deletions/{ident}", response_model=DeletionStateResponse)
     def deletion_state(ident: str):

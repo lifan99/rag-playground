@@ -15,12 +15,13 @@ from tests.test_retrieval_api import FakeEncoder
 from evaluation.run import execute
 from evaluation.metrics import evaluate, main
 
-FIXTURE=Path(__file__).resolve().parents[1]/'evaluation/fixtures/sqlite_technical_v1'
+from tests.evaluation_fixture import build_evaluation_fixture
 
 class DescriptionDiagnosticsTests(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
         self.root=Path(self.tmp.name)
+        self.fixture=build_evaluation_fixture(self.root/'fixture')
 
     @unittest.skipUnless(importlib.util.find_spec('numpy'), 'Optional vector checks require NumPy')
     def test_three_modes_describe_actual_scores_and_selection(self):
@@ -66,7 +67,7 @@ class DescriptionDiagnosticsTests(unittest.TestCase):
         configs=[]
         def observe(*args,**kwargs):
             value=search(*args,**kwargs);configs.append(kwargs['trace']['config']);return value
-        with patch('evaluation.run.search_index',observe):good=execute(FIXTURE,self.root/'good')
+        with patch('evaluation.run.search_index',observe):good=execute(self.fixture,self.root/'good')
         self.assertEqual(good['status'],'completed')
         self.assertTrue(all(config==good['retrieval'] for config in configs))
         self.assertEqual(evaluate(self.root/'good','reference')['status'],'complete')
@@ -75,7 +76,7 @@ class DescriptionDiagnosticsTests(unittest.TestCase):
             return search(store,question,*args,**kwargs)
         log=io.StringIO()
         with contextlib.redirect_stderr(log),patch('evaluation.run.search_index',fail_one):
-            failed=execute(FIXTURE,self.root/'failed')
+            failed=execute(self.fixture,self.root/'failed')
         self.assertEqual((failed['status'],failed['attempted'],failed['ok'],failed['failed']),('partial',16,15,1))
         summary=evaluate(self.root/'failed','reference')
         self.assertEqual(summary['answerable_denominator'],12);self.assertIsNone(summary['means'])

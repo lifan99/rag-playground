@@ -101,6 +101,7 @@
 !/tests/current_retrieval_export_probe.py
 !/tests/deletion_crash_probe.py
 !/tests/fixtures.py
+!/tests/evaluation_fixture.py
 !/tests/frontend/citation-location.mjs
 !/tests/frontend/durable-imports.mjs
 !/tests/frontend/indexing-jobs.mjs

@@ -8,6 +8,8 @@ PYTHONDONTWRITEBYTECODE=1 python -m tests.run_offline
 
 此入口创建独立临时目录并设置 TMPDIR，安装随项目交付的 `tests/sqlite_isolation.py` guard，禁止测试连接目录外 SQLite 与真实网络。crash child 只允许自身 target 在父进程明确传入的 TMPDIR 内（不能等于根目录），继续使用同一 guard，不允许网络或再创建子进程。单活动索引的失败回滚、删除与重启断言由当前测试覆盖；已删除的多代机制测试变更单另随验收包保留。
 
+默认评测契约测试通过 `tests/evaluation_fixture.py` 在隔离临时目录生成确定性 PDF、页文本、块身份及 16 题标签。内容完全虚构，不读取本机 `evaluation/fixtures/sqlite_technical_v1`；这些标签只用于格式、来源校验、失败分母与评分程序契约，不是历史公共资料的质量成绩。哈希、页内范围、qrels、问题完整性和部分失败断言仍执行，生成 PDF 和输出不加入 Git。历史公共资料诊断需单独准备对应资料并显式运行 `evaluation.run --fixture ... --out ...`，不属于默认纯合成回归；本次未执行。
+
 ## 历史基线环境问题（阶段二）
 
 以下 118 项是当时结果，不是当前测试数。基线环境问题单独归因：原先的 deletion_crash_probe.py 从项目父目录导入某次任务的 sqlite_isolation.py，并硬编码 ROOT.parent/tmp；调用者还必须预设 TMPDIR。首次基线 5 个 KeyError；补 TMPDIR 后发现缺 helper。恢复第一阶段正式 review 中原版 helper、满足原环境后，**未修改基线源码的 118 项全部通过**。随后仅把同一 helper 纳入 tests 包并按显式临时根定位，解决可搬移性；这不是检索或切分质量改善。

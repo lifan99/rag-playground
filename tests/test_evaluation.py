@@ -12,7 +12,7 @@ from evaluation.fixture import load_fixture, FixtureError
 from evaluation.metrics import score_ranking, covered, evaluate, validate_run
 from evaluation.run import execute
 from rag_app.errors import ServiceError
-FIXTURE = Path(__file__).resolve().parents[1] / 'evaluation/fixtures/sqlite_technical_v1'
+from tests.evaluation_fixture import build_evaluation_fixture
 
 def manual_fixture():
 
@@ -23,6 +23,22 @@ def manual_fixture():
     return (catalog, groups)
 
 class MetricBoundaryTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix='rag-metric-contract-')
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.fixture = build_evaluation_fixture(self.root / 'fixture')
+
+    def test_generated_fixture_is_deterministic_and_source_spans_are_valid(self):
+        other = build_evaluation_fixture(self.root / 'second')
+        self.assertEqual({p.name: p.read_bytes() for p in self.fixture.iterdir()},
+                         {p.name: p.read_bytes() for p in other.iterdir()})
+        checked = load_fixture(self.fixture)
+        self.assertEqual(checked['manifest']['fixture_origin'], 'generated_invented_text_not_public_benchmark')
+        self.assertEqual(len(checked['documents']), 3)
+        self.assertEqual({q['scope_source_ids'][0] for q in checked['questions'] if q['scope_source_ids']},
+                         set(checked['documents']))
+        self.assertTrue(any(c['page_number'] == 2 for c in checked['chunks'].values()))
 
     def test_manual_two_fact_groups_and_alternatives(self):
         catalog, groups = manual_fixture()
@@ -53,7 +69,7 @@ class MetricBoundaryTests(unittest.TestCase):
         self.assertFalse(covered(span, [{**catalog['A'], 'revision_id': 'different'}]))
 
     def test_frozen_fixture_labels_are_complete_and_multifact_questions_exist(self):
-        fixture = load_fixture(FIXTURE)
+        fixture = load_fixture(self.fixture)
         self.assertEqual(len(fixture['questions']), 16)
         self.assertEqual(sum((q['expected_kind'] == 'answerable' for q in fixture['questions'])), 12)
         for ident in ['W01', 'W03']:
@@ -63,7 +79,7 @@ class MetricBoundaryTests(unittest.TestCase):
         for change in ['hash', 'span', 'qrels', 'question']:
             with self.subTest(change=change), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory) / 'fixture'
-                shutil.copytree(FIXTURE, root)
+                shutil.copytree(self.fixture, root)
                 if change == 'hash':
                     with (root / 'transaction.pdf').open('ab') as stream:
                         stream.write(b'synthetic corruption')
@@ -87,9 +103,11 @@ class RunBoundaryTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory(prefix='rag-diagnostic-contract-')
+        cls.addClassCleanup(cls.tmp.cleanup)
         cls.root = Path(cls.tmp.name)
         cls.run_dir = cls.root / 'run'
-        cls.result = execute(FIXTURE, cls.run_dir)
+        cls.fixture = build_evaluation_fixture(cls.root / 'fixture')
+        cls.result = execute(cls.fixture, cls.run_dir)
         if cls.result['status'] != 'completed':
             raise AssertionError(cls.result)
 
@@ -142,7 +160,7 @@ class RunBoundaryTests(unittest.TestCase):
                 raise ServiceError(503, 'PERSIST_FAILED', 'synthetic')
             return original(store, question, *args, **kwargs)
         with patch('evaluation.run.search_index', fail_one):
-            result = execute(FIXTURE, self.root / 'failed-run')
+            result = execute(self.fixture, self.root / 'failed-run')
         self.assertEqual((result['status'], result['ok'], result['failed']), ('partial', 15, 1))
         summary = evaluate(self.root / 'failed-run', 'reference')
         self.assertEqual(summary['status'], 'partial')

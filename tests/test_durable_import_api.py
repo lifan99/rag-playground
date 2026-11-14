@@ -113,27 +113,59 @@ class DurableImportAPITests(unittest.TestCase):
             return original(*arguments, **keywords)
         return call
 
-    async def cancel_owned_write(self, app, invoke, entered, release, *, prepare=None, gate_held=False):
+    async def cancel_owned_write(self, app, invoke, entered, release, *, prepare=None, gate_held=False,
+                                 shutdown_waits=False, cancel_shutdown=False, expect_process_lock=True):
         lifespan = app.router.lifespan_context(app)
         await lifespan.__aenter__()
-        closed, pending = False, None
+        closed, pending, shutdown = False, None, None
         try:
             if prepare is not None:
-                prepare()
+                prepared = prepare()
+                if asyncio.iscoroutine(prepared):
+                    await prepared
             pending = asyncio.create_task(invoke())
             await wait_async(entered.is_set)
             pending.cancel()
             with self.assertRaises(asyncio.CancelledError):
                 await pending
-            await lifespan.__aexit__(None, None, None)
+            if shutdown_waits:
+                shutdown = asyncio.create_task(lifespan.__aexit__(None, None, None))
+                # Shutdown sets closing before its first wait; the new delete
+                # must be rejected without touching an existing source.
+                await asyncio.sleep(0)
+                with self.assertRaises(ServiceError) as denied:
+                    await invoke()
+                self.assertEqual(denied.exception.code, 'SERVICE_STOPPING')
+                self.assertFalse(shutdown.done())
+                self.assertIsNotNone(app.state.conversations.saver)
+                if expect_process_lock:
+                    self.assertTrue(self.lock_held())
+                if gate_held:
+                    with self.assertRaises(DocumentBusy):
+                        with app.state.store.gate.exclusive():
+                            pass
+                if cancel_shutdown:
+                    shutdown.cancel()
+                    await asyncio.sleep(0)
+                    self.assertFalse(shutdown.done())
+                    self.assertIsNotNone(app.state.conversations.saver)
+                release.set()
+                try:
+                    await asyncio.wait_for(asyncio.shield(shutdown), 8)
+                except asyncio.CancelledError:
+                    if not cancel_shutdown:
+                        raise
+                self.assertEqual(shutdown.cancelled(), cancel_shutdown)
+            else:
+                await lifespan.__aexit__(None, None, None)
+                self.assertIsNone(app.state.job_worker._lock_file)
+                self.assertTrue(self.lock_held())
+                if gate_held:
+                    with self.assertRaises(DocumentBusy):
+                        with app.state.store.gate.exclusive():
+                            pass
+                release.set()
             closed = True
-            self.assertIsNone(app.state.job_worker._lock_file)
-            self.assertTrue(self.lock_held())
-            if gate_held:
-                with self.assertRaises(DocumentBusy):
-                    with app.state.store.gate.exclusive():
-                        pass
-            release.set()
             await wait_async(lambda: not self.lock_held())
         finally:
             release.set()
@@ -144,7 +176,11 @@ class DurableImportAPITests(unittest.TestCase):
             elif pending is not None and not pending.cancelled():
                 pending.exception()
             if not closed:
-                await lifespan.__aexit__(None, None, None)
+                if shutdown is not None:
+                    with suppress(asyncio.CancelledError):
+                        await asyncio.wait_for(asyncio.shield(shutdown), 8)
+                else:
+                    await lifespan.__aexit__(None, None, None)
             await wait_async(lambda: not self.lock_held())
 
     def test_default_compatibility_and_disabled_reads_do_not_create_optional_storage(self):
@@ -570,18 +606,87 @@ class DurableImportAPITests(unittest.TestCase):
         self.assertTrue(app.state.store.get(document['document_id'])['queryable'])
 
     def test_document_delete_cancellation_keeps_lock_through_archive_purge_and_file_removal(self):
-        app = self.app(background_jobs=True)
+        self.check_delete_shutdown()
+
+    def test_delete_shutdown_cancellation_still_drains_before_closing_conversations(self):
+        self.check_delete_shutdown(cancel_shutdown=True)
+
+    def test_default_delete_shutdown_also_keeps_conversation_dependency_alive(self):
+        self.check_delete_shutdown(background_jobs=False)
+
+    def test_cancelled_delete_failure_is_logged_pending_and_recovered_on_restart(self):
+        self.check_delete_shutdown(purge_error=True)
+
+    def check_delete_shutdown(self, *, background_jobs=True, cancel_shutdown=False, purge_error=False):
+        app = self.app(background_jobs=background_jobs)
         entered, release = threading.Event(), threading.Event()
-        document = {}
-        def prepare():
+        document, chat = {}, {}
+        owner = str(uuid4())
+        async def prepare():
             document.update(app.state.store.ingest(self.content, 'synthetic.pdf'))
+            chat.update(await app.state.conversations.create(owner, {
+                'document_ids': [document['document_id']], 'retrieval_mode': 'lexical',
+                'generation_strategy': 'fixed'}))
+            await app.state.conversations.append(owner, chat, 'SYNTHETIC_DELETE_QUESTION', result={
+                'outcome': 'answered', 'answer': 'SYNTHETIC_DELETE_ANSWER',
+                'citations': [{'document_id': document['document_id'], 'page_number': 1,
+                               'quote': 'SYNTHETIC_DELETE_QUOTE'}], 'follow_up_questions': []})
         endpoint = self.endpoint(app, '/documents/{ident}', 'DELETE')
         archive = app.state.traces
-        with patch.object(archive, 'purge_document', side_effect=self.pause_actual_call(archive.purge_document, entered, release)):
-            asyncio.run(self.cancel_owned_write(app, lambda: endpoint(document['document_id'], EmptyBody()),
-                                               entered, release, prepare=prepare, gate_held=True))
-        self.assertEqual(app.state.store.deletion_status(document['document_id'])['state'], 'complete')
-        self.assertFalse((self.root / 'originals' / (document['document_id'] + '.pdf')).exists())
+        paused = self.pause_actual_call(archive.purge_document, entered, release)
+        def purge(ident):
+            paused(ident)
+            if purge_error:
+                raise OSError('synthetic archive failure')
+        with patch.object(archive, 'purge_document', side_effect=purge):
+            if purge_error:
+                with self.assertLogs('rag_app.documents.records', level='ERROR') as captured:
+                    asyncio.run(self.cancel_owned_write(app, lambda: endpoint(document['document_id'], EmptyBody()),
+                        entered, release, prepare=prepare, gate_held=True, shutdown_waits=True))
+                self.assertIn('operation=delete_finish', '\n'.join(captured.output))
+            else:
+                asyncio.run(self.cancel_owned_write(app, lambda: endpoint(document['document_id'], EmptyBody()),
+                    entered, release, prepare=prepare, gate_held=True, shutdown_waits=True,
+                    cancel_shutdown=cancel_shutdown, expect_process_lock=background_jobs))
+        self.assertIsNone(app.state.conversations.saver)
+        ident = document['document_id']
+        original = self.root / 'originals' / (ident + '.pdf')
+        self.assertEqual(app.state.store.deletion_status(ident)['state'], 'pending' if purge_error else 'complete')
+        self.assertEqual(original.exists(), purge_error)
+        self.assertTrue(app.state.store.has_deleted_documents({ident}))
+        with app.state.store.connection() as connection:
+            self.assertEqual(connection.execute('SELECT COUNT(*) FROM pages WHERE document_id=?', (ident,)).fetchone()[0], 0)
+
+        async def committed_history():
+            # Read the committed checkpoint without Conversations.open(): its
+            # startup invalidation could otherwise conceal a missed live purge.
+            import aiosqlite
+            from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+            from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+            async with aiosqlite.connect(app.state.conversations.path) as connection:
+                saver = AsyncSqliteSaver(connection, serde=JsonPlusSerializer(allowed_msgpack_modules=[]))
+                checkpoint = await saver.aget_tuple(app.state.conversations.config(owner, chat['id']))
+                return checkpoint.checkpoint['channel_values']['conversation']
+        committed = asyncio.run(committed_history())
+        self.assertEqual(committed['turns'][0]['status'], 'completed' if purge_error else 'source_invalid')
+        if not purge_error:
+            self.assertIsNone(committed['turns'][0]['result'])
+            for marker in ('SYNTHETIC_DELETE_QUESTION', 'SYNTHETIC_DELETE_ANSWER', 'SYNTHETIC_DELETE_QUOTE'):
+                self.assertNotIn(marker, json.dumps(committed))
+
+        # Reopen the actual SQLite saver, not a mock. Startup recovery must not
+        # restore the source or leave associated chat content visible.
+        restarted = self.app(background_jobs=background_jobs)
+        with TestClient(restarted) as client:
+            self.assertEqual(restarted.state.store.deletion_status(ident)['state'], 'complete')
+            self.assertFalse(original.exists())
+            client.cookies.set('rag_conversation_owner', owner)
+            saved = client.get('/conversations/' + chat['id']).json()
+            self.assertEqual(saved['turns'][0]['status'], 'source_invalid')
+            self.assertIsNone(saved['turns'][0]['result'])
+            self.assertEqual(saved['turns'][0]['sources'], [])
+            for marker in ('SYNTHETIC_DELETE_QUESTION', 'SYNTHETIC_DELETE_ANSWER', 'SYNTHETIC_DELETE_QUOTE'):
+                self.assertNotIn(marker, json.dumps(saved))
 
     def test_cancelled_ledger_mutation_keeps_ownership_until_actual_write_returns(self):
         app = self.app(background_jobs=True)
