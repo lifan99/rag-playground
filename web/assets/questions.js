@@ -7,7 +7,9 @@ let currentCitations = new Map();
 let activeSubmission = null;
 let hooks, scopeRecords = [];
 let conversation = null, conversationList = [];
-let comparisonVisible = false, savedQuestionPanel = null;
+// Confirmed chat answers belong to conversation.turns. Other panel states retain
+// their data and owner, never a second HTML/citation snapshot of the same result.
+let comparisonVisible = false, questionPanel = null;
 const chatEnabled = () => $('#chatTranscript')?.dataset?.chat === 'enabled';
 const storedConversation = () => { try { return localStorage.getItem('ragActiveConversation'); } catch { return null; } };
 function rememberConversation(id) { try { if (id) localStorage.setItem('ragActiveConversation', id); else localStorage.removeItem('ragActiveConversation'); } catch {} }
@@ -17,20 +19,9 @@ export function setComparisonMode(next) {
   if (next === comparisonVisible) return;
   comparisonVisible = next;
   if (next) {
-    savedQuestionPanel = {html: $('#answerPanel').innerHTML, hidden: $('#answerPanel').hidden,
-      citations: new Map(currentCitations), ids: new Set(lastResultIds)};
     currentCitations.clear(); lastResultIds.clear();
     $('#answerPanel').innerHTML = ''; $('#answerPanel').hidden = true;
-  } else if (conversation) {
-    renderConversation();
-  } else if (savedQuestionPanel) {
-    const valid = ![...savedQuestionPanel.ids].some(id => hooks.isUnavailable(id));
-    currentCitations = valid ? savedQuestionPanel.citations : new Map();
-    lastResultIds = valid ? savedQuestionPanel.ids : new Set();
-    $('#answerPanel').innerHTML = valid ? savedQuestionPanel.html : '<p>引用文档已删除，请重新查询。</p>';
-    $('#answerPanel').hidden = valid ? savedQuestionPanel.hidden : false;
-  }
-  if (!next) savedQuestionPanel = null;
+  } else renderQuestionView();
 }
 export function updateScope(records = scopeRecords) {
   scopeRecords = records;
@@ -61,18 +52,21 @@ export function updateScope(records = scopeRecords) {
   if ($('#compareAvailability')) $('#compareAvailability').textContent = ready < 2 ? '本页不足两篇已就绪 PDF；可在管理页切换文档页，或上传并完成索引后刷新。跨页已选文档会保留。' : '可选择本页文档；跨页已选文档会保留。对比问题会保留在输入框中。';
 }
 export function invalidateDocument(ident) {
+  let changed = false;
   if (conversation) {
     for (const turn of conversation.turns) if (turn.result?.citations?.some(c => c.document_id === ident)) {
-      turn.status = 'source_invalid'; turn.question = '关联来源已删除，历史内容已清理'; turn.result = null;
+      invalidateTurn(turn); changed = true;
     }
-    if ($('#answerMode').value !== 'compare') renderConversation();
   }
-  if (lastResultIds.has(ident)) {
+  if (questionPanel?.result?.citations?.some(c => c.document_id === ident)) {
+    questionPanel = {...questionPanel, kind:'invalid', result:null}; changed = true;
+  }
+  if (comparisonVisible && lastResultIds.has(ident)) {
     lastResultIds.clear();
     currentCitations.clear();
     $('#answerPanel').innerHTML = '<div class="qa-empty-state"><h3>引用文档已删除或撤下</h3><p>先前结果已清除，请重新查询。</p></div>';
     $('#answerPanel').hidden = false;
-  }
+  } else if (!comparisonVisible && changed) renderQuestionView();
   updateScope();
 }
 function markdown(text, citations = []) {
@@ -142,12 +136,46 @@ function settingsFor(submission) {
   return {document_ids: submission.scope === 'all' ? null : [submission.scope],
     retrieval_mode: submission.retrievalMode, generation_strategy: submission.strategy};
 }
+function invalidateTurn(turn) {
+  turn.status = 'source_invalid'; turn.question = '关联来源已删除，历史内容已清理'; turn.result = null;
+}
+function renderPanel(view) {
+  const {kind, submission, error} = view;
+  if (kind === 'result') { renderResult(view.result, submission); return; }
+  let message;
+  if (kind === 'error') {
+    message = `${toolActions(error.agent)}<div class="qa-empty-state state-error"><h3>本次请求失败</h3><p>${esc(error.message)}${error.traceId ? ' · 诊断编号 ' + esc(error.traceId) : ''}</p><button class="secondary-button" id="retryQuestion">按当前输入重新提交</button>${error.code === 'GENERATION_NOT_CONFIGURED' ? '<button class="secondary-button" id="switchEvidence">按当前输入检索原文</button>' : ''}</div>`;
+  } else if (kind === 'stopped') {
+    message = '<div class="qa-empty-state"><h3>已停止等待</h3><p>上游请求可能仍在处理或计费；不会自动重发，也不会显示迟到结果。</p></div>';
+  } else if (kind === 'invalid') {
+    message = '<div class="qa-empty-state"><h3>引用文档已删除或撤下</h3><p>先前结果已清除，请重新查询。</p></div>';
+  } else {
+    message = `<div class="qa-empty-state" role="status"><h3>${submission.mode === 'compare' ? '正在分别检索两篇 PDF 并生成对比…' : submission.mode === 'ask' ? '正在检索并生成回答…' : '正在检索 PDF 原文…'}</h3><p>请稍候，本次请求不会重复提交。</p></div>`;
+  }
+  $('#answerPanel').innerHTML = submissionContext(submission) + message;
+  $('#answerPanel').hidden = false;
+}
+function showPanel(view) {
+  if (view.submission.mode !== 'compare') questionPanel = {...view, conversationId:conversation?.id || null};
+  renderPanel(view);
+}
+function renderQuestionView() {
+  if (comparisonVisible) return;
+  if (chatEnabled()) renderConversation();
+  else {
+    currentCitations.clear(); lastResultIds.clear();
+    $('#answerPanel').innerHTML = ''; $('#answerPanel').hidden = true;
+  }
+  if (questionPanel && questionPanel.conversationId === (conversation?.id || null)) renderPanel(questionPanel);
+}
 function renderConversation() {
   if (!chatEnabled()) return;
   currentCitations.clear(); lastResultIds.clear();
   const turns = conversation?.turns || [];
   const cards = [];
   for (const turn of turns) {
+    // A late history read cannot bring a locally deleted source back into view.
+    if (turn.result?.citations?.some(c => hooks.isUnavailable(c.document_id))) invalidateTurn(turn);
     let html;
     if (turn.result && turn.status === 'completed') {
       const settings = conversation.settings;
@@ -158,7 +186,10 @@ function renderConversation() {
       html = html.replace(/<section\b[^>]*data-submission-context[^>]*>[\s\S]*?<\/section>/,
         `<div class="chat-user"><small>你</small><p>${esc(turn.question)}</p></div>`);
       html = html.replace('<div class="qa-result-header">', '<div class="chat-assistant-label">知援</div><div class="qa-result-header">');
-      for (const citation of turn.result.citations || []) currentCitations.set(`${turn.id}:${citation.citation_id}`, citation);
+      for (const citation of turn.result.citations || []) {
+        currentCitations.delete(String(citation.citation_id));
+        currentCitations.set(`${turn.id}:${citation.citation_id}`, citation);
+      }
     } else {
       html = `<div class="chat-user">${esc(turn.question)}</div>${toolActions(turn.agent)}<p class="chat-terminal">${turn.status === 'source_invalid'
         ? '来源已删除或变更，此轮内容已清理，不会再作为对话背景发送。'
@@ -174,7 +205,7 @@ function renderConversation() {
 async function ensureConversation(submission, sequence) {
   const settings = settingsFor(submission);
   if (conversation && JSON.stringify(conversation.settings) !== JSON.stringify(settings)) {
-    conversation = null; rememberConversation(null); renderConversation();
+    conversation = null; questionPanel = null; rememberConversation(null); renderConversation();
     toast('范围或回答方式已变化，已开始新对话。旧对话仍保存在左侧。');
   }
   if (!conversation) {
@@ -192,7 +223,8 @@ async function openConversation(id) {
   try {
     const record = await api('/conversations/' + encodeURIComponent(id));
     if (sequence !== questionSequence) return;
-    conversation = record; rememberConversation(id);
+    if (record.id !== id) { toast('历史归属不匹配，当前对话未替换。'); return; }
+    conversation = record; questionPanel = null; rememberConversation(id);
     $('#generationStrategy').value = record.settings.generation_strategy;
     $('#retrievalMode').value = record.settings.retrieval_mode;
     const scope = record.settings.document_ids?.[0] || 'all';
@@ -201,7 +233,7 @@ async function openConversation(id) {
     // Restoring history does not restore a credential or start a request.
     $('#answerMode').value = !$('#answerMode option[value="ask"]')?.disabled ? 'ask' : 'search';
     $('#questionInput').value = '';
-    renderConversation(); hooks.navigate('ask'); hooks.changed();
+    renderQuestionView(); hooks.navigate('ask'); hooks.changed();
   } catch (error) { if (sequence === questionSequence) toast(error.message); }
 }
 async function refreshConversations(restore = false) {
@@ -242,7 +274,7 @@ export async function runQuestion() {
   const signal = questionController.signal, revision = hooks.modelRevision();
   $('#stopQuestion').hidden = false;
   asking = true; hooks.changed(); $('#askForm').setAttribute('aria-busy','true');
-  $('#answerPanel').hidden = false; $('#answerPanel').innerHTML = `${submissionContext(submission)}<div class="qa-empty-state" role="status"><h3>${mode === 'compare' ? '正在分别检索两篇 PDF 并生成对比…' : mode === 'ask' ? '正在检索并生成回答…' : '正在检索 PDF 原文…'}</h3><p>请稍候，本次请求不会重复提交。</p></div>`;
+  showPanel({kind:'waiting', submission});
   try {
     const payload = {question, document_ids: scope === 'all' ? null : [scope], retrieval_mode:retrievalMode};
     if (mode === 'compare') payload.document_ids = submission.documentIds;
@@ -250,13 +282,21 @@ export async function runQuestion() {
     if (mode === 'ask' && chatEnabled()) {
       payload.conversation_id = await ensureConversation(submission, sequence);
       if (!payload.conversation_id || sequence !== questionSequence) return;
+      showPanel({kind:'waiting', submission});
     }
     const options = jsonPost(payload);
     if (mode === 'ask' || mode === 'compare') options.headers['X-Model-Revision'] = revision;
     const result = await api(mode === 'compare' ? '/compare' : mode === 'ask' ? '/ask' : '/search', {...options, signal});
     if (sequence !== questionSequence) return;
-    renderResult(result, submission);
     if (mode === 'ask' && payload.conversation_id) {
+      if (conversation?.id !== payload.conversation_id) return;
+      // /ask returns only after committing this turn. Show that confirmed result
+      // now; GET merely replaces its temporary display ID with canonical history.
+      conversation.turns.push({id:`local-${sequence}`, question, status:'completed', result});
+      questionPanel = null;
+      renderQuestionView();
+      activeSubmission = null; // Only history refresh remains; stopping must keep the answer.
+      if ($('#questionInput').value.trim() === submission.question) $('#questionInput').value = '';
       let saved;
       try {
         saved = await api('/conversations/' + encodeURIComponent(payload.conversation_id));
@@ -265,9 +305,9 @@ export async function runQuestion() {
         toast('回答已完成，但历史未能刷新；当前答案和引用已保留，请勿重复生成。');
       }
       if (sequence !== questionSequence) return;
-      if (saved) { conversation = saved; renderConversation(); }
-      if ($('#questionInput').value.trim() === submission.question) $('#questionInput').value = '';
-    }
+      if (saved && saved.id === payload.conversation_id) { conversation = saved; renderQuestionView(); }
+      else if (saved) toast('回答已完成，但历史归属不匹配；当前答案和引用已保留。');
+    } else showPanel({kind:'result', result, submission});
     if (!payload.conversation_id && mode !== 'compare') rememberQuestion(question);
     renderHistory();
   } catch(error) {
@@ -277,7 +317,7 @@ export async function runQuestion() {
     if (mode !== 'compare' && scope !== 'all' && (error.status === 410 || error.code === 'DOCUMENT_NOT_FOUND')) {
       hooks.invalidateDocument(scope); updateScope(); toast('范围文档已删除或不存在，请显式选择新范围；不会自动重问。');
     }
-    $('#answerPanel').innerHTML = `${submissionContext(submission)}${toolActions(error.agent)}<div class="qa-empty-state state-error"><h3>本次请求失败</h3><p>${esc(error.message)}${error.traceId ? ' · 诊断编号 ' + esc(error.traceId) : ''}</p><button class="secondary-button" id="retryQuestion">按当前输入重新提交</button>${error.code === 'GENERATION_NOT_CONFIGURED' ? '<button class="secondary-button" id="switchEvidence">按当前输入检索原文</button>' : ''}</div>`;
+    showPanel({kind:'error', error, submission});
     await hooks.refreshRetrieval();
   } finally { if (sequence === questionSequence) finishQuestion(); }
 }
@@ -292,11 +332,11 @@ export function renderHistory() {
 
 export function newQuestion() {
   // 先撤销旧请求的展示权；清空当前展示不触碰历史、收藏或检索设置。
-  const wasAsking = asking;
+  const wasGenerating = asking && activeSubmission !== null;
   stopQuestion();
   questionSequence++;
   conversation = null; rememberConversation(null);
-  savedQuestionPanel = null;
+  questionPanel = null;
   if (chatEnabled()) renderConversation();
   lastResultIds.clear();
   currentCitations.clear();
@@ -304,7 +344,7 @@ export function newQuestion() {
   $('#answerPanel').innerHTML = ''; $('#answerPanel').hidden = true;
   document.body.classList.remove('has-results');
   $('#questionInput').focus();
-  if (wasAsking) toast('已停止等待；上游可能仍在处理或计费。旧结果不会显示。');
+  if (wasGenerating) toast('已停止等待；上游可能仍在处理或计费。旧结果不会显示。');
 }
 
 function finishQuestion() {
@@ -319,8 +359,8 @@ export function stopQuestion() {
   questionSequence++;
   if (!conversation || activeSubmission?.mode === 'compare') currentCitations.clear();
   questionController?.abort();
-  $('#answerPanel').hidden = false;
-  $('#answerPanel').innerHTML = submissionContext(activeSubmission) + '<div class="qa-empty-state"><h3>已停止等待</h3><p>上游请求可能仍在处理或计费；不会自动重发，也不会显示迟到结果。</p></div>';
+  if (activeSubmission) showPanel({kind:'stopped', submission:activeSubmission});
+  else { renderQuestionView(); toast('回答已完成，已停止等待历史刷新；不会重复生成。'); }
   finishQuestion();
 }
 export function initQuestions(callbacks) {

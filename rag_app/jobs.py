@@ -25,6 +25,11 @@ class JobConflict(ValueError):
     """The requested transition is not allowed."""
 
 
+def _rebuild_payload(document_ids, lexical):
+    """One wire shape; callers validate/normalize parameters before constructing it."""
+    return {"version": 1, "operation": "rebuild", "document_ids": document_ids, "lexical": lexical}
+
+
 def _decode_payload(value):
     """A damaged persisted row must not roll back its claim and starve the queue."""
     try:
@@ -73,7 +78,7 @@ class JobQueue:
         ids = sorted({document_id(value) for value in document_ids}) if document_ids is not None else None
         if ids == []:
             raise ValueError("Empty document scope")
-        payload = {"version": 1, "operation": "rebuild", "document_ids": ids, "lexical": lexical}
+        payload = _rebuild_payload(ids, lexical)
         ident = UUID(request_id).hex if request_id is not None else uuid4().hex
         origin = 'http' if request_id is not None else 'offline'
         if origin == 'http' and (ids is None or len(ids) != 1 or lexical != 'tf' or max_attempts != 3):
@@ -90,6 +95,25 @@ class JobQueue:
                              VALUES(?,'queued',?,?,?,?,?)""",
                           (ident,encoded,max_attempts,timestamp,timestamp,origin))
         return self.get(ident)
+
+    def replay_http(self, document, request_id):
+        """Read an existing HTTP receipt without checking source/worker state.
+
+        None means a new request; conflicting parameters raise JobConflict.
+        HTTP replay compares decoded fields. enqueue keeps its exact serialized
+        comparison inside the write transaction; neither path retries work.
+        """
+        document = document_id(document)
+        try:
+            previous = self.get(UUID(request_id).hex)
+        except JobConflict:
+            return None
+        expected = _rebuild_payload([document], 'tf')
+        payload = previous['payload']
+        if (not isinstance(payload, dict) or type(payload.get('version')) is not int
+                or payload != expected or previous['origin'] != 'http' or previous['max_attempts'] != 3):
+            raise JobConflict('Request ID already belongs to different task parameters')
+        return previous
 
     def get(self, ident):
         with connect(self.db) as c:

@@ -699,17 +699,13 @@ def create_app(data_dir=None, frontend=None, max_file_bytes=MAX_FILE_BYTES, *, t
         # A repeated request must recover its original outcome even if its
         # source was subsequently deleted. New requests validate the source.
         try:
-            previous = await run_in_threadpool(queue.get, body.request_id)
+            previous = await run_in_threadpool(queue.replay_http, ident, body.request_id)
         except JobConflict:
-            if worker.status()['state'] == 'failed':
-                raise ServiceError(503, 'JOB_WORKER_UNAVAILABLE', '后台处理已停止，请重启本地服务后核对任务。')
-        else:
-            expected = {'version': 1, 'operation': 'rebuild', 'document_ids': [ident], 'lexical': 'tf'}
-            payload = previous['payload']
-            if (not isinstance(payload, dict) or type(payload.get('version')) is not int
-                    or payload != expected or previous['origin'] != 'http' or previous['max_attempts'] != 3):
-                raise ServiceError(409, 'JOB_CONFLICT', '此请求 ID 已用于其他任务参数。', ident)
+            raise ServiceError(409, 'JOB_CONFLICT', '此请求 ID 已用于其他任务参数。', ident) from None
+        if previous is not None:
             return previous
+        if worker.status()['state'] == 'failed':
+            raise ServiceError(503, 'JOB_WORKER_UNAVAILABLE', '后台处理已停止，请重启本地服务后核对任务。')
         return await run_owned(enqueue_index_now, ident, body.request_id)
 
     def enqueue_index_now(ident, request_id):

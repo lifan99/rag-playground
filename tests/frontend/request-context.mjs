@@ -334,11 +334,11 @@ await check('saved-history GET failure cannot turn a rendered successful ask int
   fetchHandler=(url,options)=>url.startsWith('/conversations/')&&(!options?.method||options.method==='GET')
     ? reply({error:{code:'INTERNAL_ERROR',message:'History unavailable'}},503):ordinary(url,options);
   element('#answerMode').value='ask';await questions.runQuestion();
-  assert.match(panel(),/Answer 1/);assert.doesNotMatch(panel(),/本次请求失败|id="retryQuestion"/);
+  assert.match(visibleQuestion(),/Answer 1/);assert.doesNotMatch(visibleQuestion(),/本次请求失败|id="retryQuestion"/);
   assert.match(element('#toast').textContent,/历史.*刷新/);
   assert.equal(calls.filter(c=>c.url==='/ask').length,1);
   fetchHandler=async url=>url.includes('/pages/')?reply({text:'QUOTE_1'}):reply(metadata());
-  await click(renderedButton('#answerPanel',b=>b.dataset.citationId==='1'));
+  await click(citationButton());
   assert.equal(calls.at(-1).url,`/documents/${DOC}/pages/1`);
 });
 
@@ -354,10 +354,121 @@ await check('late history failure cannot restore a completed answer after new qu
   const {questions}=await setup('Scope',true);await settle();chatServer();const ordinary=fetchHandler,pending=deferred();
   fetchHandler=(url,options)=>url.startsWith('/conversations/')?pending.promise:ordinary(url,options);
   element('#answerMode').value='ask';const run=questions.runQuestion();await settle();
-  assert.match(panel(),/Answer 1/);questions.newQuestion();
+  assert.match(visibleQuestion(),/Answer 1/);questions.newQuestion();const toastBeforeLateFailure=element('#toast').textContent;
   pending.resolve(reply({error:{code:'INTERNAL_ERROR',message:'Late history failure'}},503));await run;
-  assert.doesNotMatch(panel(),/Answer 1|本次请求失败/);
-  assert.doesNotMatch(element('#toast').textContent,/历史.*刷新/);
+  assert.doesNotMatch(visibleQuestion(),/Answer 1|本次请求失败/);
+  assert.equal(element('#toast').textContent,toastBeforeLateFailure);
+});
+
+function visibleQuestion(){return element('#chatTranscript').innerHTML+panel();}
+function comparisonMode(questions,on){element('#answerMode').value=on?'compare':'ask';questions.setComparisonMode(on);}
+function failHistory(ordinary){return (url,options)=>url.startsWith('/conversations/')&&(!options?.method||options.method==='GET')
+  ? reply({error:{code:'INTERNAL_ERROR',message:'History unavailable'}},503):ordinary(url,options);}
+function citationButton(){return renderedButton('#answerPanel',b=>b.hasAttribute('data-citation-id'))
+  ||renderedButton('#chatTranscript',b=>b.hasAttribute('data-citation-id'));}
+
+await check('confirmed chat answer and physical-page citation survive failed history refresh and compare round trip',async()=>{
+  const {questions}=await setup('Scope',true);await settle();chatServer();fetchHandler=failHistory(fetchHandler);
+  element('#answerMode').value='ask';await questions.runQuestion();
+  comparisonMode(questions,true);comparisonMode(questions,false);
+  assert.match(visibleQuestion(),/Answer 1/);assert.equal(calls.filter(c=>c.url==='/ask').length,1);
+  assert.equal(element('#questionInput').value,'');assert.doesNotMatch(visibleQuestion(),/id="retryQuestion"/);
+  fetchHandler=async url=>url.includes('/pages/')?reply({text:'QUOTE_1'}):reply(metadata());
+  await click(citationButton());assert.equal(calls.at(-1).url,`/documents/${DOC}/pages/1`);
+});
+await check('failed refresh of a second answer preserves both turns with separate citations',async()=>{
+  const {questions}=await setup('Scope',true);await settle();chatServer();element('#answerMode').value='ask';
+  await questions.runQuestion();fetchHandler=failHistory(fetchHandler);
+  element('#questionInput').value='Second confirmed question';await questions.runQuestion();
+  comparisonMode(questions,true);comparisonMode(questions,false);
+  const html=visibleQuestion();assert.match(html,/Answer 1/);assert.match(html,/Answer 2/);
+  const buttons=[...html.matchAll(/data-citation-id="([^"]+)"/g)].map(m=>m[1]);
+  assert.ok(new Set(buttons).size>=2);assert.equal(calls.filter(c=>c.url==='/ask').length,2);
+  fetchHandler=async url=>url.includes('/pages/')?reply({text:'QUOTE_'+url.split('/').at(-1)}):reply(metadata());
+  await click(renderedButton('#chatTranscript',b=>b.dataset.citationId==='turn-1:1'));
+  assert.equal(calls.at(-1).url,`/documents/${DOC}/pages/1`);
+  await click(renderedButton('#chatTranscript',b=>b.dataset.citationId!=='turn-1:1'));
+  assert.equal(calls.at(-1).url,`/documents/${DOC}/pages/2`);
+});
+await check('reopening the same saved chat replaces the local display without duplicating a successful turn',async()=>{
+  const {questions}=await setup('Scope',true);await settle();chatServer();const ordinary=fetchHandler;
+  fetchHandler=failHistory(ordinary);element('#answerMode').value='ask';await questions.runQuestion();await settle();
+  const id=calls.find(c=>c.url==='/ask').body.conversation_id;fetchHandler=ordinary;
+  await click(renderedButton('#historyPanel',b=>b.dataset.conversation===id));
+  comparisonMode(questions,true);comparisonMode(questions,false);
+  assert.equal((visibleQuestion().match(/Answer 1/g)||[]).length,1);
+  assert.equal(calls.filter(c=>c.url==='/ask').length,1);
+});
+await check('late history success from another chat cannot replace the active chat or its citations',async()=>{
+  const {questions}=await setup('Scope',true);await settle();chatServer();element('#answerMode').value='ask';
+  await questions.runQuestion();await settle();const first=calls.find(c=>c.url==='/ask').body.conversation_id;
+  questions.newQuestion();element('#questionInput').value='Chat B';await questions.runQuestion();await settle();
+  const second=calls.filter(c=>c.url==='/ask')[1].body.conversation_id;
+  await click(renderedButton('#historyPanel',b=>b.dataset.conversation===first));
+  const pending=deferred(),ordinary=fetchHandler;
+  fetchHandler=(url,options)=>url===`/conversations/${first}`?pending.promise:ordinary(url,options);
+  element('#questionInput').value='Pending A followup';const run=questions.runQuestion();await settle();
+  await click(renderedButton('#historyPanel',b=>b.dataset.conversation===second));
+  pending.resolve(await ordinary(`/conversations/${first}`));await run;
+  comparisonMode(questions,true);comparisonMode(questions,false);
+  assert.match(visibleQuestion(),/Answer 2/);assert.doesNotMatch(visibleQuestion(),/Answer 1|Answer 3|Pending A followup/);
+  assert.equal(calls.filter(c=>c.url==='/ask').length,3);
+  await click(citationButton());assert.equal(calls.at(-1).url,`/documents/${DOC}/pages/2`);
+});
+await check('deleting a source while compare is visible cannot restore its confirmed answer or quote',async()=>{
+  const {questions,documents}=await setup('Scope',true);await settle();chatServer();fetchHandler=failHistory(fetchHandler);
+  element('#answerMode').value='ask';await questions.runQuestion();const oldButton=citationButton();
+  comparisonMode(questions,true);documents.invalidateDocument(DOC);comparisonMode(questions,false);
+  assert.doesNotMatch(visibleQuestion(),/Answer 1|QUOTE_1/);assert.match(visibleQuestion(),/已删除|已清理/);
+  const before=calls.length;await click(oldButton);assert.equal(calls.length,before);
+  assert.equal(calls.filter(c=>c.url==='/ask').length,1);
+});
+await check('stopping only the history wait retains the already confirmed answer across compare',async()=>{
+  const {questions}=await setup('Scope',true);await settle();chatServer();const ordinary=fetchHandler,pending=deferred();
+  fetchHandler=(url,options)=>url.startsWith('/conversations/')?pending.promise:ordinary(url,options);
+  element('#answerMode').value='ask';const run=questions.runQuestion();await settle();questions.stopQuestion();
+  comparisonMode(questions,true);comparisonMode(questions,false);
+  assert.match(visibleQuestion(),/Answer 1/);assert.equal(calls.filter(c=>c.url==='/ask').length,1);
+  pending.resolve(reply({error:{code:'INTERNAL_ERROR',message:'Old failure'}},503));await run;
+  assert.match(visibleQuestion(),/Answer 1/);
+});
+await check('search result in an existing chat survives compare without being replaced by older history',async()=>{
+  const {questions}=await setup('Scope',true);await settle();chatServer();element('#answerMode').value='ask';await questions.runQuestion();
+  const ordinary=fetchHandler;fetchHandler=(url,options)=>url==='/search'?reply(result('NEW_SEARCH_RESULT',[citation('SEARCH_QUOTE',2)])):ordinary(url,options);
+  element('#answerMode').value='search';element('#questionInput').value='Evidence question';await questions.runQuestion();
+  comparisonMode(questions,true);comparisonMode(questions,false);
+  assert.match(panel(),/NEW_SEARCH_RESULT/);assert.equal(calls.filter(c=>c.url==='/ask').length,1);
+  await click(renderedButton('#answerPanel',b=>b.dataset.citationId==='1'));
+  assert.equal(calls.at(-1).url,`/documents/${DOC}/pages/2`);
+});
+await check('deleting the current conversation while comparing cannot restore its local confirmed answer',async()=>{
+  const {questions}=await setup('Scope',true);await settle();chatServer();fetchHandler=failHistory(fetchHandler);
+  element('#answerMode').value='ask';await questions.runQuestion();comparisonMode(questions,true);
+  element('#deleteConversation').emit('click');await settle();comparisonMode(questions,false);
+  assert.doesNotMatch(visibleQuestion(),/Answer 1|QUOTE_1/);
+  assert.equal(calls.filter(c=>c.method==='DELETE').length,1);assert.equal(calls.filter(c=>c.url==='/ask').length,1);
+});
+await check('a late successful history read cannot revive a source invalidated while it was waiting',async()=>{
+  const {questions,documents}=await setup('Scope',true);await settle();chatServer();const ordinary=fetchHandler,pending=deferred();
+  fetchHandler=(url,options)=>url.startsWith('/conversations/')?pending.promise:ordinary(url,options);
+  element('#answerMode').value='ask';const run=questions.runQuestion();await settle();
+  const id=calls.find(c=>c.url==='/ask').body.conversation_id;
+  comparisonMode(questions,true);documents.invalidateDocument(DOC);
+  pending.resolve(await ordinary(`/conversations/${id}`));await run;comparisonMode(questions,false);
+  assert.doesNotMatch(visibleQuestion(),/Answer 1|QUOTE_1/);assert.match(visibleQuestion(),/已删除|已清理/);
+  assert.equal(calls.filter(c=>c.url==='/ask').length,1);
+});
+await check('history returned for a different conversation is not allowed to replace the confirmed result',async()=>{
+  const {questions}=await setup('Scope',true);await settle();chatServer();const ordinary=fetchHandler;
+  fetchHandler=(url,options)=>url.startsWith('/conversations/')?reply({id:'unrelated-chat',settings:{},turns:[]}):ordinary(url,options);
+  element('#answerMode').value='ask';await questions.runQuestion();comparisonMode(questions,true);comparisonMode(questions,false);
+  assert.match(visibleQuestion(),/Answer 1/);assert.match(element('#toast').textContent,/归属不匹配/);
+  assert.equal(calls.filter(c=>c.url==='/ask').length,1);
+});
+await check('standalone failure state survives compare and still requires an explicit retry',async()=>{
+  const {questions}=await setup();fetchHandler=async()=>reply({error:{code:'SYNTHETIC_FAILURE',message:'Controlled failure'}},500);
+  await questions.runQuestion();comparisonMode(questions,true);comparisonMode(questions,false);
+  assert.match(panel(),/Controlled failure/);assert.match(panel(),/id="retryQuestion"/);assert.equal(calls.length,1);
 });
 
 console.log(JSON.stringify({tests:results.length,passed:results.filter(item=>item.passed).length,failed:results.filter(item=>!item.passed).length,
