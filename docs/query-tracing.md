@@ -1,11 +1,12 @@
 # 查询追踪与本地复查（当前实现）
 
-本文按单活动索引、模型会话与双文档比较接口核对（2026-11-13）。业务检索位于 `rag_app/retrieval/search.py`，身份/页范围验证在 `documents/evidence.py`，API 将实际结果交给 `tracing.py` 归档；归档不参与选择证据。默认 TF、900/120；普通单次词法检索最多 30 候选、选中最多 5 引文，同页可返回互补证据。`/compare` 每侧独立检索再合并，工具轮也可累积证据，5 不是所有端点的全局引用上限；最终仍受预算与实际引用筛选。dense/hybrid 的候选和预算与词法不同，见下文。
+本文记录 2026-11-13 按单活动索引、模型会话与双文档比较接口核对的实现；本次文档整理未重新运行查询。业务检索位于 `rag_app/retrieval/search.py`，身份/页范围验证在 `documents/evidence.py`，API 将实际结果交给 `tracing.py` 归档；归档不参与选择证据。默认 TF、900/120；普通单次词法检索最多 30 候选、选中最多 5 引文，同页可返回互补证据。`/compare` 每侧独立检索再合并，工具轮也可累积证据，5 不是所有端点的全局引用上限；最终仍受预算与实际引用筛选。dense/hybrid 的候选和预算与词法不同，见下文。
 
 ## 从一次查询取得轨迹
 
 trace 归档本身不改变 `/search`、`/ask`、`/compare` 的业务响应。当前生成元数据见[API 文档](api.md)。`/compare` 将两侧检索记在 `retrieval.sides`，引用带侧别；它不写普通问答生成评测字段，也不进入连续聊天。本文后续 `retrieval.result/candidates` 描述普通单次检索，不能直接当作双侧比较的平铺结构。
-响应头新增：
+
+响应头包括：
 
 - `X-Trace-ID`：本次请求新生成的 UUID。请求校验失败和本地访问保护拒绝也有 ID，但不保存未校验的请求正文。
 - `X-Trace-Status: stored`：本次轨迹已提交到本地存储。
@@ -72,8 +73,10 @@ BM25 分数按升序排列，数值不是置信度；同分仍按 chunk_id 排�
 6. 阅读候选筛选理由，判断资料和问题是否真的相关。原文出处真实不等于语义回答正确，仍需人工判断。
 
 `/search` 的说明文字不填入 `evaluation.generated_answer`。`/ask` 无证据时先返回，不检查模型会话；有证据时，生成硬开关关闭返回 `503 GENERATION_NOT_CONFIGURED`，开关已开但会话不存在/过期返回 `409 MODEL_SESSION_MISSING / MODEL_SESSION_EXPIRED`。存在有效会话时，缺少预期配置版本头为 `428 MODEL_REVISION_REQUIRED`，版本变化为 `409 MODEL_CONFIG_CHANGED`。这些前置失败不会调用模型，也不会产生生成答案。
+
 当前统一使用 `ModelClient`：未替换的内置调用且没有自定义 transport 才标记 `live`；MockTransport/custom transport 标为非 live，不能当成真实模型验收。旧 Python 注入模型入口已移除，历史注入轨迹仍按其原执行来源解释。
 只有 live 且结果为 answered 时 `eligible_for_live_answer_evaluation=true`；这仍不表示评分通过。
+
 模型拒答或追问也记录实际响应，但不冒充已回答。CRUD-RAG 任务调用与评分观测适配已在 `evaluation/phase_four.py` 实现；有限公开 CRUD 子集已完成本地官方七指标计算，结果与限制见[当前状态](current-status.md)。query trace 不自动执行官方评分，评测台账与业务生成状态分开，详见 [离线评测入口](offline-evaluation.md) 和 工程记录（本地资料未发布）。
 
 ## 文本保存、容量与失败行为
@@ -93,7 +96,7 @@ BM25 分数按升序排列，数值不是置信度；同分仍按 chunk_id 排�
 当前前端在调用错误中展示 trace_id；也可从浏览器网络面板或 curl 响应头取得。本次文档核对没有启动或重启服务，不以旧记录判断当前在线状态。
 # 文档删除与轨迹补充（2026-11-01）
 
-单条轨迹 DELETE 仍只删除该轨迹。新增的文档 DELETE 会清理所有显式关联文档 ID 的整条轨迹，包含未入选候选和范围关联。
+以下保留 2026-11-01 的补充记录；删除操作的完整说明见[文档删除说明](document-deletion.md)。单条轨迹 DELETE 仍只删除该轨迹。文档 DELETE 会清理所有显式关联文档 ID 的整条轨迹，包含未入选候选和范围关联。
 pending/complete 文档墓碑均阻止相关轨迹读取、导出及晚到归档；待完成删除可能保留无法清理的物理数据，但不对外导出，重试完成后才返回成功。
 已有下载文件、备份、其他历史轨迹目录及已经交付的浏览器内容不能撤回；逻辑删除不保证安全擦除。详见 [文档删除说明](document-deletion.md)。
 
@@ -114,10 +117,10 @@ pending/complete 文档墓碑均阻止相关轨迹读取、导出及晚到归档
 配置描述现按真实模式生成：lexical 为 FTS5/BM25 与实际 complementary/legacy_page 策略；dense 为归一化向量精确 cosine 排序，hybrid 为词法与向量两路等权 RRF。dense 当前同样经过单路 RRF（名次不变）。每路候选上限 30；向量路径预算 1536 token，RRF 常数 60。未适用的词项门槛/预算为 null，不表示已执行。配置版本为 retrieval-description/2；历史轨迹不重写。
 
 
-第四阶段 generation 增量使用 `model-call/1` 与 `technical-support/1`：记录配置版本、真正发送的引用 ID、预算方法、usage 状态、finish_reason、受控错误和分阶段耗时。不保存 Key、cookie、请求头或上游原始响应。无 usage/未锁定价格时 cost=null/unknown；当前 mock/custom transport 不标为真实答案评测；旧 Python 注入仅存在于历史记录。会话设置与公开探针不进入 query trace。既有本地问题与证据保存边界不变。
+历史第四阶段引入的 generation 增量使用 `model-call/1` 与 `technical-support/1`：记录配置版本、真正发送的引用 ID、预算方法、usage 状态、finish_reason、受控错误和分阶段耗时。不保存 Key、cookie、请求头或上游原始响应。无 usage/未锁定价格时 cost=null/unknown；当前 mock/custom transport 不标为真实答案评测；旧 Python 注入仅存在于历史记录。会话设置与公开探针不进入 query trace。既有本地问题与证据保存边界不变。
 
 
-v9：generation.attempted 在实际传输边界置 true；失败调用保留 transport 来源，不写成 not_called。预取消/预算失败不置 true。检索超时使用线程私有 trace，迟到读取不修改已归档的超时结果。
+历史 v9 变更说明：generation.attempted 在实际传输边界置 true；失败调用保留 transport 来源，不写成 not_called。预取消/预算失败不置 true。检索超时使用线程私有 trace，迟到读取不修改已归档的超时结果。
 
 
 ## 产品输出校验原因（兼容增量）

@@ -2,6 +2,10 @@
 
 本文统一维护离线 CLI、可选 HTTP 后台索引和持久导入的操作契约。默认仍是同步上传解析与索引；HTTP 字段、错误码和分页只在 [API](api.md)维护。历史测试与应用回执见历史索引（本地资料未发布），不从本文推断服务当前是否运行。
 
+- 还没决定怎么运行：从[运行方式](#选择运行方式)选起。
+- 请求发出后没收到响应：先核对[任务回执](#任务回执与公共状态机)或[持久导入回执](#持久导入回执)，不要换 ID 自动重发。
+- 要停服运行队列：看[离线 CLI](#离线-cli)及[所有权边界](#所有权跨库与删除边界)。
+
 ## 选择运行方式
 
 | 方式 | 入口 | 上传解析与入队责任 |
@@ -34,6 +38,8 @@ HTTP 任务固定单文档、TF、900/120 切块和最多 3 次执行，不接�
 | interrupted | 上次执行结果未确认，可能已经提交；先核对再决定重试 |
 | cancelled | 排队已取消，不能原地重试 |
 
+### 次数、重启与未知结果
+
 数据库唯一约束只允许一行 running；完成写入校验 claim_token，旧 token 不覆盖后来结果。下一次 worker 成功取得进程锁后才把遗留 running 标为 interrupted，保留 attempts，不自动重跑。失败、中断、成功、取消和达到次数上限的语义不混用；只有 failed/interrupted 且未耗尽上限可显式 retry。
 
 仅在重建尚未开始、门禁返回 `DOCUMENT_BUSY` 时，worker 重新排队并退还本次次数；这不是失败后的自动重试。HTTP 最多 3 次，CLI enqueue 可显式设 1–5 次。
@@ -63,6 +69,13 @@ HTTP 任务固定单文档、TF、900/120 切块和最多 3 次执行，不接�
 
 `POST /document-imports` 使用文件与预先生成的请求 UUID。服务端固定该请求的文档 UUID 和任务 UUID；任务 ID 与上传请求 ID 不同。第一次接收时 received 文档和 receiving 回执一起保留，只有成功保留请求的调用才解析；解析成功时，页/证据/parsed 状态与 pending 索引意图在同一 `knowledge.sqlite3` 事务中提交。
 
+两种 HTTP 入口的 ID 不要混用：
+
+| 入口 | ID 关系 |
+| --- | --- |
+| `/documents/{document_id}/index-jobs` | 客户端 `request_id` 规范化后就是 `job_id`；文档已经存在 |
+| `/document-imports` | 上传 `request_id`、文档 UUID、任务 UUID 各有职责；服务端固定后两者，任务 ID 不等于上传请求 ID |
+
 回执表示有可核对的记录，不表示索引可用。页面区分解析中、解析失败、待投递、投递未确认与已接受；最终查任务状态、文档 `queryable` 和 `/retrieval/status`。
 
 响应丢失先 GET 核对。若原请求不存在，保留 UUID，由用户重新选择同一文件、来源、版本和文件名手动核对；字节或这些字段不一致返回冲突，不覆盖文档。解析失败或进程中断不会自动重新解析，重复请求返回原记录；重新导入须明确发起新请求。提交不确定时先核对，不能因客户端收到异常便删除可能已提交的原件。
@@ -85,9 +98,20 @@ HTTP 任务固定单文档、TF、900/120 切块和最多 3 次执行，不接�
 
 ## 所有权、跨库与删除边界
 
-知识库、CLI 与网站共用 `.local-service.lock`。后台模式先取得排他非阻塞锁，再初始化、恢复已接受删除和启动 worker；正常退出停止领取，等待实际线程结束再释放锁。未领取的 queued 保留；再次以 `--background-jobs` 启动会继续领取 HTTP 来源的 queued，interrupted 仍等待显式 retry。默认 `run_local.py` 也保护仍执行的写线程：提交前复制锁描述符，实际函数结束才关闭。取消 HTTP 等待不表示线程终止。直接 `create_app()` 或 Store 调用若没有提供所有权，不自动获得跨进程保护；平台目标为 Linux/WSL。
+### 服务锁与实际线程
+
+知识库、CLI 与网站共用 `.local-service.lock`，平台目标为 Linux/WSL。
+
+- 后台模式先取得排他非阻塞锁，再初始化、恢复已接受删除和启动 worker；正常退出停止领取，等待实际线程结束再释放锁。
+- 未领取的 queued 保留；再次以 `--background-jobs` 启动会继续领取 HTTP 来源的 queued，interrupted 仍等待显式 retry。
+- 默认 `run_local.py` 也保护仍执行的写线程：提交前复制锁描述符，实际函数结束才关闭。取消 HTTP 等待不表示线程终止。
+- 直接 `create_app()` 或 Store 调用若没有提供所有权，不自动获得跨进程保护。
+
+### CLI 与 HTTP 的来源边界
 
 队列迁移在 `BEGIN IMMEDIATE` 内进行，旧任务标为 offline。HTTP worker/接口只处理 http 来源；CLI list/work 不筛来源，显式停服后 work 可处理两者。启动恢复可把任一来源旧 running 标为 interrupted。CLI enqueue/list/retry/cancel 不获取长期 worker 锁，允许排队控制；work 从恢复检查到最后一个任务一直持锁。
+
+### 跨库提交与删除
 
 知识库提交可能成功而任务成功回执尚未写入便崩溃。因此 interrupted 不等于回滚，UUID 入队幂等不等于 exactly-once。`succeeded` 和 `result.index_id` 只记录当次完成，之后重建/删除/恢复会改变现状。
 

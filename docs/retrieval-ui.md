@@ -2,16 +2,24 @@
 
 本页按 2026-11-13 代码说明当前页面使用方法。问答与管理是同一本机单用户应用的两个视图，不是员工/管理员权限。运行与模型配置见[本地运行](local-run.md)，验证结果与未决项统一见[当前状态](current-status.md)。
 
-默认检索为 TF 词法，索引使用单活动 SQLite 快照。是否有服务进程、模型是否加载、某份资料是否已有向量，应查实际进程和状态接口。实现可运行不证明混合检索更优，质量判断需要对应语料的证据。
+默认检索是词法模式，下拉选项显示「词法 · TF / BM25（默认）」。系统先用 SQLite FTS5/BM25 找候选，再按项目的规则挑选证据。索引使用单活动 SQLite 快照。是否有服务进程、模型是否加载、某份资料是否已有向量，应查实际进程和状态接口。实现可运行不证明混合检索更优，质量判断需要对应语料的证据。
 
 ## 两个视图
 
-- 问答默认打开。左侧是新对话与当前浏览器的本地对话列表；手机通过导航按钮打开抽屉。问题输入区在底部，上方逐轮显示生成回答、引用和可展开的工具动作。结果类型包括原文证据、生成回答、PDF 对比；普通文档范围默认折叠。
-- 管理集中上传、文档列表、删除与状态；模型与 API 配置可展开，模型摘要与错误始终可见。算法选择、向量准备和诊断位于高级设置。模型未配置时仍可检索原文，不会展示模拟回答。
+- **问答**默认打开。左侧是新对话与当前浏览器的本地对话列表；手机通过导航按钮打开抽屉。问题输入区在底部，上方逐轮显示生成回答、引用和可展开的工具动作。结果类型包括原文证据、生成回答、PDF 对比；普通文档范围默认折叠。
+- **管理**集中上传、文档列表、删除与状态；模型与 API 配置可展开，模型摘要与错误始终可见。算法选择、向量准备和诊断位于高级设置。模型未配置时仍可检索原文，不会展示模拟回答。
 
-“新对话”停止当前等待并清空当前输入与展示，已保存的旧对话仍在左侧。生成回答会保存为本机已提交会话；更换文档范围、检索模式或回答方式后开始新对话。打开旧对话只恢复展示，不自动请求模型；删除对话需单独确认，不删除知识库 PDF。会话 cookie 用于区分本机浏览器历史，没有账户权限含义。历史发送和来源失效规则见[本地连续对话](local-conversations.md)。
+“新对话”停止当前等待并清空当前输入与展示，已保存的旧对话仍在左侧。
 
-选择“原文证据”只检索，不调用生成模型或加入连续问答。选择“生成回答”可在回答方式中选择固定 RAG、只读工具调用或有限 Agent；默认固定 RAG，工具循环与预算见[只读工具与 Agent](read-only-agent.md)。生成前仍须开启总开关并在管理页保存可用模型会话。会话恢复不恢复已过期或因服务重启丢失的 Key。
+生成回答会保存为本机已提交会话；更换文档范围、检索模式或回答方式后开始新对话。打开旧对话只恢复展示，不自动请求模型；删除对话需单独确认，不删除知识库 PDF。
+
+会话 cookie 用于区分本机浏览器历史，没有账户权限含义。历史发送和来源失效规则见[本地连续对话](local-conversations.md)。
+
+选择“原文证据”只检索，不调用生成模型或加入连续问答。
+
+选择“生成回答”后，默认使用固定 RAG。也可选择[固定 RAG · 缺证据时补查一次](fixed-retry.md)（最多两次模型请求），或使用[只读工具调用、有限 Agent](read-only-agent.md)。
+
+生成前仍须开启总开关并在管理页保存可用模型会话。恢复聊天不会恢复已过期或因服务重启丢失的 Key。
 
 选择“PDF 对比”后分别指定 A/B 两篇不同且已就绪的 PDF，并描述比较主题。选择器可保留跨管理列表页的已选文档。结果按对比点展示双侧内容、差异与物理页引用；缺证明确显示“未找到依据”。这是按问题检索的证据对比，不是全文差异检查，不发送或保存连续聊天历史。对比成功后保留问题，切回原模式可继续查看原来的问答引用。具体边界见[PDF 对比](pdf-comparison.md)。
 
@@ -47,19 +55,25 @@ HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 HF_HUB_DISABLE_TELEMETRY=1   "$VECTOR_PY
 - `model.state`：`ready / not_configured / unavailable`，加载失败附 `error_code`。
 - `vector.state`：模型可用时为 `ready / index_missing / unavailable`；模型缺失或加载失败时为 `model_not_configured / model_unavailable`。损坏或编码规范不一致附错误码。
 
-模型 ready 不等于索引 ready。没有 generation、epoch 或后台 preparation 状态。`GET /health` 检查数据库和全局生成硬开关，浏览器会话配置另查 GET `/model-session`，均不会触发模型调用；嵌入就绪用上述独立接口确认。
+模型 ready 不等于索引 ready。这里没有 generation、epoch 或后台 preparation 状态。
+
+检查其他状态时，使用对应接口：`GET /health` 检查数据库和全局生成硬开关；`GET /model-session` 检查浏览器模型会话配置。两者均不会触发模型调用，嵌入就绪仍由 `/retrieval/status` 确认。
 
 ## 查询与准备
 
 在管理 → 高级设置中选择词法、向量或混合；`POST /search`、`/ask` 与 `/compare` 的 `retrieval_mode` 可为 `lexical / dense / hybrid`，省略时为 lexical。已保存对话固定其检索模式，切换后需新建对话。检索与生成是两回事，`/search` 不调用生成模型。
 
-向量模式需要本地模型和匹配的索引；未配置/加载失败为 503 `EMBEDDING_NOT_CONFIGURED / EMBEDDING_UNAVAILABLE`，索引缺失为 409 `VECTOR_INDEX_UNAVAILABLE`，规范不同为 409 `EMBEDDING_SPEC_MISMATCH`，持久数据损坏为 503 `VECTOR_METADATA_INVALID / VECTOR_DATA_INVALID`。这些故障不会伪装成无证据或静默改用词法。坏模型不阻断 TF。
+向量模式需要本地模型和匹配的索引；未配置/加载失败为 503 `EMBEDDING_NOT_CONFIGURED / EMBEDDING_UNAVAILABLE`，索引缺失为 409 `VECTOR_INDEX_UNAVAILABLE`，规范不同为 409 `EMBEDDING_SPEC_MISMATCH`，持久数据损坏为 503 `VECTOR_METADATA_INVALID / VECTOR_DATA_INVALID`。这些故障不会伪装成无证据或静默改用词法。向量模型不可用不影响词法检索。
 
-管理 → 高级设置中的“准备向量索引”显式发送 `POST /retrieval/index`，JSON 为 `{"chunking":"fixed900"}` 或 `{"chunking":"token256"}`。一次同步构建所有已解析、未删除的资料，并在单个 SQLite 事务提交块、FTS、向量和配置；成功返回 `index_id / chunk_count / vector_state`。这是实际编码与替换操作，不是就绪检查；取消等待或超时不保证服务端已经取消。先刷新状态确认，再手动决定是否重试，不自动重发。
+管理 → 高级设置中的“准备向量索引”显式发送 `POST /retrieval/index`，JSON 为 `{"chunking":"fixed900"}` 或 `{"chunking":"token256"}`。一次同步构建所有已解析、未删除的资料，并在单个 SQLite 事务提交块、FTS、向量和配置；成功返回 `index_id / chunk_count / vector_state`。
+
+这是实际编码与替换操作，不是就绪检查；取消等待或超时不保证服务端已经取消。先刷新状态确认，再手动决定是否重试，不自动重发。
 
 `fixed900` 保留 900 字符/120 重叠；BGE 完整输入超过 512 token 会报 `EMBEDDING_INPUT_TOO_LONG`，不截断。`token256` 需已有可选 splitter 依赖，会改变切块；不会自动选择。没有解析文档为 409 `NO_PARSED_DOCUMENTS`，有冲突操作为 409 `DOCUMENT_BUSY`；构建失败保留上次提交的索引，接口按责任返回 `INDEX_BUILD_FAILED / RETRIEVAL_BUILD_FAILED` 或具体模型/来源错误。
 
 上传后的 `POST /documents/{id}/index` **每次重建指定文档**，包括已经 ready 的文档；保留其他文档的块，但重算整个快照的词项并清空所有向量。之后 dense/hybrid 必须重新显式准备，不能沿用旧向量。
+
+上传有效 PDF 或手动建立文档索引前，页面一次确认“已有全部向量索引将清空”，可以取消；上传后的自动索引不重复确认。不论成功或失败，结束上传后重新计算按钮状态。成功提示只声明词法索引就绪，并提示向量/混合需手动重建；不会自动编码。取消不发请求，等待超时仍表示结果未确认，需刷新状态核对。
 
 ## 停服离线重建
 
@@ -77,8 +91,6 @@ CLI 与服务共用进程锁，服务运行时返回 `LOCAL_SERVICE_RUNNING`。`
 实现入口：`rag_app/api.py` → `retrieval/index.py::rebuild` / `retrieval/search.py::search`；持久布局见[数据库设计](database.md)，历史实验见阶段三记录（本地资料未发布）。
 
 
-上传有效 PDF 或手动建立文档索引前，页面一次确认“已有全部向量索引将清空”，可以取消；上传后的自动索引不重复确认。不论成功或失败，结束上传后重新计算按钮状态。成功提示只声明词法索引就绪，并提示向量/混合需手动重建；不会自动编码。取消不发请求，等待超时仍表示结果未确认，需刷新状态核对。
-
 ## 前端代码阅读入口
 
 `web/index.html` 保留页面结构，`web/assets/styles.css` 负责布局与样式，`/assets/app.js` 以原生 ES module 加载。必须从本地 HTTP 服务打开；文件直接打开或模块资源缺失时保留静态提示。FastAPI 只挂载 `web/assets/`，不会因此公开数据库或原件目录。
@@ -93,7 +105,13 @@ CLI 与服务共用进程锁，服务运行时返回 `LOCAL_SERVICE_RUNNING`。`
 | `web/assets/app.js` | 导航与明确的跨功能回调；不持有上述业务状态 |
 | `web/assets/http.js`、`ui.js` | 请求错误/取消连接；安全文本渲染、通知和既有浏览器偏好 |
 
-常读三条链：提交问题 → questions.runQuestion → `/search`、`/ask` 或 `/compare` → 引用展示；上传 → documents.importFiles → 同步索引或已启用的后台任务/持久导入 → 刷新列表和检索摘要；保存模型 → model-settings.saveModel → `/model-session` → 更新当前版本。`app.js` 连接删除后引用失效、模型配置清除后停止问答等明确回调；问答模块通过独立接口维护本地会话。
+阅读代码时，可从三条操作路径开始：
+
+- 提交问题 → `questions.runQuestion` → `/search`、`/ask` 或 `/compare` → 引用展示。
+- 上传 → `documents.importFiles` → 同步索引或已启用的后台任务/持久导入 → 刷新列表和检索摘要。
+- 保存模型 → `model-settings.saveModel` → `/model-session` → 更新当前版本。
+
+`app.js` 连接删除后引用失效、模型配置清除后停止问答等明确回调；问答模块通过独立接口维护本地会话。
 
 模型摘要读取有自己的请求序号，保存/清除会使较早摘要失效；表单 revision 仍与只读摘要分开，刷新不会偷偷给旧表单绑定新版本。索引/删除/准备操作前后撤销旧列表和检索摘要的写回资格。问答在错误处理等待刷新后再次检查请求序号，取消后不能用旧错误覆盖新结果。原文窗口关闭也撤销在途页响应。
 

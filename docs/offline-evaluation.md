@@ -2,7 +2,9 @@
 
 # 固定离线检索诊断
 
-本阶段只测本地检索，不调用 /ask、LLM、embedding 或 judge。本文不承接生成评分；后来完成的有限公开 CRUD 子集结果见[当前状态](current-status.md)，不与本检索诊断混为一组。数据集 `sqlite-technical-diagnostic/1` 包含 3 份 SQLite 官方 public-domain 文档节选排版的 ASCII PDF，共 12 页、16 题：12 道有证据题、2 道语料外题、2 道无有效词项题。它不是官方原版 PDF，不代表复杂版式质量，也不是留出集。
+此入口只测本地检索，不调用 /ask、LLM、embedding 或 judge，不承接生成评分。后来完成的有限公开 CRUD 子集结果见[当前状态](current-status.md)，不与本检索诊断混为一组。
+
+数据集 `sqlite-technical-diagnostic/1` 包含 3 份 SQLite 官方 public-domain 文档节选排版的 ASCII PDF，共 12 页、16 题：12 道有证据题、2 道语料外题、2 道无有效词项题。它不是官方原版 PDF，不代表复杂版式质量，也不是留出集。
 
 题目、事实组与 span 标签由 OpenAI Codex（AI）编写并逐段核对来源，状态为 `ai_authored_source_checked`，尚不称独立人工真值。fixture manifest 记录官方 URL、下载日期、原文哈希、许可、节选规则、PDF/页文本/问题/qrels 哈希。来源：<https://www.sqlite.org/lang_transaction.html>、<https://www.sqlite.org/wal.html>、<https://www.sqlite.org/foreignkeys.html>；许可：<https://www.sqlite.org/copyright.html>。
 
@@ -17,7 +19,9 @@ RAG_ENABLE_GENERATION=0 .venv/bin/python -m evaluation.run \
 .venv-eval/bin/python -m evaluation.metrics --run /tmp/rag-eval-RUN_ID --backend llamaindex
 ```
 
-run 自建临时 Store，不接受真实库路径；导入固定 UUID 仅在评测上下文 patch，不增加生产指定 ID 接口。全块清单与冻结 qrels 先对照，再调用真实 `rag_app.retrieval.search.search`。输出目录含公开 fixture 副本、`run.json`、`questions.jsonl`、`candidates.jsonl`；各 backend 分别保存逐题 metrics 与 summary，不覆盖已有结果。run 记录代码/配置/版本与终态，backend summary 记录实际库版本；问题记录的 metrics 留空，实际分数在对应 backend 文件，避免混用。
+run 自建临时 Store，不接受真实库路径；导入固定 UUID 仅在评测上下文 patch，不增加生产指定 ID 接口。全块清单与冻结 qrels 先对照，再调用真实 `rag_app.retrieval.search.search`。
+
+输出目录含公开 fixture 副本、`run.json`、`questions.jsonl`、`candidates.jsonl`；各 backend 分别保存逐题 metrics 与 summary，不覆盖已有结果。run 记录代码/配置/版本与终态，backend summary 记录实际库版本；问题记录的 metrics 留空，实际分数在对应 backend 文件，避免混用。
 
 `.venv-eval` 使用已批准安装的 `llama-index-core==0.14.25`，锁文件为 `evaluation/requirements-llamaindex.lock`，对应 Python 3.12/Linux wheel 解析清单；生产 requirements 没有增加依赖。不创建 RetrieverEvaluator、Settings.llm 或索引。离线进程全程阻止网络；urllib3 导入时会做 IPv6 bind 能力探测，指标导入上下文仅暂时将 socket.has_ipv6 设为 false 避免这次无关探测，随后恢复，guard 不放行任何连接。
 
@@ -39,4 +43,4 @@ run 自建临时 Store，不接受真实库路径；导入固定 UUID 仅在评�
 `evaluation/phase_four.py` 单独承接六类官方任务、窄模型调用和逐指标观测；不改本页历史检索评测。`python -m evaluation.phase_four --offline-demo --output /tmp/rag-phase-four-demo` 只生成六条合成台账，不运行官方指标、不请求模型。原时点用法、固定源码与依赖缺项见工程记录（本地资料未发布）；这些缺项不是后来所有运行环境的现状。当前结果与方法分层见[评测目录](../evaluation/README.md)。
 
 
-v9 事件台账：发起前 started，结束或取消追加同一 (sample_id, attempt_no) 的 finished；统计按尝试而非日志行数。取消传播、费用 unknown；仅 started 的记录也不自动重发。静态价格配置在批次调用前验证，错误不会吞掉已生成回答。
+历史 v9 事件台账说明：发起前 started，结束或取消追加同一 (sample_id, attempt_no) 的 finished；统计按尝试而非日志行数。取消传播、费用 unknown；仅 started 的记录也不自动重发。静态价格配置在批次调用前验证，错误不会吞掉已生成回答。

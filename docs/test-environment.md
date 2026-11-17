@@ -1,6 +1,6 @@
 # 当前离线测试环境与历史复现
 
-测试运行于现有 Linux/WSL Python 3.12 环境，不能把 Windows 原生文件系统语义当作已经验收。常规依赖沿用 `requirements-mvp.txt` 和既有运行环境，本轮未升级生产环境。
+已有测试记录来自 Linux/WSL Python 3.12 环境，不能把 Windows 原生文件系统语义当作已经验收。常规依赖沿用 `requirements-mvp.txt` 和既有运行环境。以下区分当前入口与历史回执；本次文档整理未运行测试，也未升级生产环境。
 
 ```bash
 PYTHONDONTWRITEBYTECODE=1 python -m tests.run_offline
@@ -16,7 +16,7 @@ PYTHONDONTWRITEBYTECODE=1 python -m tests.run_offline
 
 ## 当前可选切分测试
 
-2026-11-11 复验直接使用此前保存的 `.venv-vector` 与本地 BGE 权重，没有安装依赖。当前架构新增两个显式入口：`evaluation.test_current_embedding_offline` 检查真实编码、持久化、删除及超长输入回滚；`evaluation.current_retrieval` 对既有公开 PDF 诊断题比较两种切分与三种检索模式。路径、实际计数和未通过/未运行边界见阶段五验证记录（本地资料未发布）。默认 suite 不加载真实编码模型。
+2026-11-11 复验直接使用此前保存的 `.venv-vector` 与本地 BGE 权重，没有安装依赖。当前架构提供两个显式入口：`evaluation.test_current_embedding_offline` 检查真实编码、持久化、删除及超长输入回滚；`evaluation.current_retrieval` 对既有公开 PDF 诊断题比较两种切分与三种检索模式。路径、实际计数和未通过/未运行边界见阶段五验证记录（本地资料未发布）。默认 suite 不加载真实编码模型。
 
 候选切分环境为独立虚拟环境，固定版本清单见 `evaluation/requirements-splitter.lock`。只从官方 PyPI 安装；公开 tokenizer JSON 和来源/摘要位于 `evaluation/assets/`，测试不下载。此锁文件仅用于实验，不替换生产 requirements。依赖含独立 splitter 必需的 langchain-core 等传递包，不导入整个 langchain 应用或默认远端模型。
 
@@ -44,7 +44,7 @@ PYTHONDONTWRITEBYTECODE=1 python -m evaluation.test_splitter_offline
 
 ## 问答测试入口
 
-已应用的后端 v10 移除 `ModelGateway` / `create_app(model=...)`。HTTP 测试通过 `generation_enabled=True`、`model_transport=httpx.MockTransport(...)` 和公开 `/model-session` 接口建立合成配置，再带 `X-Model-Revision` 请求 `/ask`。`tests/model_fixture.py` 只辅助构造协议响应和会话请求，不替换问答、预算或引用校验函数。底层协议单测直接验证同一个 `ModelClient`。
+历史 v10 变更移除了 `ModelGateway` / `create_app(model=...)`。HTTP 测试通过 `generation_enabled=True`、`model_transport=httpx.MockTransport(...)` 和公开 `/model-session` 接口建立合成配置，再带 `X-Model-Revision` 请求 `/ask`。`tests/model_fixture.py` 只辅助构造协议响应和会话请求，不替换问答、预算或引用校验函数。底层协议单测直接验证同一个 `ModelClient`。
 
 模拟响应必须包含所选协议的完成标志；无效内容仍要穿过产品 JSON/引用校验。检索故障注入点随用例迁移为 `rag_app.answering.search_documents`。测试需要开关时使用 `app.state.generation_enabled`；默认关的产品行为不变。完整测试仍使用上方离线入口，不能将 mock 成功计为 live。
 
@@ -63,14 +63,22 @@ node tests/frontend/provider-presets.mjs
 node tests/frontend/request-context.mjs
 ```
 
-此入口使用 Node 内置能力、少量 DOM 占位与可控制完成顺序的假 fetch，实际导入产品模块；覆盖配置摘要/编辑版本/clear-probe、取消/迟到响应、列表次序、上传后按钮恢复和向量未就绪提示。无需安装前端依赖。本机 Node 位于 Windows，运行前将模块和测试逐字复制到任务目录并核对 SHA，绕开 WSL UNC 的父目录包解析限制；包内入口在正常本地 checkout 可直接运行。
+此外，当前代码还有固定补查状态的渲染检查：
+
+```bash
+node tests/frontend/fixed-retry.mjs
+```
+
+前六个入口使用 Node 内置能力、少量 DOM 占位与可控制完成顺序的假 fetch，实际导入产品模块；覆盖配置摘要/编辑版本/clear-probe、取消/迟到响应、列表次序、上传后按钮恢复和向量未就绪提示。无需安装前端依赖。`fixed-retry` 直接检查产品渲染辅助函数的状态文案、请求次数和转义，不是浏览器或真实模型测试。
+
+历史执行环境中的 Node 位于 Windows；当时先将模块和测试逐字复制到任务目录并核对 SHA，以绕开 WSL UNC 的父目录包解析限制。这是原环境的处理记录，不是所有读者都需要的准备步骤；包内入口在正常本地 checkout 可直接运行。
 
 `indexing-jobs` 和 `durable-imports` 两个入口分别覆盖持久索引任务和可选持久导入的受控交互，包括响应丢失、原 UUID 核对、刷新仅 GET、显式投递、关闭模式只读历史和共享有界轮询。它们使用假 fetch，不证明真实服务或浏览器行为；实际 Edge 验证另外保留临时服务与合成 PDF 的报告。新后端取消测试会在真实工作线程仍被测试事件阻塞时取消请求并结束 lifespan，通过另一描述符实际尝试 `flock`，验证锁一直保持到写线程退出；不把异步任务取消等同于线程停止。
 
 `citation-location` 包含原句定位、连续聊天及 PDF 对比交互；`provider-presets` 与 `request-context` 分别覆盖预设和请求上下文。实际通过数见[当前状态](current-status.md)，本页命令不代表已经执行。
 
-这组测试不是浏览器结果。以下 18 项是 v11 时点历史：真实 Edge → 临时 FastAPI → 合成 SQLite/假编码器/MockTransport 的18项交互另在审查包提供脚本、结果及清理证据，涵盖两服务模拟、失败/取消、多标签版本、旧响应交错、上传、向量失效、显式重建和删除。真实模型与真实资料均未使用。
+上述模块测试不是浏览器结果。以下 18 项是 v11 时点历史：真实 Edge → 临时 FastAPI → 合成 SQLite/假编码器/MockTransport 的18项交互另在审查包提供脚本、结果及清理证据，涵盖两服务模拟、失败/取消、多标签版本、旧响应交错、上传、向量失效、显式重建和删除。真实模型与真实资料均未使用。
 
 ## v12 页面精简验证（已独立复验并应用）
 
-沿用 `node tests/frontend/interleavings.mjs` 的十项请求交错断言，新增新建问答不删除历史/收藏且丢弃迟到响应、历史回填不自动提交及取消清除保留记录两项。真实浏览器另检查默认两视图、桌面与 390/360 像素手机、折叠设置可达、键盘抽屉、引用和管理操作；截图只含合成资料。既有错误、revision、密钥不落存储、上传向量失效和删除一致性断言保留。冻结验证结果见 v12 评审包；应用后的复验另存应用证据包，不能用历史次数冒充本轮结果。
+以下为历史 v12 验证记录，不表示本次文档整理重跑：当时沿用 `node tests/frontend/interleavings.mjs` 的十项请求交错断言，新增新建问答不删除历史/收藏且丢弃迟到响应、历史回填不自动提交及取消清除保留记录两项。真实浏览器另检查默认两视图、桌面与 390/360 像素手机、折叠设置可达、键盘抽屉、引用和管理操作；截图只含合成资料。既有错误、revision、密钥不落存储、上传向量失效和删除一致性断言保留。冻结验证结果见 v12 评审包；应用后的复验另存应用证据包，不能用历史次数冒充本轮结果。

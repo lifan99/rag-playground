@@ -1,12 +1,27 @@
 # 本地 PDF 证据问答接口
 
-核对日期：2026-11-13。本文是现行 HTTP 契约入口，对照项目代码说明字段、状态和错误；[当前状态](current-status.md)集中记录已验证范围与未决事项。文末保留的旧测试数字属于其注明日期，不代表当前版本全量通过。服务是否运行、当前模型会话与向量是否就绪须在实际运行环境核对。
+主体契约核对日期：2026-11-13；本次对照代码提交 `0dda41f` 补齐 `fixed_retry` 的取值与说明。本文是现行 HTTP 契约入口，对照项目代码说明字段、状态和错误；[当前状态](current-status.md)集中记录已验证范围与未决事项。文末保留的旧测试数字属于其注明日期，不代表当前版本全量通过。服务是否运行、当前模型会话与向量是否就绪须在实际运行环境核对。
 
 实现位于 `rag_app/`，与保留的手写 `ingest.py` 学习练习分开。运行方法见 [本地启动说明](local-run.md)，表结构、事务及索引见 [数据库设计](database.md)，解析练习与服务边界见 [ingestion.md](ingestion.md)。
 
+按要做的事查阅：
+
+| 任务 | 入口 |
+| --- | --- |
+| 找路由和成功状态码 | [端点总表](#端点) |
+| 上传、查文档或建索引 | [单 PDF 上传](#upload-contract)、[文档查询](#文档查询列表与来源)、[后台索引任务](#可选-http-后台索引任务) |
+| 检索或生成回答 | [search / ask](#query-contract)、[引用与生成边界](#引用与生成边界) |
+| 保存追问或对照两篇 PDF | [连续对话](#本地连续对话接口)、[双 PDF 对比](#compare-contract) |
+| 排查失败或配置模型 | [统一错误](#统一错误与前端映射)、[模型会话](#模型会话与生成元数据) |
+
 ## 运行边界与状态
 
-默认服务仅监听 `127.0.0.1:8765`，前端由同一服务的 `/` 提供。文档上传只发送文件字节和可选来源信息，不接收服务器路径。管理页面可录入 API Key 并提交到 `/model-session`；保存后凭据留在后端单进程的短期内存会话中，不回传、不写浏览器持久存储或 query trace。普通问答页面不展示凭据表单。跨源请求被拒绝；直接打开 HTML 文件会显示本地服务入口。服务仍是本地单用户应用，没有账户鉴权、多用户权限、OCR 或流式输出。固定 RAG 为默认自编排流程；显式选择 Tools/Agent 时使用 LangChain `create_agent` 执行有界只读工具循环，见[架构](architecture.md)。后台词法索引需显式开启 `--background-jobs`，默认同步；它不改变上传解析接口。
+默认服务仅监听 `127.0.0.1:8765`，前端由同一服务的 `/` 提供。跨源请求被拒绝；直接打开 HTML 文件会显示本地服务入口。服务是本地单用户应用，没有账户鉴权、多用户权限、OCR 或流式输出。
+
+- **上传**：只发送文件字节和可选来源信息，不接收服务器路径。
+- **模型配置**：管理页面将 API Key 提交到 `/model-session`，普通问答页面不展示凭据表单。凭据只留在后端单进程的短期内存会话中，不回传、不写浏览器持久存储或 query trace。
+- **回答方式**：默认固定 RAG 自编排；`fixed_retry` 最多补查一次；显式选择 Tools/Agent 时，由 LangChain `create_agent` 执行有界只读工具循环，见[架构](architecture.md)。
+- **索引**：默认同步，后台词法索引需显式开启 `--background-jobs`；它不改变上传解析接口。
 
 | 字段 | 取值 | 含义 |
 | --- | --- | --- |
@@ -60,6 +75,8 @@
 | DELETE /query-traces/{trace_id} | 200 | 删除单条诊断记录，不删除文档 |
 
 文档、任务、上传请求和对话 ID 均为 UUID；各端点仍执行对应的规范化或规范格式校验。不存在的记录返回 404，非法 UUID 返回 422。任务重试使用 `/jobs/{job_id}/retry`；连续生成继续使用 `/ask`，没有第二套问答 `/chat` 或文档上传 `/retry` 路由。
+
+<a id="upload-contract"></a>
 
 ## POST /documents：单 PDF 上传
 
@@ -133,6 +150,8 @@ Content-Type 为 application/json，请求体为 `{}`。只有 parsed 且未删�
 
 用 `run_local.py --background-jobs` 开启；关闭时 `/health.jobs.enabled=false`，任务接口返回 503 `JOBS_DISABLED`。开启时 health 的 jobs 增加 `state / active_job_id / error_code`；worker 状态为 not_started / idle / working / failed / stopped，与单条任务状态分开。`durable_imports` 表示是否启用下述持久导入，`upload_receipts_available` 表示已有上传回执表，可支持关闭写入后的只读核对。
 
+### 提交与重放回执
+
 `POST /documents/{document_id}/index-jobs` 接收 application/json，只有必填 `request_id`，不能附加词法、次数、范围或向量参数：
 
 ```json
@@ -142,6 +161,8 @@ Content-Type 为 application/json，请求体为 `{}`。只有 parsed 且未删�
 UUID 规范化后就是持久 `job_id`，回执写入 `jobs.sqlite3`。新请求检查文档已解析且未删除；固定单文档、TF、900/120 切块、`max_attempts=3`、`origin=http`。同一 UUID 和相同参数返回原任务的当前记录，不新建、不重新执行；同一 UUID 配不同文档或参数返回 409 `JOB_CONFLICT`。不同 UUID 不做文档级去重。已有回执可在文档后来被删除或 worker 失败后重放；202 表示取得该任务记录，不保证它此刻仍 queued 或索引已就绪。
 
 任务对象包含 `job_id / origin / state / payload / attempts / max_attempts / created_at / updated_at / error_code / result / elapsed_s / peak_rss_kib`。`payload` 包含 version、operation、document_ids、lexical；内部领取 token 不返回。无法解码或为 null 的持久参数显示 `payload=null`，并附 `payload_error=JOB_PAYLOAD_INVALID`；无法解码或不是对象的持久结果显示 `result=null`，并附 `result_error=JOB_RESULT_INVALID`。可解码但语义非法的参数在执行时失败。资源字段及索引影响见[离线队列](indexing-jobs.md#离线-cli)。
+
+### 查询、取消与重试
 
 `GET /jobs` 只列 HTTP 来源任务；`limit` 默认 20、范围 1–100，`offset` 默认 0、非负，`newest_first` 默认 false。默认按 created_at、job_id 升序，true 时均降序；未知查询参数返回 422。响应只有 `items` 和 `worker`，没有 total：
 
@@ -158,6 +179,8 @@ UUID 规范化后就是持久 `job_id`，回执写入 `jobs.sqlite3`。新请求
 
 不允许的状态迁移返回 409 `JOB_CONFLICT`。取消和重试没有独立操作幂等键，丢失响应后先 GET 核对，再由用户决定是否再次操作。worker 失败后，新入队和重试返回 503 `JOB_WORKER_UNAVAILABLE`；查询、排队取消和已有入队回执重放仍可用。
 
+### 浏览器与持久化边界
+
 仅开启后台索引时，上传解析仍在 `POST /documents` 中同步完成，浏览器随后单独入队；两步间关页可能留下已解析但未入队的文档，不会自动补交。浏览器用当前标签页的 `sessionStorage` 保存文档与请求 ID 映射，刷新页面只核对、不自动重发；服务端回执独立持久化。完整轮询和操作说明见[后台索引](indexing-jobs.md#选择运行方式)。
 
 `succeeded` 及 `result.index_id` 只是该次历史完成记录。执行会清空整个活动索引的向量；当前是否可检索仍查文档 `queryable` 和 `/retrieval/status`。知识库提交与任务完成记录分属两个数据库，中断可能发生在提交后；重启将遗留 running 标为 interrupted 并等待显式重试，不能承诺 exactly-once。
@@ -171,6 +194,8 @@ UUID 规范化后就是持久 `job_id`，回执写入 `jobs.sqlite3`。新请求
 `POST /upload-requests/{request_id}/dispatch` 只接受 JSON `{"confirm_uncertain":true}`，必须是布尔 true，不能附加字段。它在开启且可写的服务中明确投递同一个固定任务 ID，不重试已有任务的执行；已发布却丢失任务历史返回409 `JOB_RECEIPT_MISSING`。不确定提交先查询，不自动生成替代 ID。
 
 字段、状态含义、重启策略、浏览器存储和删除边界以[持久导入回执](indexing-jobs.md#持久导入回执)为准；该可选入口不改变原 `/documents` 的201与同名独立上传契约。
+
+<a id="query-contract"></a>
 
 ## POST /search 与 POST /ask
 
@@ -190,7 +215,7 @@ UUID 规范化后就是持久 `job_id`，回执写入 `jobs.sqlite3`。新请求
 
 | 字段 | 默认值 | 契约 |
 | --- | --- | --- |
-| `generation_strategy` | `fixed` | `fixed / tools / agent`；固定 RAG、只读工具调用、有限 Agent |
+| `generation_strategy` | `fixed` | `fixed / fixed_retry / tools / agent`；固定 RAG、最多补查一次、只读工具调用、有限 Agent |
 | `conversation_id` | `null` | 本浏览器已创建对话的 UUID；省略或 null 时不读取或保存会话历史 |
 
 ```json
@@ -258,7 +283,18 @@ citation_id 在本次响应内从 1 连续编号；document_id 指向实际持�
 
 section 当前为 null，因为未实现可靠章节提取；document_version / source_url 来自维护者输入，可为 null，页面显示“未提供”。不得把测试版本、内置示例或猜测标题填成官方资料。
 
-固定 RAG 最多发起一次模型请求，输入包含本次问题、预算内的当前证据，以及显式使用会话时的有界历史。Tools 最多两次模型请求/一次工具调用，Agent 最多三次模型请求/三次工具调用；工具只能在服务端固定范围内检索和读取已发现文档的有界物理页。最后模型轮不执行工具，不提供任意路径、URL、写入或删除能力。完整工具契约见[只读工具与 Agent](read-only-agent.md)。
+四种回答方式都使用本次问题、预算内的当前证据，以及显式使用会话时的有界历史；无初查证据时不调用模型。
+
+| `generation_strategy` | 模型请求上限 | 额外检索能力 |
+| --- | --- | --- |
+| `fixed`（默认） | 1 次 | 无动态工具 |
+| `fixed_retry` | 2 次 | 原文锚点校验通过后，最多补查一次 |
+| `tools` | 2 次 | 最多一次只读工具调用 |
+| `agent` | 3 次 | 最多三次只读工具调用 |
+
+`fixed_retry` 保持同一资料范围与检索模式；没有合法线索或没有能送进上下文的新证据时，不发第二次模型请求。补查不等于失败重试，具体预算、停止条件和元数据见[最多补查一次](fixed-retry.md)。
+
+Tools/Agent 只能在服务端固定范围内检索和读取已发现文档的有界物理页。最后模型轮不执行工具，不提供任意路径、URL、写入或删除能力。完整工具契约见[只读工具与 Agent](read-only-agent.md)。
 
 系统提示将文档标为不可信资料。普通生成回答返回结构化原因、步骤、验证及引用编号，服务端验证非空结构和本轮实际提供的编号，再重建展示引用；不使用模型返回的路径或来源对象。旧答案只作背景，不成为当前证据。停止等待或超时不能保证上游没有产生费用。
 
@@ -276,11 +312,15 @@ section 当前为 null，因为未实现可靠章节提取；document_version / 
 
 字段默认值与 `/ask` 相同，不接受 `question` 或其他字段。成功返回 `id/title/updated/settings/turns`；随后向 `/ask` 提交相同设置及返回的 ID。未建立 owner cookie、对话不存在或不属于本浏览器时返回 `404 CONVERSATION_NOT_FOUND`。
 
+### 读取、删除与容量
+
 `GET /conversations/{id}` 返回上述记录并检查引用来源；来源已删除或变化的轮次清除问题、回答和来源片段，保留失效提示。因此读取可能保存清理后的快照，不能作为对会话库的纯只读取证接口。`DELETE /conversations/{id}` 必须发送 JSON `{}`，删除成功为 `{"deleted":true}`；同一对话正在读取清理、提交或删除时返回 `409 CONVERSATION_BUSY`。
 
 每个对话最多 40 轮，保存内容超过容量或浏览器达到对话数上限时返回 `413 CONVERSATION_LIMIT`。模型只收到最近最多四对成功且来源有效的消息，总计不超过 6000 UTF-8 字节；按完整消息对裁剪，移除旧引用编号。失败轮次不送回模型。当前检索还可用最近最多两条有效用户问题补充主题，不额外调用模型改写。
 
 本机 `conversations.sqlite3` 使用 LangGraph `AsyncSqliteSaver` 保存已提交会话快照；工具图执行状态不持久化。恢复不自动重发请求、续跑工具或恢复模型 Key。文档删除会清理受影响会话轮次；既有知识库快照工具没有覆盖该会话库。更多持久化与删除边界见[本地连续对话](local-conversations.md)。
+
+<a id="compare-contract"></a>
 
 ## POST /compare：双 PDF 证据对比
 
@@ -372,7 +412,7 @@ section 当前为 null，因为未实现可靠章节提取；document_version / 
 
 ## 模型会话与生成元数据
 
-`/ask` 在普通问答响应上增加 `generation` 元数据；无证据为 `status=not_called`，不检查模型会话或版本。有证据才检查总开关与模型会话。工具模式另返回 `generation.agent` 的安全动作、实际请求与工具计数及停止原因，不展示隐藏思考。历史 `model-call/1` 设计与阶段记录见工程记录（本地资料未发布）；当前请求字段以上文为准。
+`/ask` 在普通问答响应上增加 `generation` 元数据；无证据为 `status=not_called`，不检查模型会话或版本。有证据才检查总开关与模型会话。`fixed_retry` 另返回 `generation.retry`，记录是否补查、实际模型请求数和停止原因。工具模式另返回 `generation.agent` 的安全动作、实际请求与工具计数及停止原因，不展示隐藏思考。历史 `model-call/1` 设计与阶段记录见工程记录（本地资料未发布）；当前请求字段以上文为准。
 
 新增 GET/POST/DELETE `/model-session`、POST `/model-session/check`（探针 body `{}`）。创建 POST 带 `X-Model-Revision: none`；替换、探针、清除与有证据 ask 带最新 `cfg_...`。同一短锁比较版本、登记占用并取得不可变快照；网络在锁外。在途替换返回 busy，清除则请求取消；旧请求不能自动使用新配置。已清除再次清除返回 200，不保存历史版本。
 

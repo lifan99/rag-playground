@@ -95,7 +95,7 @@ PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m evaluation.recovery_audit \
 
 ## 本轮证据
 
-本轮只对新建合成目录执行捕获与故障测试，未捕获或恢复用户真实数据。源码备份为 `/home/user/project-backups/rag-playground/snapshot-capture-slice-20261111T184712Z/source`；工作区 `snapshot-capture-slice/` 保留专项、独立审查、完整回归及最终应用记录。
+以下是 2026-11-11 捕获实验的历史证据，本次文档整理未重跑。当时只对新建合成目录执行捕获与故障测试，未捕获或恢复用户真实数据。源码备份为 `/home/user/project-backups/rag-playground/snapshot-capture-slice-20261111T184712Z/source`；工作区 `snapshot-capture-slice/` 保留专项、独立审查、完整回归及最终应用记录。这些路径指原执行环境，本地资料未发布，不能直接作为新机器上的可用路径。
 
 专项最终 v3 于 2026-11-11 19:06 UTC 完成：**40 项全部通过**，失败、错误和跳过均为 0，父子进程网络尝试为 0。9 个真实子进程全部确认退出，其中 3 个在受控捕获阶段被终止，验证留下的清单不能冒充完整捕获；真实关闭管道读端的测试确认输出失败时保留已发布清单、退出 2 且不输出底层异常。各子进程来源保护违规数均为 0，见 `snapshot-capture-targeted-v3.json`。
 

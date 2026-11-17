@@ -59,11 +59,11 @@ PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m evaluation.recovery_audit \
 
 ## 本轮验证记录
 
-本轮只使用合成捕获目录，不核验、捕获或恢复用户真实数据。源码备份为 `/home/user/project-backups/rag-playground/snapshot-verify-slice-20261111T194805Z/source`。
+以下是 2026-11-11 清单核验实验的历史记录，本次文档整理未重跑。当时只使用合成捕获目录，未核验、捕获或恢复用户真实数据。源码备份为 `/home/user/project-backups/rag-playground/snapshot-verify-slice-20261111T194805Z/source`。本节路径均指原执行环境，本地资料未发布，不能直接作为新机器上的可用路径。
 
 - 专项 **16/16 通过**，零失败、错误和跳过。101 次只读保护检查没有 SQLite 连接或写入违规；唯一真实 CLI 子进程确认退出，父子进程的网络尝试均为 0。记录为工作区 `snapshot-verify-slice/snapshot-verify-targeted-v1.json` 和同名日志。
 - 独立审查已通过，核对实现、测试和 CLI 探针的冻结摘要；审查方未重复运行测试。记录为 `snapshot-verify-slice/independent-review.md`。
 - 完整离线回归 **524 项全部通过**，零失败、错误和跳过，网络尝试为 0；冻结代码摘要不变，没有保留新的失败测试目录。记录为 `snapshot-verify-slice/full-vector-receipt.json` 和 `full-vector.log`，完成于 `2026-11-11T20:09:34.806089Z`。
 - 应用前检查、应用回执和应用后核对分别为本批工作区的 `preapply-audit.json`、`apply-receipt.json` 和 `delivery-verification.json`。只有应用核对通过才视为实际交付；整轮交付索引为工作区 `engineering-delivery-index-v2.json`。
 
-完成这个获准阶段后暂停，不连续开展后续阶段。工具无法可靠读取用户实时额度，不将此暂停描述为已达到某一额度阈值。
+当时的阶段边界是完成获准阶段后暂停，不连续开展后续阶段。工具无法可靠读取用户实时额度，因此该暂停不表示已达到某一额度阈值。
