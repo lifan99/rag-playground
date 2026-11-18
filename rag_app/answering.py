@@ -56,11 +56,10 @@ async def answer_question(
     # 1. 时限从检索前开始。这里只读取配置的时限，不验证版本、不续期或占用会话。
     started = time.monotonic()
     deadline = started + min(60, sessions.request_timeout(session_id))
-    # User questions provide bounded subject context without a paid rewrite.
-    # Historical assistant claims never become retrieval evidence.
+    # 只取最近两次用户问题补充追问主题；历史助手答案不参与检索拼接，避免旧结论影响召回。
     prior_questions = [m.content for m in (conversation_messages or []) if m.type == 'human'][-2:]
     retrieval_question = '\n'.join([*prior_questions, question])
-    # Preserve the original dense input; only lexical term selection prioritizes the new question.
+    # 只在词法选词时优先保留本轮问题，向量检索仍使用完整的追问上下文。
     priority = question if prior_questions and generation_strategy in ('fixed', 'fixed_retry') and mode != 'dense' else None
     snapshot = {} if generation_strategy == 'fixed_retry' else None
     evidence = await _retrieve_before_deadline(
@@ -189,6 +188,7 @@ async def _generate_answer(
         history = convert_to_openai_messages(conversation_messages)
     messages, sent_citations, budget = prepare_context(question, citations, config, history)
     context_ms = (time.monotonic() - context_started) * 1000
+    # 记录实际装入的证据及排除原因；最终回答可能少引或拒答，不能反推模型看过哪些内容。
     generation_trace.update(budget)
     generation_trace.update(provider_id=config.provider_id, model=config.model,
                             config_revision=config.config_revision)

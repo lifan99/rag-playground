@@ -59,6 +59,7 @@ def canonical_request_id(value):
 
 
 def index_job_id(ident):
+    # 同一上传请求始终对应同一任务 ID，响应丢失后的核对不能生成第二份任务。
     return uuid5(NAMESPACE_URL, 'rag-playground/upload-index/v1/' + ident).hex
 
 
@@ -109,7 +110,7 @@ def readonly(path):
     path = Path(path)
     if path.is_symlink():
         raise sqlite3.DatabaseError('Database symlink rejected')
-    # mode=ro is essential: GET/replay must never initialize a missing ledger.
+    # 查询和重放只核对既有记录；数据库缺失时不能顺手创建一份空账本。
     connection = sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=.1)
     connection.row_factory = sqlite3.Row
     try:
@@ -210,6 +211,8 @@ class UploadIntents:
                 connection.execute('CREATE INDEX upload_intents_pending ON upload_intents(state,created_at,request_id)')
 
     def recover(self):
+        # 两个数据库没有共同事务；重启后 pending/publishing 都可能已入队甚至执行。
+        # 先标记结果不确定，后续核对原任务，不能让后台线程直接再次投递。
         self._enabled()
         with self.store.connection() as connection:
             connection.execute('BEGIN IMMEDIATE')
@@ -271,6 +274,7 @@ class UploadIntents:
             return None, 'unavailable'
 
     def _receipt(self, row):
+        # 上传状态不能单独证明入队成功；还要核对任务账本中的 ID、参数与任务来源。
         state = row['state']
         upload = 'parsed' if state in PARSED_STATES else {'receiving': 'receiving', 'parse_failed': 'failed',
                  'upload_interrupted': 'interrupted', 'deleted': 'deleted'}[state]
@@ -324,6 +328,7 @@ class UploadIntents:
     def ingest(self, content, filename, source_url=None, version=None, request_id=None, *, lease=None):
         try:
             ident = canonical_request_id(request_id)
+            # 已有请求先返回原回执；功能关闭也不妨碍核对，重放本身不重试解析或索引。
             existing = self.replay(content, filename, source_url, version, ident)
             if existing is not None:
                 return existing
@@ -334,6 +339,7 @@ class UploadIntents:
                     connection.execute('BEGIN IMMEDIATE')
                     if not schema_present(connection):
                         raise ServiceError(503, 'UPLOAD_INTENT_SCHEMA_INVALID', '上传回执尚未初始化。')
+                    # 前面的只读检查与本事务之间可能有并发上传，必须在写锁内再次确认归属。
                     raw = connection.execute('SELECT * FROM upload_intents WHERE request_id=?', (ident,)).fetchone()
                     if raw is not None:
                         row = validate_row(raw)
@@ -413,6 +419,8 @@ class UploadIntents:
                         WHERE request_id=? AND state=?""", (publishing_at, ident, row['state'])).rowcount
                     if changed != 1:
                         raise ServiceError(409, 'UPLOAD_DISPATCH_BUSY', '上传回执已变化，请刷新核对。', row['document_id'])
+                # 先提交 publishing，再写独立的任务库；中间断开时靠固定任务 ID 核对，
+                # 不能把入队异常一概解释为任务尚未执行。
                 self.queue.enqueue([row['document_id']], request_id=row['job_id'])
                 with self.store.connection() as connection:
                     connection.execute("""UPDATE upload_intents SET state='published',error_code=NULL,updated_at=?
@@ -420,9 +428,8 @@ class UploadIntents:
             except (sqlite3.Error, OSError, JobConflict, ServiceError):
                 if changed != 1:
                     raise
-                # The transition commit itself can succeed while its acknowledgement
-                # is lost. Only our successful CAS may demote its matching publishing
-                # row; a competing dispatch must retain its ownership of that state.
+                # 提交确认也可能丢失；只能更新本次成功抢占、时间戳匹配的 publishing 记录，
+                # 不能覆盖另一次投递已经取得的所有权。
                 self._uncertain(ident, 'UPLOAD_DISPATCH_UNCERTAIN', publishing_at)
             if self.notify is not None:
                 self.notify()

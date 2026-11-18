@@ -2,6 +2,7 @@ export const localHttp = ['http:', 'https:'].includes(location.protocol) && ['lo
 
 export async function api(path, options = {}) {
   if (!localHttp) throw new Error('请从 http://127.0.0.1:8765 打开本地服务页面。');
+  // 取消或超时只停止浏览器等待，不能证明服务端已停止；响应能否更新 UI 仍由各模块的请求序号决定。
   const controller = new AbortController(), timer = setTimeout(() => controller.abort(), 70000);
   const cancel = () => controller.abort();
   if (options.signal?.aborted) controller.abort();

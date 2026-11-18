@@ -18,8 +18,7 @@ class _OwnedDescriptor:
         with self.lock:
             descriptor, self.descriptor = self.descriptor, None
             if descriptor is not None:
-                # Do not retry a failed close: its number may already have
-                # been reused. Never issue LOCK_UN on this shared lock.
+                # close 失败后描述符编号可能已被复用，不能重试；共享锁也不能主动 LOCK_UN。
                 os.close(descriptor)
 
 
@@ -31,6 +30,7 @@ class WorkerLockLease:
         lease = cls()
         owned = _OwnedDescriptor()
         try:
+            # 副本与服务持有同一把锁；服务关闭自己的描述符后，实际写线程仍保有所有权。
             owned.descriptor = os.dup(descriptor)
             os.set_inheritable(owned.descriptor, False)
             # The callback retains only the descriptor owner, not the lease.

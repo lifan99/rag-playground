@@ -182,6 +182,7 @@ function renderConversation() {
       const scope = settings.document_ids?.[0] || 'all';
       renderResult(turn.result, {question: turn.question, scope, scopeLabel: scope === 'all' ? '全部可检索文档' : scope,
         mode: 'ask', strategy: settings.generation_strategy, retrievalMode: settings.retrieval_mode});
+      // 每轮都可能出现引用 [1]，点击映射必须带上轮次 ID，避免历史引用跳到另一轮的原文。
       html = $('#answerPanel').innerHTML.replace(/data-citation-id="(\d+)"/g, (_, id) => `data-citation-id="${turn.id}:${id}"`);
       html = html.replace(/<section\b[^>]*data-submission-context[^>]*>[\s\S]*?<\/section>/,
         `<div class="chat-user"><small>你</small><p>${esc(turn.question)}</p></div>`);
@@ -217,6 +218,7 @@ async function ensureConversation(submission, sequence) {
   }
   return conversation.id;
 }
+// 切换历史也使用问答请求序号，旧会话的答案或历史回读都不能替换新选中的会话。
 async function openConversation(id) {
   stopQuestion();
   const sequence = ++questionSequence;
@@ -244,6 +246,7 @@ async function refreshConversations(restore = false) {
     $('#historyPanel').innerHTML = '<div class="history-heading"><h2>本地对话</h2></div>' + (conversationList.length
       ? conversationList.map(item => `<div class="history-row"><button data-conversation="${esc(item.id)}" title="${esc(item.title)}">${esc(item.title)}</button><small>${item.turn_count} 轮</small></div>`).join('')
       : '<p class="history-empty">生成回答后会保存在本机。</p>');
+    // 列表刷新只更新侧栏；自动恢复当前会话还须确认期间没有新提交、切换或正在进行的问答。
     if (restore && sequence === questionSequence && !asking && !conversation && conversationList.some(item => item.id === storedConversation())) await openConversation(storedConversation());
   } catch (error) { $('#historyPanel').innerHTML = '<p class="history-empty">本地对话暂时不可用；不会自动重试。</p>'; }
 }
@@ -258,6 +261,7 @@ export async function runQuestion() {
   }
   if (retrievalMode !== 'lexical' && hooks.retrieval()?.vector.state !== 'ready') { toast('所选检索方式尚未就绪，请刷新状态或准备索引。'); return; }
   const strategy = $('#generationStrategy')?.value || 'fixed';
+  // 固定提交时的问题、范围和模式；等待期间输入可变，回包不能用当下表单重新解释这次请求。
   const submission = {question, scope, mode, retrievalMode, strategy,
     scopeLabel: $('#askScope').selectedOptions[0]?.textContent || (scope === 'all' ? '全部可检索文档' : scope)};
   if (mode === 'compare') {
@@ -267,6 +271,7 @@ export async function runQuestion() {
       toast('请选择两篇不同的已就绪 PDF。'); return;
     }
   }
+  // 检索、问答和 PDF 对比共用序号；回包与收尾都须核对，旧请求不能覆盖结果或解除新请求的忙碌状态。
   const sequence = ++questionSequence;
   activeSubmission = submission;
   if (!conversation || mode === 'compare') currentCitations.clear();
@@ -296,6 +301,7 @@ export async function runQuestion() {
       questionPanel = null;
       renderQuestionView();
       activeSubmission = null; // Only history refresh remains; stopping must keep the answer.
+      // 只清空仍与本次提交一致的输入，保留用户在等待期间写好的下一条问题。
       if ($('#questionInput').value.trim() === submission.question) $('#questionInput').value = '';
       let saved;
       try {
@@ -305,6 +311,7 @@ export async function runQuestion() {
         toast('回答已完成，但历史未能刷新；当前答案和引用已保留，请勿重复生成。');
       }
       if (sequence !== questionSequence) return;
+      // 历史刷新只替换同一请求、同一会话的已确认结果；刷新失败或归属不符时保留当前答案。
       if (saved && saved.id === payload.conversation_id) { conversation = saved; renderQuestionView(); }
       else if (saved) toast('回答已完成，但历史归属不匹配；当前答案和引用已保留。');
     } else showPanel({kind:'result', result, submission});
@@ -390,6 +397,7 @@ export function initQuestions(callbacks) {
     if (button.hasAttribute('data-conversation')) openConversation(button.dataset.conversation);
     if (button.hasAttribute('data-history')) {
       const item=history()[Number(button.dataset.history)];
+      // 最近问题只回填输入，不自动重发；再次检索或生成仍由用户明确提交。
       if (item) { hooks.navigate('ask'); newQuestion(); $('#questionInput').value=item.question; }
     }
     if (button.id === 'clearHistory' && confirm('清除当前浏览器的最近问题？不会删除文档或模型配置。')) { clearHistory(); renderHistory(); }

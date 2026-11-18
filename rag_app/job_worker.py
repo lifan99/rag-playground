@@ -56,6 +56,7 @@ class ServiceJobWorker:
     def start(self):
         if self._lock_file is None or self._thread is not None:
             raise RuntimeError('Worker must start once while owning the process lock')
+        # 已持有进程锁，先恢复队列与上传回执，再启动领取线程，避免恢复和新执行交错。
         self.queue.initialize()
         self.queue._recover()
         if self.upload_intents.enabled:
@@ -93,8 +94,8 @@ class ServiceJobWorker:
                     self._wake.wait(0.25)
             self._update(state='stopped', active_job_id=None)
         except Exception as error:
-            # A failed claim/completion write can be uncertain. Stop; startup
-            # recovery will require manual retry, never silently execute again.
+            # 领取或完成状态写入失败时，实际执行结果可能不确定；停止线程，
+            # 留给重启恢复和显式核对，不能在这里循环重跑。
             self._update(state='failed', error_code=type(error).__name__)
 
     def __exit__(self, exc_type, exc, tb):
@@ -103,9 +104,8 @@ class ServiceJobWorker:
         self._stop.set()
         self._wake.set()
         if self._thread is not None:
-            # Deliberately synchronous: cancellation of an async wait must
-            # not release the process lock while the worker is still alive.
-            # An interrupted join leaves the lock held, never falsely released.
+            # 同步等待真实线程退出；异步请求取消不代表写入停止，不能提前释放进程锁。
+            # join 被打断时也保留锁，避免另一个进程接管仍在写入的数据目录。
             try:
                 self._thread.join()
             except RuntimeError:

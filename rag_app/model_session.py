@@ -216,6 +216,7 @@ class ModelSessionStore:
             config = validated_config(settings, current.config if current else None)
             sid = sid if current else secrets.token_urlsafe(32)
             now = self.clock()
+            # 修改配置刷新空闲时间，但保留首次创建时间，不能借反复保存延长绝对寿命。
             record = Session(config, current.created if current else now, now)
             self._records[sid] = record
             return sid, self._summary(record)
@@ -240,6 +241,7 @@ class ModelSessionStore:
     def release(self, sid, config, *, verified=False):
         with self._lock:
             record, _ = self._active(sid)
+            # 迟到请求只能释放自己取得的版本，不能改变新版本的忙碌状态或验证结果。
             if record and record.config.config_revision == config.config_revision:
                 record.cancel = None
                 if verified:

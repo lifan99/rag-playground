@@ -47,6 +47,7 @@ The actual HTTP client's complete request budget remains authoritative.
         if turn['status'] != 'completed' or not result or result['outcome'] not in ('answered', 'needs_clarification'):
             continue
         question = turn['question']
+        # 历史答案仅帮助理解追问；去掉旧引用编号，避免与本轮重新检索的证据编号混淆。
         answer = re.sub(r'\[\d+\]', '', '\n'.join([result['answer'], *result.get('follow_up_questions', [])]))
         size = len((question + answer).encode('utf-8'))
         if used + size > MAX_HISTORY_BYTES or len(pairs) == 4:
@@ -89,8 +90,7 @@ class Conversations:
         return {'configurable': {'thread_id': ident(owner) + ':' + ident(conversation_id), 'checkpoint_ns': ''}}
 
     async def save(self, owner, record):
-        # Replacing the same checkpoint key is one SQLite transaction and avoids
-        # accumulating old snapshots containing later-invalidated source text.
+        # 同一会话覆盖同一个检查点，避免旧快照继续保留已失效的来源内容。
         checkpoint = empty_checkpoint()
         checkpoint['id'] = record['id']
         checkpoint['channel_values'] = {'conversation': record}
@@ -117,6 +117,7 @@ class Conversations:
         return record
 
     def invalidate_sources(self, record):
+        # 不只检查文档还在不在：版本、页文本和实际引文任一失配，整轮旧内容都必须失效。
         changed = False
         for turn in record['turns']:
             result = turn.get('result')
@@ -186,6 +187,7 @@ class Conversations:
     async def turn(self, owner, conversation_id, settings):
         async with self.claim(owner, conversation_id):
             record = await self._get(owner, conversation_id)
+            # 历史只在固定范围和模式下续接，切换设置必须新建会话，不能沿用旧问答背景。
             if record['settings'] != settings:
                 raise ServiceError(409, 'CONVERSATION_SCOPE_CHANGED', '文档范围或模式已变化，请新建对话。')
             if len(record['turns']) >= MAX_TURNS:
@@ -203,6 +205,7 @@ class Conversations:
             safe_result.setdefault('generation', {})['retry'] = {key: deepcopy(result['generation']['retry'][key])
                 for key in ('performed', 'model_requests', 'stop_reason') if key in result['generation']['retry']}
         sources = []
+        # 模型看过但没有引用的证据也影响本轮结果；来源失效时同样要撤下这段历史。
         refs = [*(safe_result or {}).get('citations', []), *source_refs]
         for document, page in dict.fromkeys((ref['document_id'], ref['page_number']) for ref in refs):
             sources.append(await to_thread.run_sync(self.source_identity, document, page))

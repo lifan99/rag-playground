@@ -155,8 +155,7 @@ class JobQueue:
         return [self.get(ident) for ident in ids]
 
     def cancel(self, ident):
-        # A running rebuild is atomic but not interruptible. Never claim that a
-        # committed rebuild was cancelled, or forcibly kill a worker.
+        # 只取消尚未领取的任务；运行中的重建不可强行中断，也不能把已提交结果标成取消。
         with connect(self.db) as c:
             changed = c.execute("UPDATE jobs SET state='cancelled',updated_at=? WHERE job_id=? AND state='queued'",
                                 (now(),ident)).rowcount
@@ -176,6 +175,7 @@ class JobQueue:
 
     def _recover(self):
         """Call only while holding the service lock: a prior worker cannot live."""
+        # 取得进程锁后才能认定旧 worker 已退出；中断任务保留为 interrupted，等待显式重试。
         with connect(self.db) as c:
             return c.execute("""UPDATE jobs SET state='interrupted',claim_token=NULL,
                                 error_code='WORKER_INTERRUPTED',updated_at=? WHERE state='running'""",
@@ -200,6 +200,7 @@ class JobQueue:
 
     def _defer_busy(self, ident, token):
         """Only for rebuild's gate rejection, before any index work has started."""
+        # 只有尚未开始索引工作的门禁拒绝才退还次数；执行失败不能走此分支自动重试。
         with connect(self.db) as c:
             changed = c.execute("""UPDATE jobs SET state='queued',attempts=attempts-1,
                                    claim_token=NULL,updated_at=?
@@ -209,6 +210,7 @@ class JobQueue:
                 raise JobConflict('Job claim is no longer owned')
 
     def _finish(self, ident, token, *, result=None, error_code=None, elapsed_s=0):
+        # 任务 ID 只标识任务，claim_token 才标识本次执行，防止旧 worker 的迟到结果覆盖新执行。
         state = "failed" if error_code else "succeeded"
         with connect(self.db) as c:
             changed = c.execute("""UPDATE jobs SET state=?,result_json=?,error_code=?,claim_token=NULL,

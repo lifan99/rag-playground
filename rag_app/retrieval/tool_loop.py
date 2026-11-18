@@ -106,7 +106,7 @@ class ReadTools:
         return args
 
     def pack(self, citations):
-        # Reads may finish after cancellation; only active runs may publish evidence.
+        # 取消后读取线程仍可能完成，只有仍有效的问答才能把结果加入本轮证据。
         self.ensure_active()
         selected, pending = [], []
         for citation in citations[:MAX_CITATIONS_PER_TOOL]:
@@ -129,6 +129,7 @@ class ReadTools:
             selected.append(item)
             if identity not in self.identities and all(key != identity for key, _ in pending):
                 pending.append((identity, item))
+        # 只有装入工具返回值的片段才登记引用编号，避免最终回答引用模型从未收到的证据。
         for identity, item in pending:
             self.identities[identity] = item['citation_id']
             self.citations.append(item)
@@ -171,6 +172,7 @@ async def generate_with_tools(question, initial_citations, document_ids, *, stra
     generation_trace['agent'] = state
     rounds = []
     generation_trace['rounds'] = rounds
+    # 未显式指定范围时，工具只在首轮命中文档内继续查找，不能由模型扩展到整个知识库。
     scope = list(dict.fromkeys(document_ids if document_ids is not None else [c['document_id'] for c in initial_citations]))
     state['document_ids'] = scope
     call_deadline = min(deadline, started + config.timeout_seconds)
@@ -302,8 +304,7 @@ async def generate_with_tools(question, initial_citations, document_ids, *, stra
                 middleware=[ModelCallLimitMiddleware(run_limit=max_rounds, exit_behavior='error'),
                              ToolCallLimitMiddleware(run_limit=max_tools, exit_behavior='continue')],
             )
-            # Ephemeral graph state: no raw intermediate state or unfinished task is
-            # persisted. The HTTP conversation boundary commits validated turns.
+            # 图状态仅活在本次请求；会话落库由 HTTP 边界处理，不保存未完成的工具交互。
             await checked(agent.ainvoke({'messages': history}, config={
                 'callbacks': [], 'recursion_limit': 20, 'max_concurrency': 1}))
         if not final:

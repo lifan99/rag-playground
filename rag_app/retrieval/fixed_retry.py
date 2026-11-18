@@ -37,6 +37,7 @@ def plan_query(payload, sent):
         reject()
     if any(type(s) is not str or s not in SECTIONS for s in missing) or len(set(missing)) != len(missing):
         reject()
+    # 补查锚点只能逐字来自实际发送的引文，不能让模型自造检索线索或扩大文档范围。
     by_id = {c['citation_id']: c for c in sent}
     texts, ids = [], []
     for anchor in anchors:
@@ -54,6 +55,7 @@ def plan_query(payload, sent):
 
 
 def merge_evidence(first, second, anchors):
+    # 先保留解释补查缘由的锚点，再放新证据；编号随本轮合并重建，不能沿用旧编号解释结果。
     ordered = [c for c in first if c['citation_id'] in anchors] + second + [c for c in first if c['citation_id'] not in anchors]
     merged, new_ids = [], set()
     for item in ordered:
@@ -151,6 +153,7 @@ async def generate_with_retry(question, citations, snapshot, *, retrieve, trace,
         if deadline - time.monotonic() < 10:
             return finish(initial_answer, 'insufficient_time')
         stage_deadline = min(deadline, time.monotonic() + 20)
+        # 补查沿用首轮的文档集合，完成后还要核对索引 ID，避免混用两次不同的来源快照。
         second_trace, second_snapshot = QueryTrace('/ask'), {}
         state['performed'] = True
         retrieval_started = time.monotonic()
@@ -166,6 +169,7 @@ async def generate_with_retry(question, citations, snapshot, *, retrieve, trace,
         if not new_ids:
             return finish(initial_answer, 'no_new_evidence')
         prepared = context(merged, False)
+        # 检索到新内容仍不代表模型能收到；预算排除全部新证据时，保留首轮拒答而不再调用。
         if not any(c['citation_id'] in new_ids for c in prepared[1]):
             return finish(initial_answer, 'new_evidence_excluded_by_budget')
         await active()

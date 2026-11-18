@@ -67,6 +67,7 @@ function wantsPoll() {
 function schedule() {
   stopTimer();
   if ((!enabled && !canReadUploads()) || error || loading || pending.size || document.hidden || !wantsPoll()) return;
+  // 轮询只读取既有任务和上传回执；次数耗尽只是暂停页面刷新，不会停止后台任务或自动重试。
   if (pollsLeft <= 0) { paused = true; render(); return; }
   timer = setTimeout(() => { timer = null; pollsLeft--; void refreshJobs({manual:false}); }, POLL_MS);
 }
@@ -92,6 +93,7 @@ function newestForDocument(ident) {
 function accept(job) {
   const id = uuid(job?.job_id);
   if (!id) throw new Error('服务返回的任务 ID 无效，请刷新核对。');
+  // 列表与单条回执可能交错返回，按服务端更新时间拒绝同一任务的旧状态，避免 UI 倒退。
   if (jobs.has(id) && String(jobs.get(id).updated_at) > String(job.updated_at)) return false;
   jobs.set(id, {...job, job_id:id}); issues.delete(id); uncertainActions.delete(id);
   if (['succeeded','cancelled'].includes(job.state)) {
@@ -124,6 +126,7 @@ function acceptUpload(receipt, expectedId = null) {
   if (previous && String(previous.updated_at) > String(receipt.updated_at)) return false;
   uploads.set(id, {...receipt, request_id:id, job_id:jobId}); uploadIssues.delete(id); uncertainUploads.delete(id);
   if (receipt.upload_state === 'deleted') deletedUploads.add(id);
+  // completed 表示发现了需要刷新界面的状态变化，解析或投递变化也算，不能当作索引成功标志。
   let completed = receipt.job && receipt.upload_state !== 'deleted' ? accept(receipt.job) : false;
   const marker = `${id}:${receipt.upload_state}:${receipt.dispatch_state}:${receipt.updated_at}`;
   if (!observedUploads.has(marker)) { observedUploads.add(marker); completed = true; }
@@ -140,6 +143,7 @@ function uploadReadFailure(id, failure) {
     : '上传回执未确认：' + failure.message);
   if (failure.status !== 404) error = '部分上传回执未确认，请手动刷新。';
 }
+// 回执是历史记录；状态变化后还要刷新当前文档与检索状态，不能直接据旧任务结果放开查询。
 async function refreshCurrent(needed) {
   if (!needed) return;
   try { await hooks.refreshCurrent?.(); }
@@ -161,6 +165,7 @@ export async function refreshJobs({manual = true} = {}) {
     else if (results[0].value) {
       const listing = results[0].value;
       const listed = new Map(listing.items.map(job => [uuid(job.job_id),job]));
+      // 列表分页可能漏掉已知任务，继续按保存的 ID 查询单条回执；不在刷新中重新提交任务。
       const missing = new Set([...requests.values(), ...uncertainActions, ...[...jobs.values()].filter(job => !terminal.has(job.state)).map(job => job.job_id)]);
       if (uuid(listing.worker?.active_job_id)) missing.add(uuid(listing.worker.active_job_id));
       for (const id of listed.keys()) missing.delete(id);
@@ -222,6 +227,7 @@ export async function uploadImport(body, {requestId = null, confirmed = false} =
   if (replay && uploads.has(id)) { toast('已找到原上传回执；不会重新解析或重试索引。'); return uploads.get(id); }
   if (replay && !uploadRequests.has(id)) throw new Error('请先恢复或核对原上传请求 ID。');
   if (!confirmed && !hooks.confirm?.(replay ? '使用原上传请求 ID 重放此 PDF ' : '上传此 PDF ')) return null;
+  // 发文件前先保存请求 UUID；响应丢失后才能核对原请求，保存失败时不能开始新上传。
   rememberUpload(id, {strict:true}); lastUploadRequestId = id;
   body.set('request_id', id); uploadIssues.delete(id); begin('upload:' + id);
   let completed = false;
@@ -233,6 +239,7 @@ export async function uploadImport(body, {requestId = null, confirmed = false} =
     uploadIssues.set(id, failure.status === 410 ? '文档已删除；原上传请求 ID 不可再次使用。'
       : '上传结果未确认：' + failure.message + ' 正在用原请求 ID 查询回执。');
     try {
+      // POST 结果未知时仅查询原回执，查不到也不自动重传文件或生成新的请求 ID。
       const receipt = await api('/upload-requests/' + id);
       completed = acceptUpload(receipt, id);
       if (failure.code === 'UPLOAD_REQUEST_CONFLICT') {

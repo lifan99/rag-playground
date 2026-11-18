@@ -21,6 +21,7 @@ class ParsedPDF:
 
 def parse_pdf(path: Path) -> ParsedPDF:
     reader = PdfReader(path)
+    # 空白页也保留物理页号，避免后续引文与 PDF 页码错位；扫描页不会在这里自动做 OCR。
     pages = [(i + 1, (page.extract_text() or "").strip()) for i, page in enumerate(reader.pages)]
     text = "\n\n".join(page[1] for page in pages).strip()
     raw = reader.metadata
@@ -67,6 +68,7 @@ def page_chunks(text: str, size: int = CHUNK_SIZE, overlap: int = CHUNK_OVERLAP)
     for start in range(0, len(text), spec.size - spec.overlap):
         piece = text[start:start + size]
         if piece.strip():
+            # 只用 strip 判断是否为空，不裁剪返回正文，保证块文本与页内字符区间一致。
             yield start, start + len(piece), piece
         if start + size >= len(text):
             break

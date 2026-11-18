@@ -260,12 +260,12 @@ class Store:
                     (len(parsed_pages), full_text, json.dumps(metadata, ensure_ascii=False), now(), ident),
                 )
                 if _intent is not None:
+                    # 解析结果与待投递回执共用本事务，任务入队由提交后的发布流程负责。
                     _intent.parsed(connection, revision_id)
         except Exception as exc:
             if _intent is not None and parse_commit_started and _intent.committed():
-                # A committed parse/outbox pair survives an errored or lost
-                # acknowledgement. A failed fresh read raises uncertainty;
-                # neither case may run failed-upload file cleanup.
+                # 提交报错不等于回滚：必须重新读库确认解析和回执是否已一起提交。
+                # 已提交或无法确认时都保留原件，不能按普通上传失败清理。
                 return self.get(ident, include_text=False)
             if not isinstance(exc, ServiceError):
                 log_failure("ingest", ident, exc)
@@ -310,6 +310,7 @@ class Store:
         error = None
         if row["error_code"]:
             error = {"code": row["error_code"], "message": row["error_message"]}
+        # 解析完成只说明正文已保存；索引另行建立成功后，文档才可参与检索。
         queryable = row["status"] == "parsed" and row["index_status"] == "ready"
         result = {
             "document_id": row["document_id"], "status": row["status"],

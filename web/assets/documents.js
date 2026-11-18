@@ -64,6 +64,7 @@ function statusLabel(d) {
   return ({not_indexed: '已解析 · 待索引', indexing: '索引建立中', ready: '可检索', failed: '已解析 · 索引失败'})[d.index_status] || '已解析';
 }
 export async function loadDocuments(adjustPage = true) {
+  // 翻页、筛选和手动刷新共用读取序号，只有最新一次请求能替换列表或结束加载状态。
   const sequence = ++listSequence; loading = true; listError = ''; renderDocuments(); changed();
   try {
     const [documentsRead, healthRead] = await Promise.allSettled([api(`/documents?limit=20&offset=${offset}${statusFilter ? '&status=' + statusFilter : ''}`), api('/health')]);
@@ -110,6 +111,7 @@ export async function openArticle(ident, pageNumber = 1, citation = null) {
   // Keep retry context in memory; ordinary page navigation starts without a quote.
   citation = citation ? {citation_id:citation.citation_id, quote:citation.quote} : null;
   activeArticleRequest = {ident, pageNumber, citation};
+  // 换页或关闭弹窗都会使旧读取失效，防止迟到页文本覆盖当前页面及引用定位。
   const sequence = ++articleSequence, dialog = $('#articleDialog');
   if (!dialog.open) dialog.showModal(); $('#articleContent').innerHTML = '<div class="article-body" role="status">正在读取原文…</div>';
   if (deletedDocuments.has(ident)) { invalidateDocument(ident); return; }
@@ -259,6 +261,7 @@ async function indexDocument(ident, {feedback = null, confirmed = false} = {}) {
   busyIndexes.add(ident); invalidateReads(); renderDocuments(); renderRetrieval(); changed();
   try {
     if (indexJobs.state().enabled) {
+      // 后台接口只确认任务接受；索引是否完成，要由任务回执和后续文档、检索状态分别确认。
       const job = await indexJobs.enqueueIndex(ident, {confirmed:true});
       const message = job ? 'PDF 已保存，索引任务已接受。可关闭页面；进度和结果请在管理页的索引任务中核对。'
         : 'PDF 已保存，但索引任务提交结果未确认。请在索引任务中刷新核对或用原任务 ID 重新提交。';
@@ -285,12 +288,14 @@ async function importFiles(files) {
   if (file.size > 10 * 1024 * 1024) {feedback.textContent = '文件超过 10 MiB。'; return;}
   if (!confirmLexicalIndex(replayUploadId ? '使用原上传请求 ID 重放此 PDF ' : '上传此 PDF ')) { $('#fileInput').value = ''; feedback.textContent = '已取消，未上传或修改索引。'; feedback.dataset.state = 'cancelled'; return; }
   uploading = true; invalidateReads(); renderRetrieval(); changed(); $('#fileInput').disabled = true; $('#importDialog').querySelectorAll('[data-close]').forEach(e=>e.disabled=true);
+  // 这是上传及服务端解析的阶段提示，不是字节进度；收到响应前不能宣告解析成功。
   feedback.textContent = '正在上传并解析 PDF…'; feedback.dataset.state = 'loading';
   const body = new FormData(); body.append('file',file); body.append('source_url',$('#sourceUrl').value.trim()); body.append('document_version',$('#documentVersion').value.trim());
   try {
     if (indexJobs.state().durableImports || replayUploadId) {
       const receipt = await indexJobs.uploadImport(body, {requestId:replayUploadId, confirmed:true});
       const current = indexJobs.state(), id = receipt?.request_id || current.lastUploadRequestId || replayUploadId;
+      // 回执分别描述解析和投递状态；收到回执并不意味着文档已完成索引、可以检索。
       if (receipt) {
         feedback.textContent = current.uploadIssues.get(id) || indexJobs.uploadMessage(receipt);
         feedback.dataset.state = ['failed','interrupted','deleted'].includes(receipt.upload_state)
@@ -305,6 +310,7 @@ async function importFiles(files) {
       }
       renderImportMode(); return;
     }
+    // 普通上传先确认解析保存，再另发索引请求；第二步失败时不能把已保存的 PDF 当作上传失败。
     const doc = await api('/documents',{method:'POST',body});
     feedback.textContent = `已解析并保存 ${doc.summary.page_count} 页。${indexJobs.state().enabled ? '正在提交索引任务…' : '正在建立检索索引…'}`;
     await indexDocument(doc.document_id, {feedback, confirmed: true});

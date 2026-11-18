@@ -250,9 +250,8 @@ def create_app(data_dir=None, frontend=None, max_file_bytes=MAX_FILE_BYTES, *, t
         factory = worker.acquire_lease if worker is not None else write_lease_factory
         if factory is None:
             return await to_thread.run_sync(function, *arguments, abandon_on_cancel=abandon_on_cancel)
-        # Ownership follows the queued/actual callable, not the request lifetime.
-        # Acquire synchronously before the first await; the default launcher
-        # closes its owner only after this event loop has finished running.
+        # 第一次 await 前取得锁副本，所有权跟随排队中的实际写操作，直到该操作结束。
+        # 默认启动器会在事件循环结束后关闭自己的描述符，请求结束不能提前交出写入所有权。
         lease = factory()
         return await to_thread.run_sync(_leased_call, lease, function, arguments,
                                         abandon_on_cancel=abandon_on_cancel)
@@ -542,7 +541,7 @@ def create_app(data_dir=None, frontend=None, max_file_bytes=MAX_FILE_BYTES, *, t
         allowed = {"file", "source_url", "document_version"}
         if with_request_id:
             allowed.add("request_id")
-        # Bound actual bytes before spooling; the context owns completed uploads.
+        # 在表单解析写临时文件前限制实际接收字节；退出上下文时关闭已解析的上传文件。
         async with _bounded_upload_form(request, max_file_bytes, max_fields=3 if with_request_id else 2) as form:
             if set(form) - allowed or len(form.getlist("file")) != 1:
                 raise ServiceError(422, "INVALID_REQUEST", "请提供一个 file 文件，可选来源地址与版本。")
@@ -597,14 +596,13 @@ def create_app(data_dir=None, frontend=None, max_file_bytes=MAX_FILE_BYTES, *, t
     @app.post('/document-imports', status_code=202)
     async def import_document(request: Request):
         arguments = await upload_fields(request, with_request_id=True)
-        # Replays are reads, including while durable mode is off or closing.
+        # 响应丢失后先只读核对原回执；持久模式关闭或服务停止接收新写入时也可查询。
         receipt = await run_in_threadpool(upload_intents.replay, *arguments)
         if receipt is not None:
             return receipt
         owner = require_durable_imports()
         lease = owner.acquire_lease()
-        # The actual callable owns this duplicate lock until its own finally.
-        # Request cancellation must not release ownership of a live parser.
+        # 锁副本交给解析线程的 finally 释放；请求取消不能让仍在解析的线程失去所有权。
         return await run_in_threadpool(upload_intents.ingest, *arguments, lease=lease)
 
     @app.get('/upload-requests')
@@ -804,6 +802,7 @@ def create_app(data_dir=None, frontend=None, max_file_bytes=MAX_FILE_BYTES, *, t
             return await answer()
         owner = conversation_owner(request)
         settings = {key: getattr(body, key) for key in ('document_ids', 'retrieval_mode', 'generation_strategy')}
+        # 从读取历史到追加结果始终占用同一会话，防止并发请求各自基于旧历史生成分叉。
         async with conversations.turn(owner, body.conversation_id, settings) as record:
             try:
                 result = await answer(context_messages(record['turns']))
