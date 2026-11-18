@@ -2,7 +2,7 @@
 
 本页带你在 WSL Ubuntu 中启动知源、导入 PDF，再核对第一条引用。以下命令用于本机启动；实际运行状态以进程与健康检查为准。
 
-服务代码位于 `rag_app/`，不会运行或修改个人练习 `ingest.py`。页面结构在 `web/index.html`，交互入口是 `web/assets/app.js`。旧 Windows 预览副本不是当前交付入口，不能假定它会自动同步。
+服务代码位于 `rag_app/`。页面结构在 `web/index.html`，交互入口是 `web/assets/app.js`。旧 Windows 预览副本不是当前交付入口，不能假定它会自动同步。
 
 ## 启动
 

@@ -91,4 +91,4 @@ PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m tests.run_offline
 | 查已有验证和下一步工作 | [状态记录](docs/current-status.md) · [路线图](docs/ROADMAP.md) |
 | 找专项文档 | [文档目录](docs/README.md) |
 
-服务代码在 `rag_app/`。个人手写的 [`ingest.py`](ingest.py) 与[导入练习](docs/ingestion.md)保留学习过程，和服务入口分开。
+服务代码在 `rag_app/`。[历史导入练习记录](docs/ingestion.md)保留当时的学习过程。
