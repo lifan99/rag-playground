@@ -21,7 +21,7 @@ from .contracts import AskResult, CitationData, RetrievalEncoder, RetrievalMode,
 from .documents.records import Store
 from .errors import ServiceError
 from .model_session import ModelConfig, ModelSessionStore
-from .retrieval.context import prepare_context
+from .retrieval.context import messages_for, prepare_context
 from .retrieval.generation import InvalidGroundedResponse, grounded_response, response_shape
 from .retrieval.model_call import ModelCallResult, ModelClient, cancellable_call
 from .retrieval.search import search as search_documents
@@ -46,6 +46,7 @@ async def answer_question(
     generation_enabled: bool,
     generation_strategy: str = 'fixed',
     conversation_messages=None,
+    anchor_citation: CitationData | None = None,
     is_disconnected: Callable[[], Awaitable[bool]] | None = None,
 ) -> AskResult:
     """执行一次问答，负责会话占用/释放和最终业务、trace 状态。
@@ -58,6 +59,13 @@ async def answer_question(
     deadline = started + min(60, sessions.request_timeout(session_id))
     # 只取最近两次用户问题补充追问主题；历史助手答案不参与检索拼接，避免旧结论影响召回。
     prior_questions = [m.content for m in (conversation_messages or []) if m.type == 'human'][-2:]
+    if anchor_citation is not None:
+        # 指定旧引文时，当前追问只在这份资料里补查，避免最近聊过的另一份手册抢占证据。
+        document_ids = [anchor_citation['document_id']]
+        prior_questions = []
+        trace.record['retrieval']['source_anchor'] = {
+            'document_id': anchor_citation['document_id'], 'page_number': anchor_citation['page_number'],
+        }
     retrieval_question = '\n'.join([*prior_questions, question])
     # 只在词法选词时优先保留本轮问题，向量检索仍使用完整的追问上下文。
     priority = question if prior_questions and generation_strategy in ('fixed', 'fixed_retry') and mode != 'dense' else None
@@ -69,7 +77,7 @@ async def answer_question(
     )
     retrieval_ms = (time.monotonic() - started) * 1000
     record = trace.record
-    if evidence["outcome"] != "evidence_found":
+    if evidence["outcome"] != "evidence_found" and anchor_citation is None:
         # 无证据时不要求模型配置；业务响应与诊断状态的名称各按已有契约保留。
         record["generation"]["status"] = "not_run_no_evidence"
         result: AskResult = {**evidence, "generation": {"status": "not_called"}}
@@ -102,7 +110,16 @@ async def answer_question(
         if conversation_messages:
             common['conversation_messages'] = conversation_messages
         if generation_strategy == 'fixed':
-            result = await _generate_answer(question, evidence["citations"], **common)
+            citations: list[CitationData] = evidence['citations']
+            if anchor_citation is not None:
+                # 历史的显示编号仅在旧轮有效。本轮把所选原文固定为 [1]，同文档补充原文另行编号。
+                focused: list[CitationData] = [{**anchor_citation, 'citation_id': 1}]
+                for citation in citations:
+                    if citation['page_number'] == anchor_citation['page_number'] and citation['quote'] == anchor_citation['quote']:
+                        continue
+                    focused.append({**citation, 'citation_id': len(focused) + 1})
+                citations = focused
+            result = await _generate_answer(question, citations, source_followup=anchor_citation is not None, **common)
         elif generation_strategy == 'fixed_retry':
             from .retrieval.fixed_retry import generate_with_retry
             result = await generate_with_retry(question, evidence['citations'], snapshot,
@@ -175,6 +192,7 @@ async def _generate_answer(
     retrieval_ms: float,
     is_disconnected: Callable[[], Awaitable[bool]] | None,
     conversation_messages=None,
+    source_followup: bool = False,
 ) -> AskResult:
     """预算内证据 → 模型调用 → JSON/引用校验，返回回答及生成元数据。
 
@@ -186,9 +204,23 @@ async def _generate_answer(
     if conversation_messages:
         from langchain_core.messages import convert_to_openai_messages
         history = convert_to_openai_messages(conversation_messages)
-    messages, sent_citations, budget = prepare_context(question, citations, config, history)
+    # 本轮没有一条完整引文装得下时，才从待发送的背景中删去最早一对问答。
+    # 最近一对可能是“它”所指的对象，必须保留；这里重算预算，不发模型请求。
+    builder = partial(messages_for, source_followup=True) if source_followup else messages_for
+    while True:
+        try:
+            messages, sent_citations, budget = prepare_context(
+                question, citations, config, history, messages_builder=builder,
+                required_citation_id=1 if source_followup else None)
+            break
+        except ServiceError as error:
+            if error.code != 'CONTEXT_BUDGET_EXCEEDED' or not history or len(history) <= 2:
+                raise
+            history = history[2:]
     context_ms = (time.monotonic() - context_started) * 1000
     # 记录实际装入的证据及排除原因；最终回答可能少引或拒答，不能反推模型看过哪些内容。
+    if source_followup:
+        budget['prompt_version'] = 'source-followup/1'
     generation_trace.update(budget)
     generation_trace.update(provider_id=config.provider_id, model=config.model,
                             config_revision=config.config_revision)
@@ -207,7 +239,7 @@ async def _generate_answer(
         raise ServiceError(502, "GENERATION_INVALID_OUTPUT", "生成文本不是合法 JSON。") from None
     # 只允许引用实际发送的证据；页码、标题和 quote 从本地证据取，不能相信模型自报。
     try:
-        answer = grounded_response(payload, sent_citations)
+        answer = grounded_response(payload, sent_citations, allow_short=source_followup)
     except InvalidGroundedResponse:
         generation_trace["validation_shape"] = response_shape(payload)
         raise

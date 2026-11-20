@@ -19,7 +19,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.responses import Response
 from anyio import CancelScope, move_on_after, to_thread
-from pydantic import BaseModel, ConfigDict, StrictBool, StrictStr, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictStr, field_validator, model_validator
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException
 from starlette.datastructures import UploadFile
@@ -42,6 +42,9 @@ from .schemas import (
     DocumentDetailResponse,
     DocumentListResponse,
     DocumentResponse,
+    LibraryDocument,
+    LibraryResponse,
+    ManualFindResponse,
     PageResponse,
     SearchResponse,
     AskResponse,
@@ -128,9 +131,32 @@ class Question(BaseModel):
         return converted
 
 
+class SourceAnchor(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    turn_id: UUID
+    citation_id: int = Field(strict=True, gt=0)
+
+
+class ManualMatchAnchor(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    document_id: UUID
+    page_number: int = Field(strict=True, gt=0, le=2**63 - 1)
+    start_offset: int = Field(strict=True, ge=0, le=2**63 - 1)
+    match: StrictStr = Field(min_length=1, max_length=100)
+
+
 class AskQuestion(Question):
     generation_strategy: Literal['fixed', 'fixed_retry', 'tools', 'agent'] = 'fixed'
     conversation_id: StrictStr | None = None
+    source_anchor: SourceAnchor | ManualMatchAnchor | None = None
+
+    @model_validator(mode='after')
+    def check_anchor_mode(self):
+        if self.source_anchor is not None and (self.conversation_id is None or self.generation_strategy != 'fixed'):
+            raise ValueError('source_anchor requires a fixed conversation')
+        if isinstance(self.source_anchor, ManualMatchAnchor) and self.document_ids != [str(self.source_anchor.document_id)]:
+            raise ValueError('manual match requires the selected manual as conversation scope')
+        return self
 
     @field_validator('conversation_id')
     @classmethod
@@ -624,6 +650,27 @@ def create_app(data_dir=None, frontend=None, max_file_bytes=MAX_FILE_BYTES, *, t
         return await run_in_threadpool(upload_intents.dispatch, request_id,
                                       confirmed_uncertainty=body.confirm_uncertain, lease=lease)
 
+    @app.get("/library", response_model=LibraryResponse)
+    def library(request: Request, q: str = Query("", max_length=200),
+                limit: int = Query(20, ge=1, le=100), offset: int = Query(0, ge=0, le=2**63 - 1)):
+        if set(request.query_params) - {"q", "limit", "offset"}:
+            raise ServiceError(422, "INVALID_REQUEST", "包含不支持的目录参数。")
+        return store.library(q.strip(), limit, offset)
+
+    @app.get("/library/{ident}", response_model=LibraryDocument)
+    def library_document(ident: str):
+        return store.library_document(ident)
+
+    @app.get("/library/{ident}/find", response_model=ManualFindResponse)
+    def find_in_manual(ident: str, request: Request, q: str = Query(min_length=1, max_length=100),
+                       after_page: int = Query(0, ge=0, le=2**63 - 1), limit: int = Query(10, ge=1, le=30)):
+        if set(request.query_params) - {"q", "after_page", "limit"}:
+            raise ServiceError(422, "INVALID_REQUEST", "包含不支持的查页参数。")
+        phrase = q.strip()
+        if not phrase or "\x00" in phrase:
+            raise ServiceError(422, "INVALID_REQUEST", "请输入要在手册中查找的原词或短语。")
+        return store.find_in_manual(ident, phrase, after_page, limit)
+
     @app.get("/documents", response_model=DocumentListResponse)
     def documents(request: Request, limit: int = Query(20, ge=1, le=100), offset: int = Query(0, ge=0), status: Literal["received", "parsed", "failed"] | None = None):
         if set(request.query_params) - {"limit", "offset", "status"}:
@@ -786,7 +833,7 @@ def create_app(data_dir=None, frontend=None, max_file_bytes=MAX_FILE_BYTES, *, t
         if body.conversation_id and sessions.contains_credential(body.question):
             raise ServiceError(422, 'CREDENTIAL_IN_QUESTION', '问题中含有当前模型凭据，请移除后再提交。')
         trace = bind_query(body, request)
-        async def answer(history=None):
+        async def answer(history=None, anchor_citation=None):
             return await answer_question(
                 body.question, body.document_ids, mode=body.retrieval_mode,
                 store=store, encoder=encoder, trace=trace,
@@ -795,7 +842,7 @@ def create_app(data_dir=None, frontend=None, max_file_bytes=MAX_FILE_BYTES, *, t
                 model_client=app.state.model_client,
                 generation_enabled=app.state.generation_enabled,
                 generation_strategy=body.generation_strategy,
-                conversation_messages=history,
+                conversation_messages=history, anchor_citation=anchor_citation,
                 is_disconnected=request.is_disconnected,
             )
         if body.conversation_id is None:
@@ -804,8 +851,18 @@ def create_app(data_dir=None, frontend=None, max_file_bytes=MAX_FILE_BYTES, *, t
         settings = {key: getattr(body, key) for key in ('document_ids', 'retrieval_mode', 'generation_strategy')}
         # 从读取历史到追加结果始终占用同一会话，防止并发请求各自基于旧历史生成分叉。
         async with conversations.turn(owner, body.conversation_id, settings) as record:
+            anchor = body.source_anchor
+            citation = None
+            if isinstance(anchor, ManualMatchAnchor):
+                citation = await run_in_threadpool(store.citation_for_match, str(anchor.document_id),
+                                                   anchor.page_number, anchor.start_offset, anchor.match)
+            elif anchor is not None:
+                # turn() 已在同一会话锁内复核来源；只从该轮恢复引文，不接受浏览器传来的原文。
+                citation = conversations.find_citation(record, str(anchor.turn_id), anchor.citation_id)
+                if citation is None:
+                    raise ServiceError(409, 'SOURCE_ANCHOR_UNAVAILABLE', '所选原文已失效或不在当前对话中，请重新选择。')
             try:
-                result = await answer(context_messages(record['turns']))
+                result = await answer(context_messages(record['turns']), citation)
             except ServiceError as error:
                 await conversations.append(owner, record, body.question, error_code=error.code, agent=getattr(error, 'agent_state', None))
                 raise
@@ -813,7 +870,8 @@ def create_app(data_dir=None, frontend=None, max_file_bytes=MAX_FILE_BYTES, *, t
                 await conversations.append(owner, record, body.question, error_code='INTERNAL_ERROR')
                 raise
             await conversations.append(owner, record, body.question, result=result,
-                                       source_refs=trace.record['generation'].get('sent_evidence', []))
+                                       source_refs=trace.record['generation'].get('sent_evidence', []),
+                                       source_anchor=anchor.model_dump(mode='json') if anchor else None)
             return result
 
     @app.post('/compare', response_model=CompareResponse)

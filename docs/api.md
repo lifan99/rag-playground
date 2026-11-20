@@ -47,6 +47,9 @@
 | GET /upload-requests | 200 | 分页查询已有上传回执；关闭持久导入时仍可核对 |
 | GET /upload-requests/{request_id} | 200 | 按请求 UUID 核对上传状态 |
 | POST /upload-requests/{request_id}/dispatch | 200 | 显式确认不确定投递，使用原固定任务 ID |
+| GET /library | 200 | 按标题或文件名分页查找可检索的 PDF |
+| GET /library/{document_id} | 200 | 读取一份可检索 PDF 的目录摘要 |
+| GET /library/{document_id}/find | 200 | 在所选手册的正文中按物理页查原词 |
 | GET /documents | 200 | 分页查询真实处理记录 |
 | GET /documents/{document_id} | 200 | 状态、正文、元数据与来源 |
 | POST /documents/{document_id}/index | 200 | 同步建立该文档的本地检索索引 |
@@ -121,6 +124,22 @@ curl -F 'file=@data/dummy.pdf;type=application/pdf' http://127.0.0.1:8765/docume
 metadata 仍只含对外四字段：source_path / total_pages / title / author；未知标题与作者为 null。来源与版本使用独立 provenance，不改写手写解析函数。source_path 是逻辑项目相对标识，默认对应 `data/originals`，不是下载 URL，不能再次作为输入。配置测试数据目录时，物理存放位置可能不同；对外仍不泄露绝对路径。
 
 同名上传产生不同 UUID，不覆盖、不去重。失败重试是用户重新上传，获得新 ID；旧失败记录保留。网络中断时只知道“结果未确认”，已知 ID 可查询；ID 未知时不能保证重新上传不会产生重复记录，不自动重传。
+
+## 访客资料目录
+
+`GET /library?q=MX20&limit=10&offset=0` 返回 `items / total / limit / offset`。未传 `q` 或去掉首尾空白后为空时列出所有可检索资料。关键词最长 200 个字符，按标题或原始文件名的连续子串匹配，忽略 ASCII 大小写，`%` 和 `_` 按字面查找。服务默认每页 20 份，`limit` 取 1 至 100，`offset` 从 0 开始。结果按标题、文件名、版本和文档 ID 排序。
+
+每项含 `document_id / title / original_filename / document_version / page_count`，缺标题时显示文件名。目录只列解析成功、索引就绪且未开始删除的 PDF。`GET /library/{document_id}` 返回相同摘要，合法 ID 对应的手册不可用时返回 `404 LIBRARY_DOCUMENT_UNAVAILABLE`。查目录无需模型或聊天会话。
+
+访客选定一本后，以 `document_ids: [所选 ID]` 发起原文检索或建立生成会话，后续请求沿用该范围。切换手册时创建另一段对话。目录可见性沿用本机共享资料库。
+
+### 在所选手册中查原词
+
+`GET /library/{document_id}/find?q=READY` 按物理页顺序在这份 PDF 的提取正文里查连续原词，ASCII 英文忽略大小写。每个命中页返回首次出现的位置，`items` 含 `page_number`、从 0 开始的 Unicode 字符偏移 `start_offset`、保留原大小写的 `match` 以及前后各最多 48 个字符的 `before / after`。词中空格与标点按原样匹配。
+
+`q` 必填，最多 100 个字符，去掉首尾空白后必须非空。`limit` 默认 10，范围 1 至 30。返回的 `next_after_page` 可作下一次的 `after_page`，为 null 表示读完。零命中返回空列表，所选手册不可用返回 `404 LIBRARY_DOCUMENT_UNAVAILABLE`。查页只读取已保存的正文，不创建对话、调用模型或改变问答选证。
+
+在只选这本手册的固定生成会话中，`POST /ask` 可带 `"source_anchor": {"document_id": "...", "page_number": 3, "start_offset": 14, "match": "READY"}`。查词结果给出每页第一处的位置，读者也可以从该物理页的正文中选择同词的另一处。两种入口均传所选位置的 Unicode 字符偏移和原大小写，`document_ids` 必须只有该手册。服务端核对物理页在该偏移处的原词，从已保存正文重建片段，再按同册问答预算送入模型；位置失配返回 `409 SOURCE_ANCHOR_UNAVAILABLE`。从旧回答选择引文继续使用原有的 `turn_id / citation_id` 形式。
 
 ## 文档查询、列表与来源
 
@@ -217,6 +236,7 @@ UUID 规范化后就是持久 `job_id`，回执写入 `jobs.sqlite3`。新请求
 | --- | --- | --- |
 | `generation_strategy` | `fixed` | `fixed / fixed_retry / tools / agent`；固定 RAG、最多补查一次、只读工具调用、有限 Agent |
 | `conversation_id` | `null` | 本浏览器已创建对话的 UUID；省略或 null 时不读取或保存会话历史 |
+| `source_anchor` | `null` | 固定生成对话的原文位置，可选已保存轮次的引文或所选手册的原词位置。见[访客资料目录](#访客资料目录)和[原文追问](local-conversations.md#围绕某条原文追问)。 |
 
 ```json
 {"question":"那怎样确认成功？","document_ids":null,"retrieval_mode":"lexical","generation_strategy":"fixed","conversation_id":"已创建对话的 UUID"}

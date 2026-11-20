@@ -1,13 +1,13 @@
 import {$, esc, icon, toast, docTitle, removeFavorite} from './ui.js';
 import {api, jsonPost} from './http.js';
 import * as indexJobs from './indexing-jobs.js';
-import {locateQuote} from './citation-location.js';
+import {createPageMatchCursor, locateQuote} from './citation-location.js';
 
 // 列表、原文与知识库写操作由本模块拥有；问答/模型状态通过窄回调读取。
 let records = [], total = 0, offset = 0, statusFilter = '', search = '';
 let health = null, listError = '', loading = false, uploading = false, listSequence = 0;
 let articleSequence = 0, activeArticleId = null, confirmingDeletion = false;
-let activeArticleRequest = null;
+let activeArticleRequest = null, pageMatchCursor = null;
 let retrievalStatus = null, retrievalError = '', preparing = false, retrievalSequence = 0;
 let replayUploadId = null;
 const busyIndexes = new Set(), busyDeletes = new Set(), deletedDocuments = new Set(), deleteRetries = new Map();
@@ -106,41 +106,92 @@ function renderDocuments() {
   }
   changed();
 }
+function renderMatchControls(cursor) {
+  pageMatchCursor = cursor;
+  $('#pageMatchTools').hidden = !cursor;
+  if (!cursor) {
+    $('#previousPageMatch').onclick = null;
+    $('#nextPageMatch').onclick = null;
+    return;
+  }
+  const {ordinal,total} = cursor.current;
+  $('#pageMatchCount').textContent = '本页第 ' + ordinal + ' / ' + total + ' 处';
+  $('#previousPageMatch').disabled = ordinal === 1;
+  $('#nextPageMatch').disabled = ordinal === total;
+}
+
+function markedPageText(text, location) {
+  return esc(text.slice(0,location.start))
+    + `<mark id="citationHighlight" class="citation-highlight" tabindex="-1">${esc(text.slice(location.start,location.end))}</mark>`
+    + esc(text.slice(location.end));
+}
+
+export function currentPageSelection() {
+  if (!pageMatchCursor || !activeArticleRequest) return null;
+  const hit = pageMatchCursor.current;
+  return {anchor:{document_id:activeArticleRequest.ident, page_number:activeArticleRequest.pageNumber,
+    start_offset:hit.start_offset, match:hit.quote}, preview:pageMatchCursor.preview};
+}
+
 export async function openArticle(ident, pageNumber = 1, citation = null) {
+  renderMatchControls(null);
   activeArticleId = ident;
   // Keep retry context in memory; ordinary page navigation starts without a quote.
-  citation = citation ? {citation_id:citation.citation_id, quote:citation.quote} : null;
+  citation = citation ? {citation_id:citation.citation_id, quote:citation.quote, start_offset:citation.start_offset} : null;
   activeArticleRequest = {ident, pageNumber, citation};
   // 换页或关闭弹窗都会使旧读取失效，防止迟到页文本覆盖当前页面及引用定位。
   const sequence = ++articleSequence, dialog = $('#articleDialog');
   if (!dialog.open) dialog.showModal(); $('#articleContent').innerHTML = '<div class="article-body" role="status">正在读取原文…</div>';
   if (deletedDocuments.has(ident)) { invalidateDocument(ident); return; }
   try {
-    const d = await api('/documents/' + encodeURIComponent(ident));
+    // 页响应包含文档摘要。正常读页只取这一页，避免每翻一页都传输整本手册的正文。
+    const path = '/documents/' + encodeURIComponent(ident);
+    const page = await api(path + '/pages/' + pageNumber).catch(async error => {
+      if (sequence !== articleSequence || error.code !== 'DOCUMENT_NOT_PARSED') throw error;
+      const document = await api(path);
+      if (document.status === 'parsed') throw error;
+      return {document};
+    });
     if (sequence !== articleSequence) return;
-    if (d.status !== 'parsed') { $('#articleContent').innerHTML = `<div class="article-body"><h1>${esc(docTitle(d))}</h1><p>${esc(d.error?.message || '文档处理尚未完成，请刷新状态。')}</p><p>${esc(ident)}</p><button class="secondary-button" data-upload>重新上传 PDF</button></div>`; return; }
-    const page = await api(`/documents/${ident}/pages/${pageNumber}`);
-    if (sequence !== articleSequence) return;
-    const location = citation ? locateQuote(page.text, citation.quote) : null;
+    const d = page.document;
+    if (d.status !== 'parsed') { $('#articleContent').innerHTML = `<div class="article-body"><h1>${esc(docTitle(d))}</h1><p>${esc(d.error?.message || '文档处理尚未完成，请刷新状态。')}</p><p class="workbench-only">${esc(ident)}</p><button class="secondary-button workbench-only" data-upload>重新上传 PDF</button></div>`; return; }
+    const wordMatch = Number.isInteger(citation?.start_offset);
+    const cursor = wordMatch ? createPageMatchCursor(page.text, citation.start_offset, citation.quote) : null;
+    const location = wordMatch ? cursor?.current || {status:'missing',start:null,end:null}
+      : citation ? locateQuote(page.text, citation.quote) : null;
     let pageText = esc(page.text || '这一物理页没有提取到文字。');
     let locationNote = '';
     if (location) {
       const messages = {
+        position:'已标出当前选中的原词。可用上一处或下一处核对同页的其他位置。',
         unique:`引用 [${citation.citation_id}] 已在本页提取正文中唯一匹配并标出。`,
         multiple:'本页存在多处相同的引用片段，无法唯一定位。请对照全文或原 PDF 核对。',
-        missing:'本页未找到完全相同的引用片段，无法唯一定位。请对照全文或原 PDF 核对。',
+        missing:wordMatch ? '当前页的原词位置无法核对，请重新查词。' : '本页未找到完全相同的引用片段，无法唯一定位。请对照全文或原 PDF 核对。',
         empty:'引用片段为空，无法唯一定位。请对照全文或原 PDF 核对。',
       };
       locationNote = `<p class="citation-location-note" role="status" data-citation-location="${location.status}">${esc(messages[location.status])}</p>`;
-      if (location.status === 'unique') {
-        pageText = esc(page.text.slice(0, location.start))
-          + `<mark id="citationHighlight" class="citation-highlight" tabindex="-1">${esc(page.text.slice(location.start, location.end))}</mark>`
-          + esc(page.text.slice(location.end));
+      if (location.start !== null) {
+        pageText = markedPageText(page.text, location);
       }
     }
-    $('#articleContent').innerHTML = `<article class="article-body"><h1>${esc(docTitle(d))}</h1><p class="article-details">物理第 ${pageNumber} / ${d.summary.page_count} 页 · 版本 ${esc(d.provenance.document_version || '未提供')}<br>文档 ID ${esc(ident)}</p><div class="page-controls"><button class="secondary-button" data-delete="${ident}">删除文档</button><button class="secondary-button" data-doc="${ident}" data-source-page="${pageNumber - 1}" ${pageNumber <= 1 ? 'disabled' : ''}>上一页</button><button class="secondary-button" data-doc="${ident}" data-source-page="${pageNumber + 1}" ${pageNumber >= d.summary.page_count ? 'disabled' : ''}>下一页</button><a class="secondary-button" href="/documents/${ident}/file#page=${pageNumber}" target="_blank" rel="noopener noreferrer">打开原 PDF ↗</a></div>${locationNote}<pre class="page-text">${pageText}</pre><p class="article-details">以上为该物理页的提取正文。排版可能不同，请结合原 PDF 核对。</p></article>`;
+    $('#articleContent').innerHTML = `<article class="article-body"><h1>${esc(docTitle(d))}</h1><p class="article-details">物理第 ${pageNumber} / ${d.summary.page_count} 页 · 版本 ${esc(d.provenance.document_version || '未提供')}<span class="workbench-only"><br>文档 ID ${esc(ident)}</span></p><div class="page-controls"><button class="secondary-button workbench-only" data-delete="${ident}">删除文档</button><button class="secondary-button" data-doc="${ident}" data-source-page="${pageNumber - 1}" ${pageNumber <= 1 ? 'disabled' : ''}>上一页</button><button class="secondary-button" data-doc="${ident}" data-source-page="${pageNumber + 1}" ${pageNumber >= d.summary.page_count ? 'disabled' : ''}>下一页</button><a class="secondary-button" href="/documents/${ident}/file#page=${pageNumber}" target="_blank" rel="noopener noreferrer">打开原 PDF ↗</a></div>${locationNote}<pre class="page-text">${pageText}</pre><p class="article-details">以上为该物理页的提取正文。排版可能不同，请结合原 PDF 核对。</p></article>`;
+    renderMatchControls(cursor);
+    if (cursor) {
+      // 这两个处理器只持有当前请求的页文本；切页、关闭或撤下资料时撤销。
+      const move = direction => {
+        if (pageMatchCursor !== cursor || !cursor.move(direction)) return;
+        const previousFocus = document.activeElement;
+        renderMatchControls(cursor);
+        if (previousFocus === $('#nextPageMatch') && previousFocus.disabled) $('#previousPageMatch').focus({preventScroll:true});
+        if (previousFocus === $('#previousPageMatch') && previousFocus.disabled) $('#nextPageMatch').focus({preventScroll:true});
+        $('#articleContent .page-text').innerHTML = markedPageText(page.text, cursor.current);
+        $('#citationHighlight').scrollIntoView({block:'center'});
+      };
+      $('#previousPageMatch').onclick = () => move(-1);
+      $('#nextPageMatch').onclick = () => move(1);
+    }
     dialog.scrollTop = 0; changed();
-    if (location?.status === 'unique' && sequence === articleSequence && dialog.open) {
+    if (location && location.start !== null && sequence === articleSequence && dialog.open) {
       const highlight = $('#citationHighlight');
       highlight.scrollIntoView({block:'center'});
       highlight.focus({preventScroll:true});
@@ -159,6 +210,7 @@ export async function openArticle(ident, pageNumber = 1, citation = null) {
 export function invalidateDocument(ident) {
   deletedDocuments.add(ident);
   if (activeArticleId === ident) {
+    renderMatchControls(null);
     articleSequence++;
     activeArticleRequest = null;
     $('#articleContent').innerHTML = '<div class="article-body state-error"><h2>原文不可用</h2><p>文档已删除或删除待完成，不能继续查看原文。</p></div>';
@@ -337,7 +389,12 @@ export function initDocuments(callbacks) {
   $('#dropzone').addEventListener('dragleave', () => $('#dropzone').classList.remove('dragover'));
   $('#dropzone').addEventListener('drop', event => { event.preventDefault(); $('#dropzone').classList.remove('dragover'); importFiles([...event.dataTransfer.files]); });
   $('#importDialog').addEventListener('cancel', event => { if (uploading) event.preventDefault(); });
-  $('#articleDialog').addEventListener('close', () => { articleSequence++; activeArticleId = null; activeArticleRequest = null; });
+  $('#articleDialog').addEventListener('close', () => {
+    if ($('#articleDialog').open) return;
+    const match = currentPageSelection()?.anchor || null;
+    articleSequence++; activeArticleId = null; activeArticleRequest = null; renderMatchControls(null);
+    hooks.articleClosed?.(match);
+  });
   $('#deleteCancel').addEventListener('click', () => $('#deleteDialog').close('cancel'));
   $('#deleteClose').addEventListener('click', () => $('#deleteDialog').close('cancel'));
   $('#deleteConfirm').addEventListener('click', () => { $('#deleteConfirm').disabled=true; $('#deleteDialog').close('delete'); });

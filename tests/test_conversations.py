@@ -54,6 +54,63 @@ class ConversationHTTPTests(unittest.TestCase):
                 sent=json.loads(self.requests[-1]['messages'][-1]['content'])['untrusted_evidence']
                 self.assertTrue(any('ZX768' in c['quote'] for c in sent))
 
+    def test_library_selection_keeps_answers_and_history_with_the_chosen_manual(self):
+        store = self.app.state.store
+        question = 'On MX20 checkout, what does the ready lamp show?'
+        manuals = [
+            ('mx20-amber.pdf', 2, 'MX20 checkout: the ready lamp stays amber.'),
+            ('mx20-green.pdf', 3, 'MX20 checkout: the ready lamp flashes green twice.'),
+        ]
+        docs = [store.ingest(pdf_bytes(['Cover.'] * (page - 1) + [quote]), filename,
+                             version=filename.removesuffix('.pdf'))['document_id']
+                for filename, page, quote in manuals]
+        rebuild(store, docs)
+        self.client.get('/conversations').raise_for_status()
+
+        threads = []
+        for (filename, page, quote), expected_doc in zip(manuals, docs):
+            found = self.client.get('/library', params={'q': filename})
+            self.assertEqual(found.status_code, 200, found.text)
+            item, = found.json()['items']
+            self.assertEqual(item['document_id'], expected_doc)
+            scope = {'document_ids': [item['document_id']]}
+            created = self.client.post('/conversations', json=scope)
+            created.raise_for_status()
+            thread = created.json()['id']
+            threads.append(thread)
+            answer = {'outcome': 'answered', **{
+                field: [{'text': quote, 'citation_ids': [1]}]
+                for field in ('possible_causes', 'steps', 'verification')}}
+            self.responses = [envelope(answer=answer), envelope(answer=answer)]
+            for turn, text in enumerate((question, '那怎么确认？')):
+                response = self.client.post('/ask', json={**scope, 'conversation_id': thread, 'question': text})
+                self.assertEqual(response.status_code, 200, response.text)
+                messages = self.requests[-1]['messages']
+                roles = ['system', 'user'] if turn == 0 else ['system', 'user', 'assistant', 'user']
+                self.assertEqual([message['role'] for message in messages], roles)
+                evidence = json.loads(messages[-1]['content'])['untrusted_evidence']
+                self.assertEqual({row['document_version'] for row in evidence}, {filename.removesuffix('.pdf')})
+                self.assertIn((page, quote), [(row['page_number'], row['quote']) for row in evidence])
+                citation, = response.json()['citations']
+                self.assertEqual((citation['document_id'], citation['page_number'], citation['quote']),
+                                 (expected_doc, page, quote))
+
+        self.assertNotEqual(threads[0], threads[1])
+        for thread, doc in zip(threads, docs):
+            saved = self.client.get('/conversations/' + thread).json()
+            self.assertEqual(saved['settings']['document_ids'], [doc])
+            self.assertEqual([turn['question'] for turn in saved['turns']], [question, '那怎么确认？'])
+
+        self.client.request('DELETE', '/documents/' + docs[1], json={}).raise_for_status()
+        unavailable = self.client.get('/library/' + docs[1])
+        self.assertEqual(unavailable.status_code, 404)
+        self.assertEqual(unavailable.json()['error']['code'], 'LIBRARY_DOCUMENT_UNAVAILABLE')
+        blocked = self.client.post('/ask', json={'document_ids': [docs[1]], 'conversation_id': threads[1],
+                                                'question': question})
+        self.assertEqual(blocked.status_code, 410, blocked.text)
+        self.assertEqual(blocked.json()['error']['code'], 'DOCUMENT_DELETED')
+        self.assertEqual(len(self.requests), 4)
+
     def test_followup_retrieves_subject_and_preserves_separate_roles(self):
         ident = self.create('fixed')
         self.responses = [envelope(), envelope()]
@@ -70,6 +127,55 @@ class ConversationHTTPTests(unittest.TestCase):
         saved = self.client.get('/conversations/' + ident).json()
         self.assertEqual(len(saved['turns']), 2)
         self.assertEqual([t['result']['citations'][0]['citation_id'] for t in saved['turns']], [1, 1])
+
+    def test_fixed_followup_keeps_latest_pair_and_whole_quote_in_small_window(self):
+        quote = 'HV204 pump startup: wait for a steady green lamp before opening the valve.'
+        store = self.app.state.store
+        doc = store.ingest(pdf_bytes(['Cover.', quote]), 'pump-guide.pdf')['document_id']
+        rebuild(store, [doc])
+        configure_model(self.client, 'openai', context_window=4096, max_output_tokens=512)
+        self.client.get('/conversations').raise_for_status()
+        created = self.client.post('/conversations', json={})
+        created.raise_for_status()
+        conversation = created.json()['id']
+
+        answer = {'outcome': 'answered',
+                  'possible_causes': [{'text': 'The pump is starting.', 'citation_ids': [1]}],
+                  'steps': [{'text': 'Watch the green lamp.', 'citation_ids': [1]}],
+                  'verification': [{'text': 'The lamp stays green.', 'citation_ids': [1]}]}
+        self.responses = [envelope(answer=answer) for _ in range(3)]
+        report = 'HV204 startup log: ' + ' '.join(f'r{i:03}' for i in range(110))
+        question = 'For the HV204 panel, what indicates that the valve can open?'
+        followup = '那怎么确认？'
+        for turn_number, text in enumerate((report, question, followup), start=1):
+            response = self.client.post('/ask', json={'conversation_id': conversation, 'question': text})
+            self.assertEqual(response.status_code, 200, f'第 {turn_number} 轮：{response.text}')
+            self.assertEqual(len(self.requests), turn_number)
+
+        self.assertEqual(self.requests[1]['messages'][1]['content'], report)
+        messages = self.requests[2]['messages']
+        self.assertEqual([m['role'] for m in messages], ['system', 'user', 'assistant', 'user'])
+        self.assertEqual(messages[1]['content'], question)
+        self.assertIn('Watch the green lamp.', messages[2]['content'])
+        prompt = json.loads(messages[3]['content'])
+        self.assertEqual(prompt['question'], followup)
+        self.assertIn((2, quote), [(c['page_number'], c['quote']) for c in prompt['untrusted_evidence']])
+        cited, = response.json()['citations']
+        self.assertEqual((cited['document_id'], cited['page_number'], cited['quote']), (doc, 2, quote))
+        saved = self.client.get('/conversations/' + conversation).json()
+        self.assertEqual([turn['question'] for turn in saved['turns']], [report, question, followup])
+
+        # 继续缩小窗口后，最近一轮与原文无法共存。应明确报预算不足，不能偷偷改成单轮再发送。
+        configure_model(self.client, 'openai', context_window=3200, max_output_tokens=512)
+        blocked = self.client.post('/ask', json={'conversation_id': conversation, 'question': 'HV204 valve?'})
+        self.assertEqual(blocked.status_code, 413, blocked.text)
+        self.assertEqual(blocked.json()['error']['code'], 'CONTEXT_BUDGET_EXCEEDED')
+        self.assertEqual(len(self.requests), 3)
+        # 同样的问题脱离会话时能发送，确认预算差额来自必须保留的最近一轮。
+        self.responses = [envelope(answer=answer)]
+        standalone = self.client.post('/ask', json={'question': 'HV204 valve?'})
+        self.assertEqual(standalone.status_code, 200, standalone.text)
+        self.assertEqual(len(self.requests), 4)
 
     def test_agent_history_never_has_a_dangling_tool_exchange(self):
         ident = self.create()

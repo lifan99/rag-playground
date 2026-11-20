@@ -145,11 +145,19 @@ class Conversations:
                 if not valid:
                     break
             if not valid:
+                turn.pop('source_anchor', None)
                 turn.update(status='source_invalid', question='（关联来源已失效，历史内容已清理）', result=None, sources=[])
                 changed = True
         if changed:
             record['title'] = '来源已失效的对话'
         return changed
+
+    @staticmethod
+    def find_citation(record, turn_id, citation_id):
+        for turn in record['turns']:
+            if turn['id'] == turn_id and turn['status'] == 'completed' and turn.get('result'):
+                return next((c for c in turn['result'].get('citations', []) if c['citation_id'] == citation_id), None)
+        return None
 
     def source_identity(self, document_id, page_number, text=None):
         if text is None:
@@ -194,7 +202,7 @@ class Conversations:
                 raise ServiceError(413, 'CONVERSATION_LIMIT', '本对话已达 40 轮，请新建对话。')
             yield record
 
-    async def append(self, owner, record, question, result=None, error_code=None, agent=None, source_refs=()):
+    async def append(self, owner, record, question, result=None, error_code=None, agent=None, source_refs=(), source_anchor=None):
         safe_result = None
         if result is not None:
             safe_result = {key: deepcopy(result[key]) for key in ('outcome', 'answer', 'citations', 'follow_up_questions') if key in result}
@@ -212,6 +220,8 @@ class Conversations:
         turn = {'id': str(uuid4()), 'question': question, 'status': 'completed' if result else 'failed',
                 'result': safe_result, 'error_code': error_code, 'created': time.time(), 'sources': sources,
                 'agent': {key: deepcopy(agent[key]) for key in AGENT_FIELDS if key in agent} if agent else None}
+        if source_anchor is not None:
+            turn['source_anchor'] = source_anchor
         record['turns'].append(turn)
         if len(record['turns']) == 1:
             record['title'] = question[:60]
@@ -231,6 +241,7 @@ class Conversations:
             for turn in record['turns']:
                 refs = [*(turn.get('result') or {}).get('citations', []), *turn.get('sources', [])]
                 if any(c['document_id'] == document_id for c in refs):
+                    turn.pop('source_anchor', None)
                     turn.update(status='source_invalid', question='（关联来源已删除，历史内容已清理）', result=None, sources=[])
                     affected = True
             if affected:

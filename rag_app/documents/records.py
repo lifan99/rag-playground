@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import UUID, uuid4
 
+from ..contracts import CitationData
 from ..errors import ServiceError
 from .evidence import canonical_json, text_sha256, make_revision
 from hashlib import sha256
@@ -22,6 +23,16 @@ from pypdf.errors import DependencyError, PdfReadError
 
 
 logger = logging.getLogger(__name__)
+
+
+_FIND_CONTEXT_CHARS = 48
+_LIBRARY_DOCUMENTS = """
+    SELECT d.document_id, d.original_filename, d.document_version, d.page_count,
+           COALESCE(NULLIF(json_extract(d.metadata_json, '$.title'), ''), d.original_filename) AS title
+    FROM documents d
+    WHERE d.status='parsed' AND d.index_status='ready'
+      AND NOT EXISTS (SELECT 1 FROM document_deletions x WHERE x.document_id=d.document_id)
+"""
 
 
 def log_failure(operation: str, ident: str, exc: Exception) -> None:
@@ -344,6 +355,76 @@ class Store:
             total = c.execute(f"SELECT count(*) FROM documents {where}", values).fetchone()[0]
             rows = c.execute(f"SELECT * FROM documents {where} ORDER BY created_at DESC, document_id ASC LIMIT ? OFFSET ?", values + [limit, offset]).fetchall()
         return {"items": [self.serialize(r) for r in rows], "total": total, "limit": limit, "offset": offset}
+
+    @document_operation
+    def library(self, query: str, limit: int, offset: int) -> dict:
+        catalog = f"FROM ({_LIBRARY_DOCUMENTS})"
+        params = {}
+        if query:
+            catalog += " WHERE instr(lower(title), lower(:q)) > 0 OR instr(lower(original_filename), lower(:q)) > 0"
+            params["q"] = query
+        with self.connection() as db:
+            # 计数与分页共享读快照，资料在本次读取中不会跨越两种索引状态。
+            db.execute("BEGIN")
+            total = db.execute(f"SELECT count(*) {catalog}", params).fetchone()[0]
+            rows = db.execute(f"""SELECT * {catalog}
+                ORDER BY title COLLATE NOCASE, original_filename COLLATE NOCASE,
+                         document_version COLLATE NOCASE, document_id
+                LIMIT :limit OFFSET :offset""", {**params, "limit": limit, "offset": offset}).fetchall()
+        return {"items": [dict(row) for row in rows], "total": total, "limit": limit, "offset": offset}
+
+    @document_operation
+    def library_document(self, ident: str) -> dict:
+        with self.connection() as db:
+            return self._library_entry(db, document_id(ident))
+
+    @staticmethod
+    def _library_entry(db, ident: str) -> dict:
+        row = db.execute(_LIBRARY_DOCUMENTS + " AND d.document_id=?", (ident,)).fetchone()
+        if row is None:
+            raise ServiceError(404, "LIBRARY_DOCUMENT_UNAVAILABLE", "这份资料当前不可检索。")
+        return dict(row)
+
+    @document_operation
+    def find_in_manual(self, ident: str, phrase: str, after_page: int, limit: int) -> dict:
+        ident = document_id(ident)
+        with self.connection() as db:
+            db.execute("BEGIN")
+            self._library_entry(db, ident)
+            # 从指定物理页往后找，每页只给第一次命中的短上下文。SQLite 的字符位置从 1 开始。
+            rows = db.execute("""
+                WITH hits AS (
+                    SELECT page_number, text, instr(lower(text), lower(:phrase)) AS pos
+                    FROM pages WHERE document_id=:ident AND page_number>:after
+                )
+                SELECT page_number, pos-1 AS start_offset,
+                       substr(text, max(1, pos-:radius), min(:radius, pos-1)) AS before,
+                       substr(text, pos, length(:phrase)) AS match,
+                       substr(text, pos+length(:phrase), :radius) AS after
+                FROM hits WHERE pos>0 ORDER BY page_number LIMIT :count
+                """, {"ident": ident, "phrase": phrase, "after": after_page,
+                      "count": limit + 1, "radius": _FIND_CONTEXT_CHARS}).fetchall()
+        items = [dict(row) for row in rows[:limit]]
+        return {"items": items, "next_after_page": items[-1]["page_number"] if len(rows) > limit else None}
+
+    @document_operation
+    def citation_for_match(self, ident: str, number: int, offset: int, match: str) -> CitationData:
+        try:
+            page = self.page(ident, number)
+        except ServiceError as error:
+            if error.code not in ('PAGE_NOT_FOUND', 'DOCUMENT_NOT_PARSED'):
+                raise
+            raise ServiceError(409, 'SOURCE_ANCHOR_UNAVAILABLE', '原词所在页面暂不可用，请重新查找。') from None
+        document, text = page['document'], page['text']
+        end = offset + len(match)
+        if not document['queryable'] or text[offset:end] != match:
+            raise ServiceError(409, 'SOURCE_ANCHOR_UNAVAILABLE', '原词位置已无法核对，请重新查找。')
+        # 只把访客在查词结果中看见的上下文作为指定原文，从当前保存的物理页重新取字。
+        return {'citation_id': 1, 'document_id': document['document_id'],
+                'document_title': (document['metadata'] or {}).get('title') or document['summary']['original_filename'],
+                'document_version': document['provenance']['document_version'],
+                'page_number': number, 'quote': text[max(0, offset - _FIND_CONTEXT_CHARS):end + _FIND_CONTEXT_CHARS],
+                'source_url': document['provenance']['source_url'], 'section': None}
 
     @document_operation
     def page(self, ident: str, number: int) -> dict[str, Any]:

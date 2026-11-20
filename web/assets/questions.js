@@ -7,14 +7,46 @@ let currentCitations = new Map();
 let activeSubmission = null;
 let hooks, scopeRecords = [];
 let conversation = null, conversationList = [];
+let visitorDocument = null, draftDocumentId = null;
+const draftScopeKey = 'ragVisitorDraftDocument';
+function rememberDraftDocument(id) {
+  draftDocumentId = id;
+  try {
+    if (id) sessionStorage.setItem(draftScopeKey, id);
+    else sessionStorage.removeItem(draftScopeKey);
+  } catch {}
+}
+let openingConversation = false, questionAnchor = null, resumeId = null;
 // Confirmed chat answers belong to conversation.turns. Other panel states retain
 // their data and owner, never a second HTML/citation snapshot of the same result.
 let comparisonVisible = false, questionPanel = null;
 const chatEnabled = () => $('#chatTranscript')?.dataset?.chat === 'enabled';
 const storedConversation = () => { try { return localStorage.getItem('ragActiveConversation'); } catch { return null; } };
 function rememberConversation(id) { try { if (id) localStorage.setItem('ragActiveConversation', id); else localStorage.removeItem('ragActiveConversation'); } catch {} }
+const isVisitor = () => hooks?.isVisitor?.() === true;
+export function visitorLibraryContext() {
+  // 对话开始后由已保存的范围决定下一轮；旧工作台会话也可能选过多份资料。
+  const documentIds = conversation ? conversation.settings.document_ids : draftDocumentId ? [draftDocumentId] : null;
+  const document = documentIds?.length === 1 && documentIds[0] === visitorDocument?.document_id ? visitorDocument : null;
+  return {documentIds, document, hasConversation:!!conversation, awaitingRestore:!!resumeId, busy:asking || openingConversation};
+}
+export function selectVisitorSource(record) {
+  if (!isVisitor() || asking || openingConversation || (record && hooks.isUnavailable(record.document_id))) return false;
+  const {documentIds} = visitorLibraryContext();
+  const same = record ? documentIds?.length === 1 && documentIds[0] === record.document_id : !documentIds;
+  if (!same || resumeId) {
+    const draft = $('#questionInput').value;
+    newQuestion();
+    $('#questionInput').value = draft;
+  }
+  visitorDocument = record;
+  if (!conversation) rememberDraftDocument(record?.document_id || null);
+  renderQuestionComposer();
+  return true;
+}
+export const visitorRetrievalMode = () => conversation?.settings.retrieval_mode || 'lexical';
 const retrievalNames = {lexical:'词法 TF / BM25',dense:'本地 BGE 向量',hybrid:'词法 + 向量混合'};
-export const state = () => ({asking});
+export const state = () => ({asking, openingConversation, awaitingRestore:!!resumeId});
 export function setComparisonMode(next) {
   if (next === comparisonVisible) return;
   comparisonVisible = next;
@@ -54,8 +86,16 @@ export function updateScope(records = scopeRecords) {
 export function invalidateDocument(ident) {
   let changed = false;
   if (conversation) {
-    for (const turn of conversation.turns) if (turn.result?.citations?.some(c => c.document_id === ident)) {
-      invalidateTurn(turn); changed = true;
+    const scope = conversation.settings.document_ids;
+    for (const turn of conversation.turns) {
+      if (turnUsesDocument(turn, id => id === ident)) {
+        invalidateTurn(turn);
+        changed = true;
+      } else if (turn.sources === null && turn.status === 'completed' && (!scope || scope.includes(ident))) {
+        // 详情尚未返回，无法凭引用判断是否用过这份文档。保留待核对状态，直到重新读取会话。
+        turn.status = 'sources_unconfirmed';
+        changed = true;
+      }
     }
   }
   if (questionPanel?.result?.citations?.some(c => c.document_id === ident)) {
@@ -78,6 +118,19 @@ function markdown(text, citations = []) {
 }
 function submissionContext(submission) {
   if (!submission) return '';
+  if (isVisitor() && submission.mode !== 'compare') {
+    const cited = submission.sourceAnchor && anchorCitation(submission.sourceAnchor);
+    let context = '';
+    if (cited) {
+      const key = cited.start_offset === undefined ? submission.sourceAnchor.turn_id + ':' + cited.citation_id
+        : 'match:' + cited.document_id + ':' + cited.page_number + ':' + cited.start_offset + ':' + cited.quote.length;
+      const label = cited.start_offset === undefined ? '关于' + anchorPage(cited) + ' · 引用 [' + cited.citation_id + ']'
+        : '关于第 ' + cited.page_number + ' 页的「' + cited.quote + '」';
+      currentCitations.set(key, cited);
+      context = `<button type="button" class="text-button source-anchor-link" data-citation-id="${esc(key)}">${esc(label)}</button>`;
+    }
+    return `<div class="chat-user visitor-question"><small>你</small>${context}<p>${esc(submission.question)}</p></div>`;
+  }
   if (submission.mode === 'compare') return `<section class="qa-submission-context" data-submission-context aria-label="本次对比"><p><strong>对比问题：</strong>${esc(submission.question)}</p><p><strong>PDF A：</strong>${esc(submission.labels[0])}</p><p><strong>PDF B：</strong>${esc(submission.labels[1])}</p><p>按问题检索的证据对比 · ${esc(retrievalNames[submission.retrievalMode])}</p></section>`;
   return `<section class="qa-submission-context" data-submission-context aria-label="本次提交"><p><strong>本次问题：</strong><span data-submitted-question>${esc(submission.question)}</span></p>
     <p><strong>文档范围：</strong><span data-submitted-scope>${esc(submission.scopeLabel)}</span>${submission.scope === 'all' ? '' : `<small>文档 ID：${esc(submission.scope)}</small>`}</p>
@@ -103,7 +156,84 @@ function renderComparison(result, submission) {
   $('#answerPanel').innerHTML = submissionContext(submission) + '<div class="qa-result-header"><h2>PDF 对比</h2><span class="result-label">请核对两侧引用</span></div>' + `<p class="qa-answer-note">${esc(result.notice)}</p>` + table + (sources.length ? `<section class="qa-evidence" aria-label="对比来源">${evidence}</section>` : '');
   document.body.classList.add('has-results'); $('#answerPanel').hidden = false;
 }
-function renderResult(result, submission) {
+export function canAskAboutMatch(id) {
+  const ids = visitorLibraryContext().documentIds;
+  return isVisitor() && !asking && !openingConversation && !resumeId && hooks.visitorMode() === 'ask'
+    && (!conversation || conversation.settings.generation_strategy === 'fixed')
+    && ids?.length === 1 && ids[0] === id && !hooks.isUnavailable(id) && !hooks.visitorScopeUnavailable?.(id);
+}
+export function selectManualMatch(anchor, preview = '') {
+  if (!canAskAboutMatch(anchor.document_id)) return false;
+  questionAnchor = {...anchor, preview};
+  const last = conversation?.turns.at(-1);
+  if (!$('#questionInput').value.trim() && last?.result?.outcome === 'insufficient_evidence') {
+    $('#questionInput').value = last.question;
+  }
+  renderQuestionComposer();
+  return true;
+}
+function anchorCitation(anchor) {
+  if (anchor.match) {
+    const ids = visitorLibraryContext().documentIds;
+    if (anchor.unavailableForFollowup || ids?.length !== 1 || ids[0] !== anchor.document_id || hooks.isUnavailable(anchor.document_id)) return null;
+    return {document_id:anchor.document_id, page_number:anchor.page_number, start_offset:anchor.start_offset, quote:anchor.match};
+  }
+  const turn = conversation?.turns.find(item => item.id === anchor.turn_id);
+  if (turn?.status !== 'completed' || turn.result?.outcome !== 'answered') return null;
+  return turn.result.citations.find(item => item.citation_id === anchor.citation_id && !item.unavailableForFollowup && !hooks.isUnavailable(item.document_id));
+}
+function anchorPage(citation) {
+  return `《${citation.document_title}》第 ${citation.page_number} 页`;
+}
+function draftCitation() {
+  if (!questionAnchor || !isVisitor() || openingConversation || resumeId) return null;
+  const citation = anchorCitation(questionAnchor);
+  return citation && !hooks.visitorScopeUnavailable?.(citation.document_id) ? citation : null;
+}
+export function renderQuestionComposer() {
+  const box = $('#questionAnchor');
+  box.hidden = !questionAnchor;
+  let label = '';
+  const citation = draftCitation();
+  $('#openQuestionAnchor').hidden = !citation;
+  if (questionAnchor) {
+    if (!citation) label = '所选原文已不可用，请重新选取或取消。';
+    else label = questionAnchor.match ? '关于物理第 ' + citation.page_number + ' 页的「' + citation.quote + '」'
+      : '追问原文：' + anchorPage(citation);
+  }
+  $('#questionAnchorLabel').textContent = label;
+  const preview = citation && questionAnchor?.match ? questionAnchor.preview : '';
+  $('#questionAnchorPreview').hidden = !preview;
+  $('#questionAnchorPreview').textContent = preview || '';
+  const visitor = isVisitor();
+  const mode = visitor ? hooks.visitorMode() : $('#answerMode').value;
+  if (visitor) hooks.renderLibraryScope?.();
+  const followup = visitor && mode === 'ask' && !!conversation?.turns.length;
+  $('#questionLabel').textContent = followup ? '继续追问' : '你的问题';
+  $('#questionInput').placeholder = mode === 'compare' ? '例如：比较两篇 PDF 中的索引方式、适用场景和限制…'
+    : visitor && questionAnchor ? '关于这段原文，你想问什么？'
+    : followup ? '接着上一个回答，写下你的问题…' : visitor ? '输入术语、报错，或你想核对的操作步骤…' : '描述问题，或继续追问…';
+}
+function visitorAnswer(result, citations, found, turnId, submission) {
+  const title = {evidence_found:'找到的原文', needs_clarification:'需要补充信息', insufficient_evidence:'资料依据不足'}[result.outcome];
+  const evidence = citations.map(c => {
+    const follow = turnId && !c.unavailableForFollowup ? ` <button type="button" class="text-button source-followup" data-anchor-citation="${esc(turnId)}:${c.citation_id}" aria-label="就${esc(anchorPage(c))}的引用 [${c.citation_id}] 追问">就这段追问</button>` : '';
+    return `<li><button type="button" class="evidence-open" data-citation-id="${c.citation_id}">[${c.citation_id}] ${esc(c.document_title)} · 第 ${c.page_number} 页 ↗</button>${follow}${found ? `<blockquote class="quote-text">${esc(c.quote)}</blockquote>` : ''}</li>`;
+  }).join('');
+  let find = '';
+  const ids = visitorLibraryContext().documentIds;
+  if (result.outcome === 'insufficient_evidence' && ids?.length === 1 && ids[0] === submission.scope) {
+    const labels = [...new Set(submission.question.match(/\b[A-Z][A-Z0-9_-]{1,63}\b/g) || [])];
+    const term = labels.length === 1 ? labels[0] : '';
+    const text = term ? '查本书中的「' + term + '」' : '在本书中查找原词';
+    find = `<button type="button" class="text-button" data-find-in-manual="${esc(ids[0])}" data-find-term="${esc(term)}">${esc(text)}</button>`;
+  }
+  const followUps = (result.follow_up_questions || []).map(question => `<li>${esc(question)}</li>`).join('');
+  return `<div class="visitor-turn-answer"><div class="chat-assistant-label">知源</div>${title ? `<h3>${title}</h3>` : ''}
+    <div class="answer-prose">${markdown(result.answer, citations)}</div>${followUps ? `<ul class="follow-up">${followUps}</ul>` : ''}
+    ${evidence ? `<div class="visitor-sources"><p>查看原页</p><ul>${evidence}</ul></div>` : ''}${find}</div>`;
+}
+function renderResult(result, submission, turnId = null) {
   if (submission.mode === 'compare') return renderComparison(result, submission);
   const {retrievalMode} = submission;
   const found = result.outcome === 'evidence_found';
@@ -116,6 +246,11 @@ function renderResult(result, submission) {
     $('#answerPanel').hidden = false; return;
   }
   sources.forEach(citation => currentCitations.set(String(citation.citation_id), citation));
+  if (isVisitor()) {
+    $('#answerPanel').innerHTML = submissionContext(submission) + visitorAnswer(result, sources, found, turnId, submission);
+    document.body.classList.add('has-results'); $('#answerPanel').hidden = false;
+    return;
+  }
   const sourceCards = sources.map(citation => {
     const sourceUrl = safeUrl(citation.source_url);
     const quote = `<blockquote class="quote-text">${esc(citation.quote)}</blockquote>`;
@@ -132,21 +267,29 @@ function renderResult(result, submission) {
   document.body.classList.add('has-results'); $('#answerPanel').hidden = false;
 }
 
-function settingsFor(submission) {
-  return {document_ids: submission.scope === 'all' ? null : [submission.scope],
-    retrieval_mode: submission.retrievalMode, generation_strategy: submission.strategy};
+function submissionSettings() {
+  if (isVisitor()) return conversation?.settings || {
+    document_ids:visitorLibraryContext().documentIds, retrieval_mode:'lexical', generation_strategy:'fixed'
+  };
+  const scope = $('#askScope').value;
+  return {document_ids:scope === 'all' ? null : [scope], retrieval_mode:$('#retrievalMode').value,
+    generation_strategy:$('#generationStrategy')?.value || 'fixed'};
+}
+function turnUsesDocument(turn, matchesId) {
+  const refs = [...(turn.sources ?? []), ...(turn.result?.citations ?? [])];
+  return refs.some(ref => matchesId(ref.document_id));
 }
 function invalidateTurn(turn) {
-  turn.status = 'source_invalid'; turn.question = '关联来源已删除，历史内容已清理'; turn.result = null;
+  turn.status = 'source_invalid'; turn.question = '关联来源已删除，历史内容已清理'; turn.result = null; turn.sources = [];
 }
 function renderPanel(view) {
   const {kind, submission, error} = view;
   if (kind === 'result') { renderResult(view.result, submission); return; }
   let message;
   if (kind === 'error') {
-    message = `${toolActions(error.agent)}<div class="qa-empty-state state-error"><h3>本次请求失败</h3><p>${esc(error.message)}${error.traceId ? ' · 诊断编号 ' + esc(error.traceId) : ''}</p><button class="secondary-button" id="retryQuestion">按当前输入重新提交</button>${error.code === 'GENERATION_NOT_CONFIGURED' ? '<button class="secondary-button" id="switchEvidence">按当前输入检索原文</button>' : ''}</div>`;
+    message = `${isVisitor() ? '' : toolActions(error.agent)}<div class="qa-empty-state state-error"><h3>本次请求失败</h3><p>${esc(error.message)}${!isVisitor() && error.traceId ? ' · 诊断编号 ' + esc(error.traceId) : ''}</p><button class="secondary-button" id="retryQuestion">按当前输入重新提交</button>${!isVisitor() && error.code === 'GENERATION_NOT_CONFIGURED' ? '<button class="secondary-button" id="switchEvidence">按当前输入检索原文</button>' : ''}</div>`;
   } else if (kind === 'stopped') {
-    message = '<div class="qa-empty-state"><h3>已停止等待</h3><p>上游请求可能仍在处理或计费；不会自动重发，也不会显示迟到结果。</p></div>';
+    message = '<div class="qa-empty-state"><h3>已停止等待</h3><p>' + (isVisitor() ? '可以修改问题后再发送。' : '上游请求可能仍在处理或计费；不会自动重发，也不会显示迟到结果。') + '</p></div>';
   } else if (kind === 'invalid') {
     message = '<div class="qa-empty-state"><h3>引用文档已删除或撤下</h3><p>先前结果已清除，请重新查询。</p></div>';
   } else {
@@ -157,9 +300,9 @@ function renderPanel(view) {
 }
 function showPanel(view) {
   if (view.submission.mode !== 'compare') questionPanel = {...view, conversationId:conversation?.id || null};
-  renderPanel(view);
+  if (view.submission.mode === 'compare' ? !isVisitor() : !comparisonVisible) renderPanel(view);
 }
-function renderQuestionView() {
+export function renderQuestionView() {
   if (comparisonVisible) return;
   if (chatEnabled()) renderConversation();
   else {
@@ -167,6 +310,7 @@ function renderQuestionView() {
     $('#answerPanel').innerHTML = ''; $('#answerPanel').hidden = true;
   }
   if (questionPanel && questionPanel.conversationId === (conversation?.id || null)) renderPanel(questionPanel);
+  renderQuestionComposer();
 }
 function renderConversation() {
   if (!chatEnabled()) return;
@@ -175,26 +319,32 @@ function renderConversation() {
   const cards = [];
   for (const turn of turns) {
     // A late history read cannot bring a locally deleted source back into view.
-    if (turn.result?.citations?.some(c => hooks.isUnavailable(c.document_id))) invalidateTurn(turn);
+    if (turnUsesDocument(turn, hooks.isUnavailable)) invalidateTurn(turn);
     let html;
     if (turn.result && turn.status === 'completed') {
       const settings = conversation.settings;
       const scope = settings.document_ids?.[0] || 'all';
+      // /ask 刚回包的临时轮次还没有服务端 ID，只有会话详情里的引用才能用于追问。
+      const canAnchor = settings.generation_strategy === 'fixed' && turn.result.outcome === 'answered' && !turn.id.startsWith('local-');
       renderResult(turn.result, {question: turn.question, scope, scopeLabel: scope === 'all' ? '全部可检索文档' : scope,
-        mode: 'ask', strategy: settings.generation_strategy, retrievalMode: settings.retrieval_mode});
+        mode: 'ask', strategy: settings.generation_strategy, retrievalMode: settings.retrieval_mode,
+        sourceAnchor: turn.source_anchor}, canAnchor ? turn.id : null);
       // 每轮都可能出现引用 [1]，点击映射必须带上轮次 ID，避免历史引用跳到另一轮的原文。
       html = $('#answerPanel').innerHTML.replace(/data-citation-id="(\d+)"/g, (_, id) => `data-citation-id="${turn.id}:${id}"`);
       html = html.replace(/<section\b[^>]*data-submission-context[^>]*>[\s\S]*?<\/section>/,
         `<div class="chat-user"><small>你</small><p>${esc(turn.question)}</p></div>`);
-      html = html.replace('<div class="qa-result-header">', '<div class="chat-assistant-label">知援</div><div class="qa-result-header">');
+      html = html.replace('<div class="qa-result-header">', '<div class="chat-assistant-label">知源</div><div class="qa-result-header">');
       for (const citation of turn.result.citations || []) {
         currentCitations.delete(String(citation.citation_id));
         currentCitations.set(`${turn.id}:${citation.citation_id}`, citation);
       }
+    } else if (turn.status === 'sources_unconfirmed') {
+      html = '<p class="chat-terminal">此轮内容暂时隐藏。请重新打开当前会话，核对文档删除后的历史。</p>';
     } else {
-      html = `<div class="chat-user">${esc(turn.question)}</div>${toolActions(turn.agent)}<p class="chat-terminal">${turn.status === 'source_invalid'
-        ? '来源已删除或变更，此轮内容已清理，不会再作为对话背景发送。'
-        : `本轮未完成（${esc(turn.error_code || '已停止')}）。可继续提出新问题；不会自动重发。`}</p>`;
+      let notice = '来源已删除或变更，此轮内容已清理，不会再作为对话背景发送。';
+      if (turn.status !== 'source_invalid') notice = isVisitor() ? '这次回答没有完成，可以重新提问。'
+        : `本轮未完成（${esc(turn.error_code || '已停止')}）。可继续提出新问题；不会自动重发。`;
+      html = `<div class="chat-user">${esc(turn.question)}</div>${isVisitor() ? '' : toolActions(turn.agent)}<p class="chat-terminal">${notice}</p>`;
     }
     cards.push(`<article class="chat-turn" data-turn-id="${esc(turn.id)}">${html}</article>`);
   }
@@ -203,10 +353,9 @@ function renderConversation() {
   $('#chatStatus').textContent = conversation ? `${turns.length} / 40 轮 · 本机保存 · 最近最多 4 轮作为背景` : '新对话 · 不会自动调用模型';
   $('#deleteConversation').hidden = !conversation;
 }
-async function ensureConversation(submission, sequence) {
-  const settings = settingsFor(submission);
+async function ensureConversation(settings, sequence) {
   if (conversation && JSON.stringify(conversation.settings) !== JSON.stringify(settings)) {
-    conversation = null; questionPanel = null; rememberConversation(null); renderConversation();
+    conversation = null; questionPanel = null; questionAnchor = null; rememberConversation(null); renderQuestionView();
     toast('范围或回答方式已变化，已开始新对话。旧对话仍保存在左侧。');
   }
   if (!conversation) {
@@ -214,56 +363,75 @@ async function ensureConversation(submission, sequence) {
     if (sequence !== questionSequence) return null;
     const created = await api('/conversations', jsonPost(settings));
     if (sequence !== questionSequence) return null;
-    conversation = created; rememberConversation(created.id);
+    conversation = created; resumeId = null; rememberConversation(created.id); rememberDraftDocument(null);
   }
   return conversation.id;
 }
 // 切换历史也使用问答请求序号，旧会话的答案或历史回读都不能替换新选中的会话。
-async function openConversation(id) {
+async function openConversation(id, restore = false) {
   stopQuestion();
   const sequence = ++questionSequence;
+  openingConversation = true; hooks.changed();
   try {
     const record = await api('/conversations/' + encodeURIComponent(id));
     if (sequence !== questionSequence) return;
     if (record.id !== id) { toast('历史归属不匹配，当前对话未替换。'); return; }
-    conversation = record; questionPanel = null; rememberConversation(id);
+    questionAnchor = null; visitorDocument = null; rememberDraftDocument(null);
+    conversation = record; resumeId = null; questionPanel = null; rememberConversation(id);
     $('#generationStrategy').value = record.settings.generation_strategy;
     $('#retrievalMode').value = record.settings.retrieval_mode;
     const scope = record.settings.document_ids?.[0] || 'all';
     if (![...$('#askScope').options].some(option => option.value === scope)) $('#askScope').add(new Option('已保存的文档范围', scope));
     $('#askScope').value = scope;
     // Restoring history does not restore a credential or start a request.
-    $('#answerMode').value = !$('#answerMode option[value="ask"]')?.disabled ? 'ask' : 'search';
-    $('#questionInput').value = '';
-    renderQuestionView(); hooks.navigate('ask'); hooks.changed();
+    if (!restore || $('#answerMode').value !== 'compare') $('#answerMode').value = !$('#answerMode option[value="ask"]')?.disabled ? 'ask' : 'search';
+    if (!restore) { $('#questionInput').value = ''; hooks.navigate('ask'); }
+    renderQuestionView(); hooks.changed();
+    if (isVisitor() && !$('#questionInput').value && !$('#askView').hidden) $('#chatTranscript').lastElementChild?.scrollIntoView({block:'start'});
   } catch (error) { if (sequence === questionSequence) toast(error.message); }
+  finally {
+    if (sequence === questionSequence) { openingConversation = false; hooks.changed(); }
+  }
 }
-async function refreshConversations(restore = false) {
-  const sequence = questionSequence;
+async function refreshConversations() {
   try {
     const result = await api('/conversations');
     conversationList = result.conversations;
     $('#historyPanel').innerHTML = '<div class="history-heading"><h2>本地对话</h2></div>' + (conversationList.length
       ? conversationList.map(item => `<div class="history-row"><button data-conversation="${esc(item.id)}" title="${esc(item.title)}">${esc(item.title)}</button><small>${item.turn_count} 轮</small></div>`).join('')
       : '<p class="history-empty">生成回答后会保存在本机。</p>');
-    // 列表刷新只更新侧栏；自动恢复当前会话还须确认期间没有新提交、切换或正在进行的问答。
-    if (restore && sequence === questionSequence && !asking && !conversation && conversationList.some(item => item.id === storedConversation())) await openConversation(storedConversation());
   } catch (error) { $('#historyPanel').innerHTML = '<p class="history-empty">本地对话暂时不可用；不会自动重试。</p>'; }
 }
 export async function runQuestion() {
-  if (!hooks.can('queryInputs')) return;
+  if (openingConversation || !hooks.can('queryInputs')) return;
+  if (isVisitor() && resumeId) { toast('上次对话尚未恢复，请重试恢复，或重新选择资料。'); return; }
   const question = $('#questionInput').value.trim();
   if (!question) { toast('请先描述问题。'); $('#questionInput').focus(); return; }
-  const mode = $('#answerMode').value, scope = $('#askScope').value, retrievalMode = $('#retrievalMode').value;
-  const selected = scopeRecords.find(doc => doc.document_id === scope);
-  if (mode !== 'compare' && scope !== 'all' && (!scope || hooks.isUnavailable(scope) || selected?.queryable === false || $('#askScope').selectedOptions[0]?.disabled)) {
-    toast('所选文档不可检索，请显式选择其他已就绪文档或全部范围。'); return;
+  const visitor = isVisitor();
+  const mode = visitor ? hooks.visitorMode() : $('#answerMode').value;
+  const settings = submissionSettings();
+  const {document_ids:documentIds, retrieval_mode:retrievalMode, generation_strategy:strategy} = settings;
+  const scope = documentIds?.[0] ?? 'all';
+  const anchor = questionAnchor;
+  if (anchor && (!visitor || mode !== 'ask' || strategy !== 'fixed' || !anchorCitation(anchor))) {
+    toast('当前无法就所选原文追问。请重新选取，或取消选取后再发送。'); return;
   }
-  if (retrievalMode !== 'lexical' && hooks.retrieval()?.vector.state !== 'ready') { toast('所选检索方式尚未就绪，请刷新状态或准备索引。'); return; }
-  const strategy = $('#generationStrategy')?.value || 'fixed';
+  if (mode !== 'compare' && documentIds?.some(id => !id || hooks.isUnavailable(id) || (visitor && hooks.visitorScopeUnavailable?.(id)) ||
+      scopeRecords.some(doc => doc.document_id === id && !doc.queryable) || (!visitor && $('#askScope').selectedOptions[0]?.disabled))) {
+    toast(visitor ? '这次对话使用的资料已不可用，请点「选择资料」重新选取。' : '所选文档不可检索，请显式选择其他已就绪文档或全部范围。'); return;
+  }
+  if (retrievalMode !== 'lexical' && hooks.retrieval()?.vector.state !== 'ready') {
+    toast(visitor ? '这次对话使用的资料暂时无法检索，请稍后再试或新建对话。' : '所选检索方式尚未就绪，请刷新状态或准备索引。'); return;
+  }
   // 固定提交时的问题、范围和模式；等待期间输入可变，回包不能用当下表单重新解释这次请求。
-  const submission = {question, scope, mode, retrievalMode, strategy,
-    scopeLabel: $('#askScope').selectedOptions[0]?.textContent || (scope === 'all' ? '全部可检索文档' : scope)};
+  const scopeLabel = visitor ? documentIds?.join('、') : $('#askScope').selectedOptions[0]?.textContent;
+  const submission = {question, scope, mode, retrievalMode, strategy, scopeLabel:scopeLabel || (scope === 'all' ? '全部可检索文档' : scope)};
+  if (anchor) {
+    // 预览只用于选取确认，服务端按实际页重新取原文。
+    submission.sourceAnchor = anchor.match
+      ? {document_id:anchor.document_id, page_number:anchor.page_number, start_offset:anchor.start_offset, match:anchor.match}
+      : {turn_id:anchor.turn_id, citation_id:anchor.citation_id};
+  }
   if (mode === 'compare') {
     submission.documentIds = [$('#compareA').value, $('#compareB').value];
     submission.labels = [$('#compareA').selectedOptions[0]?.textContent || 'PDF A', $('#compareB').selectedOptions[0]?.textContent || 'PDF B'];
@@ -281,12 +449,16 @@ export async function runQuestion() {
   asking = true; hooks.changed(); $('#askForm').setAttribute('aria-busy','true');
   showPanel({kind:'waiting', submission});
   try {
-    const payload = {question, document_ids: scope === 'all' ? null : [scope], retrieval_mode:retrievalMode};
+    const payload = {question, document_ids:documentIds, retrieval_mode:retrievalMode};
     if (mode === 'compare') payload.document_ids = submission.documentIds;
     if (mode === 'ask' && strategy !== 'fixed') payload.generation_strategy = strategy;
     if (mode === 'ask' && chatEnabled()) {
-      payload.conversation_id = await ensureConversation(submission, sequence);
+      payload.conversation_id = await ensureConversation(settings, sequence);
       if (!payload.conversation_id || sequence !== questionSequence) return;
+      if (anchor) {
+        if (!anchorCitation(anchor)) throw new Error('所选原文已不可用，请重新选取或取消。');
+        payload.source_anchor = submission.sourceAnchor;
+      }
       showPanel({kind:'waiting', submission});
     }
     const options = jsonPost(payload);
@@ -295,11 +467,15 @@ export async function runQuestion() {
     if (sequence !== questionSequence) return;
     if (mode === 'ask' && payload.conversation_id) {
       if (conversation?.id !== payload.conversation_id) return;
-      // /ask returns only after committing this turn. Show that confirmed result
-      // now; GET merely replaces its temporary display ID with canonical history.
-      conversation.turns.push({id:`local-${sequence}`, question, status:'completed', result});
+      // /ask 已保存本轮，但完整来源要从会话详情读取。未调用模型时才可确定没有模型证据。
+      const sources = result.generation?.status === 'not_called' ? [] : null;
+      conversation.turns.push({id:`local-${sequence}`, question, status:'completed', result, sources, source_anchor:submission.sourceAnchor});
+      // 要求补充信息时沿用这段原文，下一条仍须由访客自己发送。
+      if (questionAnchor === anchor && result.outcome !== 'needs_clarification') questionAnchor = null;
       questionPanel = null;
       renderQuestionView();
+      if (isVisitor() && !$('#askView').hidden && !document.querySelector('dialog[open]') && $('#questionInput').value.trim() === submission.question)
+        $('#chatTranscript').lastElementChild?.scrollIntoView({block:'start'});
       activeSubmission = null; // Only history refresh remains; stopping must keep the answer.
       // 只清空仍与本次提交一致的输入，保留用户在等待期间写好的下一条问题。
       if ($('#questionInput').value.trim() === submission.question) $('#questionInput').value = '';
@@ -321,8 +497,15 @@ export async function runQuestion() {
     if (sequence !== questionSequence) return;
     if (['MODEL_CONFIG_CHANGED','MODEL_SESSION_EXPIRED','MODEL_SESSION_MISSING'].includes(error.code)) await hooks.refreshModel();
     if (sequence !== questionSequence) return;
-    if (mode !== 'compare' && scope !== 'all' && (error.status === 410 || error.code === 'DOCUMENT_NOT_FOUND')) {
+    if (mode !== 'compare' && documentIds?.length === 1 && (error.status === 410 || error.code === 'DOCUMENT_NOT_FOUND')) {
       hooks.invalidateDocument(scope); updateScope(); toast('范围文档已删除或不存在，请显式选择新范围；不会自动重问。');
+    }
+    if (anchor && error.code === 'SOURCE_ANCHOR_UNAVAILABLE') {
+      // 当前详情已过期。撤下这枚引文的追问入口，重新读取历史后再按服务端记录判断。
+      const cited = anchorCitation(anchor);
+      if (anchor.match) anchor.unavailableForFollowup = true;
+      else if (cited) cited.unavailableForFollowup = true;
+      renderQuestionView();
     }
     showPanel({kind:'error', error, submission});
     await hooks.refreshRetrieval();
@@ -342,7 +525,8 @@ export function newQuestion() {
   const wasGenerating = asking && activeSubmission !== null;
   stopQuestion();
   questionSequence++;
-  conversation = null; rememberConversation(null);
+  openingConversation = false; resumeId = null; questionAnchor = null; visitorDocument = null; rememberDraftDocument(null);
+  conversation = null; rememberConversation(null); renderQuestionComposer();
   questionPanel = null;
   if (chatEnabled()) renderConversation();
   lastResultIds.clear();
@@ -372,6 +556,8 @@ export function stopQuestion() {
 }
 export function initQuestions(callbacks) {
   hooks = callbacks;
+  // 查原文不会创建会话。标签页仅保留所选资料的 ID，恢复后仍由访客主动发送。
+  try { draftDocumentId = sessionStorage.getItem(draftScopeKey) || null; } catch {}
   $('#askForm').addEventListener('submit', event => { event.preventDefault(); runQuestion(); });
   $('#questionInput').addEventListener('keydown', event => { if (event.key==='Enter' && (event.ctrlKey || event.metaKey)) { event.preventDefault(); runQuestion(); } });
   $('#stopQuestion').addEventListener('click', stopQuestion);
@@ -385,14 +571,35 @@ export function initQuestions(callbacks) {
         await refreshConversations();
       } catch (error) { toast(error.message); }
     });
-    refreshConversations(true);
+    refreshConversations();
+    // 侧栏和会话详情分别读取。旧会话范围未知时，不能把下一次发送解释为新建的全库提问。
+    resumeId = draftDocumentId ? null : storedConversation();
+    if (resumeId) openConversation(resumeId, true);
   }
   document.addEventListener('click', event => {
     const button = event.target.closest('button');
     if (!button || button.disabled) return;
+    if (button.hasAttribute('data-find-in-manual') && isVisitor()) hooks.openManualFind?.(button.dataset.findInManual, button.dataset.findTerm);
+    if (button.hasAttribute('data-anchor-citation')) {
+      if (!isVisitor() || hooks.visitorMode() !== 'ask' || conversation?.settings.generation_strategy !== 'fixed' || openingConversation || asking) return;
+      const [turnId, citationId] = button.dataset.anchorCitation.split(':');
+      const anchor = {turn_id:turnId, citation_id:Number(citationId)};
+      if (!anchorCitation(anchor)) { toast('这段原文已不可用，请重新选择。'); return; }
+      questionAnchor = anchor; renderQuestionComposer(); $('#questionInput').focus();
+    }
+    if (button.id === 'retryVisitorConversation' && isVisitor() && resumeId && !openingConversation) {
+      openConversation(resumeId, true);
+    }
+    if (button.id === 'openQuestionAnchor') {
+      const citation = draftCitation();
+      if (citation) hooks.openCitation(citation, button, questionAnchor);
+    }
+    if (button.id === 'clearQuestionAnchor') {
+      questionAnchor = null; renderQuestionComposer(); $('#questionInput').focus();
+    }
     if (button.hasAttribute('data-citation-id')) {
       const citation = currentCitations.get(button.dataset.citationId);
-      if (citation && !hooks.isUnavailable(citation.document_id)) hooks.openCitation(citation);
+      if (citation && !hooks.isUnavailable(citation.document_id)) hooks.openCitation(citation, button);
     }
     if (button.hasAttribute('data-conversation')) openConversation(button.dataset.conversation);
     if (button.hasAttribute('data-history')) {

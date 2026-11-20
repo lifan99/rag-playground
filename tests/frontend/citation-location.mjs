@@ -88,9 +88,9 @@ const metadata=(id=DOC)=>({document_id:id,status:'parsed',queryable:true,metadat
 const citation=(quote,id=1,page=1,documentId=DOC)=>({citation_id:id,quote,page_number:page,document_id:documentId,
   document_title:'Synthetic',document_version:'v1',section:null,source_url:null});
 const result=(citations,outcome='evidence_found')=>({outcome,answer:'Check the physical page [1].',citations});
-function pages(text){fetchHandler=async path=>path.includes('/pages/')?response({text}):response(metadata());}
-async function setupDocuments(){reset();const documents=await fresh('documents');
-  documents.initDocuments({changed(){},listChanged(){},unavailable(){},can:()=>true});return documents;}
+function pages(text){fetchHandler=async path=>path.includes('/pages/')?response({text,document:metadata()}):response(metadata());}
+async function setupDocuments(extra={}){reset();const documents=await fresh('documents');
+  documents.initDocuments({changed(){},listChanged(){},unavailable(){},can:()=>true,...extra});return documents;}
 async function setupQuestions(){reset();const questions=await fresh('questions'), opened=[],unavailable=new Set();
   questions.initQuestions({changed(){},can:()=>!questions.state().asking,navigate(){},retrieval:()=>({vector:{state:'ready'}}),
     modelRevision:()=> 'none',isUnavailable:id=>unavailable.has(id),invalidateDocument(){},
@@ -111,10 +111,48 @@ await check('exact matching includes overlapping duplicates and preserves whites
   assert.equal(found.status,'unique');assert.equal(text.slice(found.start,found.end),'🧪 exact');
 });
 
+await check('same-page word matches navigate both ways and keep the exact stored character offset',async()=>{
+  const {createPageMatchCursor}=await fresh('citation-location');
+  const page='🧰 READY: label. Calibration: rEaDy stays blue. Final: ready.';
+  const cursor=createPageMatchCursor(page,2,'READY');
+  assert.equal(cursor.current.total,3);assert.equal(cursor.current.ordinal,1);
+  assert.equal(cursor.move(-1),false);
+  assert.ok(cursor.move(1));
+  const selected=cursor.current;
+  assert.equal(selected.quote,'rEaDy');
+  assert.equal(selected.start_offset,[...page.slice(0,page.indexOf('rEaDy'))].length);
+  const restored=createPageMatchCursor(page,selected.start_offset,selected.quote);
+  assert.equal(restored.current.ordinal,2);assert.ok(restored.move(1));
+  assert.equal(restored.current.ordinal,3);assert.equal(restored.move(1),false);
+  assert.ok(restored.move(-1));assert.deepEqual(restored.current,selected);
+  assert.equal(createPageMatchCursor(page,0,'READY'),null);
+  assert.equal(createPageMatchCursor('Été / été',0,'Été').current.total,1);
+  assert.equal(createPageMatchCursor('aaaa',1,'aa').current.ordinal,2);
+  const longPage='🧰'.repeat(77)+'READY'+'🔧'.repeat(66);
+  assert.equal(createPageMatchCursor(longPage,77,'READY').preview,'🧰'.repeat(48)+'READY'+'🔧'.repeat(48));
+});
+
+await check('closing a page hands back the selected occurrence while a fresh open uses the original hit',async()=>{
+  const closed=[];
+  const documents=await setupDocuments({articleClosed:anchor=>closed.push(anchor)});
+  const text='🧰 READY red. Calibration: rEaDy blue.';
+  const first={...citation('READY',1,3),start_offset:2};
+  const second={document_id:DOC,page_number:3,start_offset:[...text.slice(0,text.indexOf('rEaDy'))].length,match:'rEaDy'};
+  pages(text);await documents.openArticle(DOC,3,first);
+  element('#nextPageMatch').onclick();
+  assert.deepEqual(documents.currentPageSelection().anchor,second);
+  element('#articleDialog').close();
+  assert.deepEqual(closed,[second]);assert.equal(documents.currentPageSelection(),null);
+  assert.deepEqual(calls.map(call=>call.path),[`/documents/${DOC}/pages/3`]);
+  await documents.openArticle(DOC,3,first);
+  assert.equal(documents.currentPageSelection().anchor.start_offset,2);
+});
+
 await check('unique long-page tail highlights only safe literal text and requests centered scroll and focus',async()=>{
   const documents=await setupDocuments();const quote='🧪 <img src=x onerror="boom"> & exact 尾段';
   const text='<script>prefix</script>\n'+'ordinary line 😀\n'.repeat(900)+quote+'\n<svg onload="boom">suffix</svg>';
   pages(text);await documents.openArticle(DOC,3,citation(quote,7,3));
+  assert.deepEqual(calls.map(call=>call.path), [`/documents/${DOC}/pages/3`]);
   const highlight=mark();assert.ok(highlight);assert.equal(highlight.textContent,quote);
   assert.equal(highlight.getAttribute('tabindex'),'-1');assert.equal(pageText(),text);
   assert.equal((element('#articleContent').innerHTML.match(/<mark\b/g)||[]).length,1);
@@ -151,28 +189,38 @@ await check('ordinary document open and rendered page controls clear citation po
 
 await check('same-page newer citation wins when an earlier page response arrives later',async()=>{
   const documents=await setupDocuments(),old=deferred();let pageCalls=0;
-  fetchHandler=path=>Promise.resolve(path.includes('/pages/')?(++pageCalls===1?old.promise:response({text:'FIRST then SECOND'})):response(metadata()));
+  fetchHandler=path=>Promise.resolve(path.includes('/pages/')?(++pageCalls===1?old.promise:response({document:metadata(),text:'FIRST then SECOND'})):response(metadata()));
   const first=documents.openArticle(DOC,1,citation('FIRST',1));await settle();
   await documents.openArticle(DOC,1,citation('SECOND',2));assert.equal(mark().textContent,'SECOND');
-  old.resolve(response({text:'FIRST then SECOND'}));await first;
+  old.resolve(response({document:metadata(),text:'FIRST then SECOND'}));await first;
   assert.equal(mark().textContent,'SECOND');assert.equal(scrolls.length,1);
 });
 
-await check('late old metadata or deletion errors cannot reopen or invalidate the newer article',async()=>{
-  const documents=await setupDocuments(),oldMetadata=deferred();let reads=0;
-  fetchHandler=path=>path.includes('/pages/')?Promise.resolve(response({text:'new quote'})):
-    ++reads===1?oldMetadata.promise:Promise.resolve(response(metadata()));
+await check('late old deletion error cannot invalidate the newer loaded page',async()=>{
+  const documents=await setupDocuments(),oldPage=deferred();
+  fetchHandler=path=>path.endsWith('/pages/1')?oldPage.promise:Promise.resolve(response({document:metadata(),text:'new quote'}));
   const old=documents.openArticle(DOC,1,citation('old quote'));await documents.openArticle(DOC,2,citation('new quote',2,2));
-  oldMetadata.resolve(response({error:{code:'DOCUMENT_DELETED',message:'old deletion'}},410));await old;
+  oldPage.resolve(response({error:{code:'DOCUMENT_DELETED',message:'old deletion'}},410));await old;
   assert.equal(documents.isUnavailable(DOC),false);assert.equal(mark().textContent,'new quote');
-  assert.deepEqual(calls.filter(call=>call.path.includes('/pages/')).map(call=>call.path),[`/documents/${DOC}/pages/2`]);
+  assert.deepEqual(calls.map(call=>call.path),[`/documents/${DOC}/pages/1`,`/documents/${DOC}/pages/2`]);
+});
+
+await check('an unparsed manual can still show its recorded reason and be reuploaded',async()=>{
+  const documents=await setupDocuments();
+  fetchHandler=async path=>path.includes('/pages/')
+    ? response({error:{code:'DOCUMENT_NOT_PARSED',message:'尚未解析'}},409)
+    : response({...metadata(),status:'failed',error:{message:'无法提取文字'}});
+  await documents.openArticle(DOC,1);
+  assert.match(element('#articleContent').innerHTML,/无法提取文字/);
+  assert.match(element('#articleContent').innerHTML,/data-upload/);
+  assert.deepEqual(calls.map(call=>call.path),[`/documents/${DOC}/pages/1`,`/documents/${DOC}`]);
 });
 
 await check('closing a pending reader revokes its response and scroll ownership',async()=>{
   const documents=await setupDocuments(),late=deferred();
   fetchHandler=path=>path.includes('/pages/')?late.promise:Promise.resolve(response(metadata()));
   const opening=documents.openArticle(DOC,1,citation('quote'));await settle();
-  element('#articleDialog').close();late.resolve(response({text:'quote'}));await opening;
+  element('#articleDialog').close();late.resolve(response({document:metadata(),text:'quote'}));await opening;
   assert.equal(element('#articleDialog').open,false);assert.equal(mark(),null);assert.equal(scrolls.length,0);
 });
 
@@ -180,14 +228,14 @@ await check('deletion invalidates a pending reader and prevents another request 
   const documents=await setupDocuments(),late=deferred();
   fetchHandler=path=>path.includes('/pages/')?late.promise:Promise.resolve(response(metadata()));
   const opening=documents.openArticle(DOC,1,citation('quote'));await settle();documents.invalidateDocument(DOC);
-  late.resolve(response({text:'quote'}));await opening;
+  late.resolve(response({document:metadata(),text:'quote'}));await opening;
   assert.equal(mark(),null);assert.equal(scrolls.length,0);assert.match(element('#articleContent').innerHTML,/原文不可用/);
   const count=calls.length;await documents.openArticle(DOC,1,citation('quote'));assert.equal(calls.length,count);
 });
 
 await check('manual article reload preserves exact citation context and close clears the saved retry',async()=>{
   const documents=await setupDocuments();let pageCalls=0;
-  fetchHandler=async path=>path.includes('/pages/')?(++pageCalls===1?response({error:{message:'synthetic read failure'}},500):response({text:'prefix quote suffix'})):response(metadata());
+  fetchHandler=async path=>path.includes('/pages/')?(++pageCalls===1?response({error:{message:'synthetic read failure'}},500):response({document:metadata(),text:'prefix quote suffix'})):response(metadata());
   await documents.openArticle(DOC,3,citation('quote',8,3));
   const retry=buttons(element('#articleContent').innerHTML).find(button=>button.hasAttribute('data-retry-article'));
   assert.ok(retry);assert.equal(retry.hasAttribute('data-doc'),false);assert.equal(mark(),null);
@@ -237,7 +285,7 @@ await check('actual app connects rendered citation clicks to physical-page reade
     if(path==='/retrieval/status')return response({model:{state:'ready'},vector:{state:'ready'}});
     if(path==='/model-session')return response({config_revision:null,state:'unconfigured'});
     if(path==='/search')return response(result([item]));
-    if(path.includes('/pages/'))return response({text:'before app exact quote after'});
+    if(path.includes('/pages/'))return response({document:metadata(),text:'before app exact quote after'});
     if(path===`/documents/${DOC}`)return response(metadata());
     throw new Error('Unexpected app controlled path: '+path);
   };

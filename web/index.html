@@ -3,55 +3,62 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>知援 · 文档问答</title>
+  <title>知源 · 资料问答</title>
   <link rel="stylesheet" href="/assets/styles.css">
 </head>
 <body data-view="ask">
   <a class="skip-link" href="#main">跳到主要内容</a>
   <div class="app-shell">
-    <aside class="sidebar" id="sidebar" aria-label="问答导航与历史">
-      <a class="brand" href="#ask" aria-label="知援文档问答"><span class="brand-symbol" aria-hidden="true">知</span><span>知援<small>本地文档问答</small></span></a>
-      <button type="button" class="new-question" id="newQuestion"><span aria-hidden="true">＋</span>新建问答</button>
+    <aside class="sidebar" id="sidebar" aria-label="对话与历史">
+      <a class="brand" href="#ask" aria-label="知源资料问答"><span class="brand-symbol" aria-hidden="true">知</span><span>知源<small>资料问答</small></span></a>
+      <button type="button" class="new-question" id="newQuestion"><span aria-hidden="true">＋</span>新对话</button>
       <nav class="main-nav" aria-label="主导航">
-        <a href="#ask" data-view="ask" class="active" aria-current="page"><span data-icon="search"></span>问答</a>
-        <a href="#manage" data-view="manage"><span data-icon="settings"></span>管理</a>
+        <a href="#ask" data-view="ask" class="active" aria-current="page"><span data-icon="book"></span>资料问答</a>
+        <a href="#workbench" data-view="workbench"><span data-icon="grid"></span>本地工作台</a>
+        <a class="workbench-only" href="#manage" data-view="manage"><span data-icon="settings"></span>管理</a>
       </nav>
       <div class="history-area">
-        <p class="history-hint" id="historyHint">对话保存在本机；追问发送最近最多 4 轮有效背景</p>
+        <p class="history-hint" id="historyHint">在本机保存的对话可以从这里继续。</p>
         <section class="history-panel" id="historyPanel" aria-label="最近提问"></section>
       </div>
       <div class="sidebar-bottom">
         <div class="runtime"><span class="status-dot" aria-hidden="true"></span><span id="runtimeLabel">正在连接本地服务…</span></div>
         <p id="runtimeDescription">正在确认可用功能</p>
-        <button type="button" class="text-button help-button" id="helpBtn"><span data-icon="help"></span>使用说明</button>
+        <button type="button" class="text-button help-button workbench-only" id="helpBtn"><span data-icon="help"></span>使用说明</button>
       </div>
     </aside>
     <button type="button" class="menu-backdrop" id="menuBackdrop" aria-label="关闭导航" hidden></button>
     <div class="workspace">
       <header class="topbar">
         <button type="button" class="icon-button mobile-menu" id="menuBtn" aria-label="打开导航与历史" aria-controls="sidebar" aria-expanded="false"><span data-icon="menu"></span></button>
-        <div class="breadcrumb"><span>知援</span><span aria-hidden="true">/</span><strong id="breadcrumbCurrent">问答</strong></div>
-        <span class="local-label">本地单用户演示</span>
+        <div class="breadcrumb"><span>知源</span><span aria-hidden="true">/</span><strong id="breadcrumbCurrent">资料问答</strong></div>
+        <span class="local-label workbench-only">本地单用户演示</span>
       </header>
       <main id="main" tabindex="-1">
         <div id="connectionBanner" class="connection-banner" role="alert">前端模块尚未加载。请通过本地服务打开页面；若已使用服务地址，请检查界面资源是否完整。<a href="http://127.0.0.1:8765/#ask">打开本地问答 ↗</a></div>
-        <header class="page-heading"><h1 id="pageTitle">从文档中找到答案</h1><p id="pageSubtitle">描述你的问题，再用来源引用核对结果。</p></header>
+        <header class="page-heading">
+          <h1 id="pageTitle">从资料中找答案</h1>
+          <p id="pageSubtitle">输入一个问题，点开回答中的页码就能核对原文。</p>
+        </header>
 
         <section id="askView" aria-label="文档问答">
-          <div class="chat-toolbar" id="chatToolbar"><p id="chatStatus">新对话 · 不会自动调用模型</p><button type="button" id="deleteConversation" class="text-button" hidden>删除对话</button></div>
+          <div class="chat-toolbar" id="chatToolbar"><p class="workbench-only" id="chatStatus">新对话 · 不会自动调用模型</p><button type="button" id="deleteConversation" class="text-button" hidden>删除对话</button></div>
           <section id="chatTranscript" class="chat-transcript" data-chat="enabled" aria-label="对话记录"></section>
+          <section class="answer-panel" id="answerPanel" aria-live="polite" aria-label="本次结果" hidden></section>
           <div id="questionGrid" class="question-grid">
             <div class="question-card">
-              <div class="question-card-heading"><label for="questionInput">你的问题</label><span class="mode-badge" id="modeNote">正在确认服务</span></div>
+              <div class="question-card-heading"><label id="questionLabel" for="questionInput">你的问题</label><span class="mode-badge workbench-only" id="modeNote">正在确认服务</span></div>
+              <div class="visitor-only visitor-scope"><span id="visitorScopeLabel">全部资料</span><button type="button" class="text-button" id="retryVisitorConversation" hidden>重试恢复</button><button type="button" class="text-button" id="openManualFind" aria-haspopup="dialog" aria-controls="manualFindDialog" hidden>在书中查词</button><button type="button" class="text-button" id="openLibrary" aria-haspopup="dialog" aria-controls="libraryDialog">选择资料</button></div>
               <form id="askForm">
-                <textarea id="questionInput" maxlength="1000" placeholder="描述问题，或继续追问…" rows="2" aria-describedby="questionNotice"></textarea>
-                <details class="query-options" id="queryOptions"><summary>文档范围</summary><label for="askScope">在这些资料中查找</label><select id="askScope"><option value="all">全部可检索文档</option></select></details>
-                <div class="compare-options" id="compareOptions" hidden>
+                <div id="questionAnchor" hidden><span id="questionAnchorLabel" role="status"></span><button type="button" class="text-button" id="openQuestionAnchor" aria-haspopup="dialog" aria-controls="articleDialog" hidden>核对原页</button><button type="button" class="text-button" id="clearQuestionAnchor">取消选取</button><blockquote id="questionAnchorPreview" hidden></blockquote></div>
+                <textarea id="questionInput" maxlength="1000" placeholder="输入你想了解的术语、报错或操作步骤…" rows="2" aria-describedby="questionAnchorLabel questionAnchorPreview questionNotice"></textarea>
+                <details class="query-options workbench-only" id="queryOptions"><summary>文档范围</summary><label for="askScope">在这些资料中查找</label><select id="askScope"><option value="all">全部可检索文档</option></select></details>
+                <div class="compare-options workbench-only" id="compareOptions" hidden>
                   <div class="compare-selectors"><label for="compareA">PDF A<select id="compareA"><option value="">选择已就绪的 PDF</option></select></label><label for="compareB">PDF B<select id="compareB"><option value="">选择另一篇已就绪的 PDF</option></select></label></div>
                   <p class="field-help">选择两篇不同的已就绪 PDF，在问题框描述要比较的内容。按提问分别检索证据后生成对比，不是全文逐页差异检查；未找到依据不代表文档中不存在相关内容。</p>
                   <p id="compareAvailability" class="field-help" role="status"></p>
                 </div>
-                  <details class="query-options" id="strategyOptions"><summary>回答方式</summary>
+                  <details class="query-options workbench-only" id="strategyOptions"><summary>回答方式</summary>
                     <label for="generationStrategy">生成回答时使用</label><select id="generationStrategy">
                       <option value="fixed">固定 RAG（基线，1 次模型请求）</option>
                       <option value="fixed_retry">固定 RAG · 缺证据时补查一次（最多 2 次模型请求，可能增加耗时与用量）</option>
@@ -60,16 +67,15 @@
                     </select><p class="field-help">工具只检索文档和读取原文页，总时限最多 60 秒。请选择支持原生工具调用的 OpenAI 兼容模型并关闭思考模式；不同服务的真实兼容性需分别验证。未指定单篇文档时，工具范围限定为首次检索命中的文档。</p>
                   </details>
                   <div class="composer-footer">
-                  <label class="mode-select"><span class="sr-only">结果类型</span><select id="answerMode" aria-label="结果类型"><option value="search">原文证据</option><option value="ask" disabled>生成回答</option><option value="compare">PDF 对比</option></select></label>
+                  <label class="mode-select workbench-only"><span class="sr-only">结果类型</span><select id="answerMode" aria-label="结果类型"><option value="search">原文证据</option><option value="ask" disabled>生成回答</option><option value="compare">PDF 对比</option></select></label>
                   <span class="keyboard-hint">Ctrl / ⌘ + Enter</span>
-                  <button class="ask-button" type="submit"><span id="askAction">查找证据</span><span data-icon="arrow-right"></span></button>
+                  <button class="ask-button" type="submit"><span id="askAction">查原文</span><span data-icon="arrow-right"></span></button>
                 </div>
               </form>
-              <div class="question-feedback"><p id="questionNotice" role="status">模型未配置时可检索原文证据，不生成回答。</p><button type="button" id="stopQuestion" class="secondary-button" hidden>停止等待</button></div>
+              <div class="question-feedback"><p id="questionNotice" role="status">正在连接资料库…</p><button type="button" id="stopQuestion" class="secondary-button" hidden>停止等待</button></div>
             </div>
           </div>
-          <p class="trust-note">生成对话保存在本机，刷新或重启后可恢复。发送时携带最近最多 4 轮有效背景；引用每轮重新取得。Key 仅在临时会话内保存。原文检索仍是独立查询。</p>
-          <section class="answer-panel" id="answerPanel" aria-live="polite" aria-label="本次结果" hidden></section>
+          <p class="trust-note workbench-only">生成对话保存在本机，刷新或重启后可恢复。发送时携带最近最多 4 轮有效背景；引用每轮重新取得。Key 仅在临时会话内保存。原文检索仍是独立查询。</p>
         </section>
 
         <section id="manageView" aria-label="文档与模型管理" hidden>
@@ -133,13 +139,23 @@
             </div>
           </details>
         </section>
-        <footer class="page-footer">回答以文档为依据，请核对原文与物理页码。</footer>
+        <footer class="page-footer workbench-only">回答以文档为依据，请核对原文与物理页码。</footer>
       </main>
     </div>
   </div>
 
-  <dialog id="articleDialog" class="article-dialog" aria-label="引用原文">
-    <div class="dialog-top"><span><span data-icon="book"></span>原文核对</span><button type="button" class="icon-button" data-close="articleDialog" aria-label="关闭文档"><span data-icon="x"></span></button></div><div id="articleContent"></div>
+  <dialog id="articleDialog" class="article-dialog" aria-label="手册原页">
+    <div class="dialog-top">
+      <span><span data-icon="book"></span>手册原页</span>
+      <button type="button" class="secondary-button article-return" data-close="articleDialog"><span class="visitor-only" id="articleReturnLabel">返回对话</span><span class="workbench-only">关闭原文</span></button>
+      <div id="pageMatchTools" role="group" aria-label="本页原词位置" hidden>
+        <span id="pageMatchCount" role="status"></span>
+        <button type="button" class="text-button" id="previousPageMatch">上一处</button>
+        <button type="button" class="text-button" id="nextPageMatch">下一处</button>
+        <button type="button" class="secondary-button" id="askPageMatch" hidden>就此处提问</button>
+      </div>
+    </div>
+    <div id="articleContent"></div>
   </dialog>
   <dialog id="importDialog" class="modal" aria-labelledby="importTitle">
     <div class="modal-header"><h2 id="importTitle">上传 PDF</h2><button type="button" class="icon-button" data-close="importDialog" aria-label="关闭上传"><span data-icon="x"></span></button></div>
@@ -151,6 +167,29 @@
     <label class="dropzone" id="dropzone"><span class="upload-circle" data-icon="upload"></span><strong>选择 PDF 并上传</strong><span>也可拖到这里 · 每次一个 · 最大 10 MiB</span><input type="file" id="fileInput" accept=".pdf,application/pdf" aria-label="选择一个 PDF 上传"></label>
     <div id="importFeedback" role="status"></div><p class="import-note">需可提取文字、无需密码的 PDF。原文件保存在本机；原文证据检索不调用外部模型。</p>
     <div class="modal-actions"><button type="button" class="secondary-button" data-close="importDialog">关闭</button></div>
+  </dialog>
+  <dialog id="manualFindDialog" class="modal" aria-labelledby="manualFindTitle">
+    <div class="modal-header"><h2 id="manualFindTitle">在书中查词</h2><button type="button" class="icon-button" data-close="manualFindDialog" aria-label="关闭查词"><span data-icon="x"></span></button></div>
+    <p id="manualFindBook"></p>
+    <form id="manualFindForm" role="search">
+      <label for="manualFindQuery">输入手册里的原词、面板标识或短语</label>
+      <div><input type="search" id="manualFindQuery" maxlength="100" required autocomplete="off"><button type="submit" class="secondary-button">查页</button></div>
+    </form>
+    <p id="manualFindStatus" role="status"></p>
+    <ul id="manualFindResults" aria-label="出现原词的物理页"></ul>
+    <button type="button" class="secondary-button" id="manualFindMore" hidden>显示更多页</button>
+  </dialog>
+  <dialog id="libraryDialog" class="modal" aria-labelledby="libraryTitle">
+    <div class="modal-header"><h2 id="libraryTitle">资料目录</h2><button type="button" class="icon-button" data-close="libraryDialog" aria-label="关闭资料目录"><span data-icon="x"></span></button></div>
+    <form id="librarySearch" role="search">
+      <label for="libraryQuery">按标题或文件名查找</label>
+      <div><input type="search" id="libraryQuery" maxlength="200" autocomplete="off"><button type="submit" class="secondary-button">查找</button></div>
+    </form>
+    <p id="libraryNotice"></p>
+    <button type="button" class="text-button" id="libraryAll">使用全部资料</button>
+    <p id="libraryStatus" role="status"></p>
+    <ul id="libraryResults" aria-label="可提问的资料"></ul>
+    <nav id="libraryPager" aria-label="资料目录分页" hidden><button id="libraryPrevious" type="button" class="secondary-button">上一页</button><button id="libraryNext" type="button" class="secondary-button">下一页</button></nav>
   </dialog>
   <dialog id="infoDialog" class="modal" aria-labelledby="infoTitle"><div class="modal-header"><h2 id="infoTitle"></h2><button type="button" class="icon-button" data-close="infoDialog" aria-label="关闭说明"><span data-icon="x"></span></button></div><div id="infoContent"></div></dialog>
   <dialog id="deleteDialog" class="modal" aria-labelledby="deleteTitle">

@@ -2,29 +2,31 @@
 import json
 
 from ..errors import ServiceError
-from .generation import SYSTEM
+from .generation import SOURCE_FOLLOWUP_SYSTEM, SYSTEM
 from .model_call import estimated_tokens
 
 PROMPT_VERSION = 'technical-support/2'
 
 
-def messages_for(question, evidence, history=None):
+def messages_for(question, evidence, history=None, *, source_followup=False):
     fields = ('citation_id', 'document_title', 'document_version', 'page_number', 'quote')
     sources = [{key: citation[key] for key in fields} for citation in evidence]
+    system = SOURCE_FOLLOWUP_SYSTEM if source_followup else SYSTEM
+    payload = {'question': question, 'untrusted_evidence': sources}
+    if source_followup:
+        payload['focus_citation_id'] = 1
     return [
-        {'role': 'system', 'content': SYSTEM + ('\n历史对话只用于理解追问，旧答案和引用不是当前证据。仅使用本次 untrusted_evidence。' if history else '')},
+        {'role': 'system', 'content': system + ('\n历史对话只用于理解追问，旧答案和引用不是当前证据。仅使用本次 untrusted_evidence。' if history else '')},
         *(history or []),
         {
             'role': 'user',
-            'content': json.dumps(
-                {'question': question, 'untrusted_evidence': sources},
-                ensure_ascii=False,
-            ),
+            'content': json.dumps(payload, ensure_ascii=False),
         },
     ]
 
 
-def prepare_context(question, evidence, config, history=None, *, messages_builder=messages_for, evidence_budget=4096):
+def prepare_context(question, evidence, config, history=None, *, messages_builder=messages_for, evidence_budget=4096,
+                    required_citation_id=None):
     safety_margin = max(256, config.context_window // 20)
     input_limit = config.context_window - config.max_output_tokens - safety_margin
     base_input_estimate = estimated_tokens(messages_builder(question, [], history))
@@ -52,6 +54,8 @@ def prepare_context(question, evidence, config, history=None, *, messages_builde
         selected_citations.append(citation)
         selected_identities.add(identity)
 
+    if required_citation_id is not None and not any(c['citation_id'] == required_citation_id for c in selected_citations):
+        raise ServiceError(413, 'CONTEXT_BUDGET_EXCEEDED', '所选原文无法完整装入本轮模型窗口，请缩短问题。')
     if not selected_citations:
         raise ServiceError(413, 'CONTEXT_BUDGET_EXCEEDED', '完整证据无法装入生成预算，请核实模型窗口或缩短问题。')
     # 保留原引用编号，让输出校验能对应实际选中的证据；展示重编号由回答校验负责。

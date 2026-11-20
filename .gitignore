@@ -138,6 +138,7 @@
 !/tests/test_job_worker.py
 !/tests/test_job_worker_start.py
 !/tests/test_jobs.py
+!/tests/test_library.py
 !/tests/test_lexical_literals.py
 !/tests/test_model_call_boundaries.py
 !/tests/test_model_proxy.py
@@ -164,6 +165,7 @@
 !/tests/test_single_index.py
 !/tests/test_snapshot_capture.py
 !/tests/test_snapshot_verify.py
+!/tests/test_source_followups.py
 !/tests/test_splitter_candidate.py
 !/tests/test_tool_loop.py
 !/tests/test_tracing.py
@@ -180,6 +182,8 @@
 !/web/assets/app.js
 !/web/assets/citation-location.js
 !/web/assets/documents.js
+!/web/assets/library.js
+!/web/assets/manual-find.js
 !/web/assets/http.js
 !/web/assets/indexing-jobs.js
 !/web/assets/model-settings.js

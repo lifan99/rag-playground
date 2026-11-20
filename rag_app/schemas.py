@@ -59,6 +59,34 @@ class DocumentListResponse(BaseModel):
     offset: int
 
 
+class LibraryDocument(BaseModel):
+    document_id: str
+    title: str
+    original_filename: str
+    document_version: str | None
+    page_count: int
+
+
+class LibraryResponse(BaseModel):
+    items: list[LibraryDocument]
+    total: int
+    limit: int
+    offset: int
+
+
+class PageTextMatch(BaseModel):
+    page_number: int
+    start_offset: int
+    before: str
+    match: str
+    after: str
+
+
+class ManualFindResponse(BaseModel):
+    items: list[PageTextMatch]
+    next_after_page: int | None
+
+
 class PageResponse(BaseModel):
     document_id: str
     page_number: int

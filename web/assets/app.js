@@ -2,40 +2,110 @@ import {$, decorateIcons} from './ui.js';
 import {localHttp} from './http.js';
 import * as documents from './documents.js';
 import * as questions from './questions.js';
+import {initLibrary} from './library.js';
+import {initManualFind} from './manual-find.js';
 import * as model from './model-settings.js';
 import {availableOperations, renderOperationControls} from './operations.js';
 
+const isVisitor = () => document.body.dataset.view === 'ask';
+let checkingConnection = localHttp;
+const visitorMode = () => documents.state().health?.generation.enabled && model.revision() !== 'none' ? 'ask' : 'search';
+
 function snapshot() {
-  return {documents: documents.state(), questions: questions.state(), model: model.state(), retrievalMode: $('#retrievalMode').value};
+  const docs = documents.state(), modelState = model.state();
+  return {
+    documents: docs, questions: questions.state(), model: modelState, visitor: isVisitor(),
+    checking: checkingConnection && (!docs.health || !modelState.session),
+    retrievalMode: isVisitor() ? questions.visitorRetrievalMode() : $('#retrievalMode').value,
+  };
 }
 const can = action => availableOperations(snapshot())[action];
 function renderRuntime() {
-  const {health} = documents.state();
-  const generationReady = !!health?.generation.enabled && !!model.state().session?.config_revision;
+  const current = snapshot(), visitor = current.visitor, health = current.documents.health;
+  const readyMode = visitorMode();
+  const generationReady = readyMode === 'ask';
+  document.body.classList.toggle('visitor-can-follow-source', visitor && generationReady && !current.questions.openingConversation && !current.questions.asking);
   $('#runtimeLabel').textContent = health ? '本地服务已连接' : '本地服务未连接';
-  $('#runtimeDescription').textContent = generationReady ? '可检索证据或生成回答' : '仅检索原文，不生成回答';
+  $('#runtimeDescription').textContent = generationReady ? '可以提问并继续对话' : '仅可查原文';
   $('#modeNote').textContent = generationReady ? '模型回答请核对引用' : '原文证据检索';
   const option = $('#answerMode option[value="ask"]');
   option.disabled = !generationReady;
   if (option.disabled && $('#answerMode').value === 'ask') $('#answerMode').value = 'search';
-  const comparing = $('#answerMode').value === 'compare';
+  const mode = visitor ? readyMode : $('#answerMode').value;
+  const comparing = mode === 'compare';
   questions.setComparisonMode(comparing);
-  $('#askAction').textContent = comparing ? '对比 PDF' : $('#answerMode').value === 'ask' ? '生成回答' : '查找证据';
+  $('#askAction').textContent = visitor ? (mode === 'ask' ? '发送' : '查原文')
+    : comparing ? '对比 PDF' : mode === 'ask' ? '生成回答' : '查找证据';
   $('#compareOptions').hidden = !comparing;
   $('#queryOptions').hidden = comparing;
   $('#strategyOptions').hidden = comparing;
   $('#chatTranscript').hidden = comparing;
   $('#chatToolbar').hidden = comparing;
-  $('#questionInput').placeholder = comparing ? '例如：比较两篇 PDF 中的索引方式、适用场景和限制…' : '描述问题，或继续追问…';
-  renderOperationControls(snapshot());
+  questions.renderQuestionComposer();
+  const selected = documents.currentPageSelection();
+  $('#askPageMatch').hidden = !selected || !questions.canAskAboutMatch(selected.anchor.document_id);
+  renderOperationControls(current);
+}
+
+const article = $('#articleDialog');
+let citationLink, returnToQuestion = false, replayingSource = false;
+let lastReadMatch = null, citationOrigin = null;
+$('#askPageMatch').addEventListener('click', () => {
+  const selected = documents.currentPageSelection();
+  if (!selected || !questions.selectManualMatch(selected.anchor, selected.preview)) return;
+  returnToQuestion = true;
+  if ($('#manualFindDialog').open) $('#manualFindDialog').close();
+  article.close();
+});
+function openCitation(citation, link, origin = link) {
+  if (isVisitor() && !article.open) {
+    // 草稿按钮会被不同选段复用。前进只能重开创建该历史条目的那一段。
+    if (replayingSource && citationOrigin !== origin) return;
+    citationOrigin = origin;
+    // 只有浏览器前进重放同一来源入口时才恢复阅读位置；访客重新点入口仍按其原始锚点打开。
+    if (replayingSource && citationLink === link && Number.isInteger(citation.start_offset)
+        && lastReadMatch?.document_id === citation.document_id && lastReadMatch.page_number === citation.page_number) {
+      citation = {...citation,start_offset:lastReadMatch.start_offset,quote:lastReadMatch.match};
+    }
+    lastReadMatch = null;
+    citationLink = link;
+    $('#articleReturnLabel').textContent = link.hasAttribute('data-find-hit') ? '返回查词结果' : '返回对话';
+    if (!window.history.state?.visitorSource) window.history.pushState({visitorSource:true}, '');
+  }
+  documents.openArticle(citation.document_id, citation.page_number, citation);
+}
+// 引用页占一个本地历史条目。系统返回和弹窗返回都回到原会话，不重新提问。
+window.addEventListener('popstate', event => {
+  if (event.state?.visitorSource) {
+    if (isVisitor() && citationLink?.isConnected && !article.open) {
+      replayingSource = true;
+      try { citationLink.click(); } finally { replayingSource = false; }
+    }
+  } else if (isVisitor() && article.open) article.close();
+});
+function returnFromArticle(match) {
+  if (!isVisitor()) return;
+  lastReadMatch = returnToQuestion ? null : match;
+  if (returnToQuestion) citationLink = null;
+  if (window.history.state?.visitorSource) window.history.back();
+  // 历史回读可能替换刚才点过的临时轮次；恢复阅读焦点时不要在手机上弹出键盘。
+  const target = returnToQuestion ? $('#questionInput') : citationLink?.isConnected && citationLink.getClientRects().length ? citationLink : $('#main');
+  returnToQuestion = false;
+  target.focus({preventScroll:true});
 }
 
 // app 只连接状态所有者；切换页面不清除答案，也不重置正在编辑的模型配置。
-documents.initDocuments({changed: renderRuntime, can,
+const manualFind = initManualFind(openCitation, questions.canAskAboutMatch, questions.selectManualMatch);
+const library = initLibrary({
+  updateReader:manualFind.setScope,
+  context:questions.visitorLibraryContext, select:questions.selectVisitorSource, isUnavailable:documents.isUnavailable,
+});
+documents.initDocuments({changed: renderRuntime, can, articleClosed:returnFromArticle,
   listChanged: records => questions.updateScope(records),
   unavailable: ident => questions.invalidateDocument(ident)});
-questions.initQuestions({changed: renderRuntime, can, navigate,
-  openCitation: citation => documents.openArticle(citation.document_id, citation.page_number, citation),
+questions.initQuestions({changed: renderRuntime, can, isVisitor, visitorMode, openCitation, openManualFind:manualFind.open,
+  renderLibraryScope:library.renderScope, visitorScopeUnavailable:library.isScopeUnavailable,
+  navigate: next => navigate(next === 'ask' && document.body.dataset.view === 'workbench' ? 'workbench' : next),
   retrieval: () => documents.state().retrieval, modelRevision: model.revision,
   isUnavailable: documents.isUnavailable, invalidateDocument: documents.invalidateDocument,
   refreshModel: model.refreshModel, refreshRetrieval: documents.refreshRetrieval});
@@ -56,19 +126,27 @@ function setMenu(open) {
 }
 function setView(next) {
   // 旧收藏/文档书签进入管理；不迁移或删除浏览器数据。
-  const view = ['manage', 'docs', 'favorites'].includes(next) ? 'manage' : 'ask';
+  const view = ['manage', 'docs', 'favorites'].includes(next) ? 'manage' : next === 'workbench' ? 'workbench' : 'ask';
+  const previous = document.body.dataset.view;
   document.body.dataset.view = view;
-  $('#askView').hidden = view !== 'ask';
+  $('#askView').hidden = view === 'manage';
   $('#manageView').hidden = view !== 'manage';
-  $('#pageTitle').textContent = view === 'ask' ? '有什么问题需要查证？' : '管理知识库与模型';
-  $('#pageSubtitle').textContent = view === 'ask' ? '描述问题，从文档中找到答案和出处。' : '本地单用户演示；管理视图不代表账号权限。';
-  $('#breadcrumbCurrent').textContent = view === 'ask' ? '问答' : '管理';
+  const heading = {
+    ask: ['资料问答', '从资料中找答案', '输入一个问题，点开回答中的页码就能核对原文。'],
+    workbench: ['本地工作台', '问答工作台', '选择资料范围和回答方式，或对比两份 PDF。'],
+    manage: ['管理', '管理知识库与模型', '本地单用户演示；管理视图不代表账号权限。'],
+  }[view];
+  $('#breadcrumbCurrent').textContent = heading[0];
+  $('#pageTitle').textContent = heading[1];
+  $('#pageSubtitle').textContent = heading[2];
   document.querySelectorAll('.main-nav [data-view]').forEach(link => {
     const active = link.dataset.view === view;
     link.classList.toggle('active', active);
     if (active) link.setAttribute('aria-current', 'page'); else link.removeAttribute('aria-current');
   });
   setMenu(false);
+  renderRuntime();
+  if (view !== 'manage' && previous !== view) questions.renderQuestionView();
   if (view === 'manage') model.refreshModel();
 }
 function navigate(next) {
@@ -83,7 +161,16 @@ function focusSearch() {
 decorateIcons();
 $('#retrievalMode').addEventListener('change', renderRuntime);
 $('#answerMode').addEventListener('change', renderRuntime);
-$('#newQuestion').addEventListener('click', () => {navigate('ask'); questions.newQuestion();});
+$('#newQuestion').addEventListener('click', () => {
+  navigate(document.body.dataset.view === 'workbench' ? 'workbench' : 'ask');
+  questions.newQuestion();
+  renderRuntime();
+});
+document.querySelectorAll('.main-nav [data-view]').forEach(link => link.addEventListener('click', event => {
+  if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+  event.preventDefault();
+  navigate(link.dataset.view);
+}));
 $('#menuBtn').addEventListener('click', () => setMenu(!$('#sidebar').classList.contains('open')));
 $('#menuBackdrop').addEventListener('click', () => setMenu(false));
 matchMedia('(max-width:760px)').addEventListener('change', () => setMenu(false));
@@ -110,11 +197,14 @@ $('#helpBtn').addEventListener('click', () => {
   $('#infoDialog').showModal();
 });
 window.addEventListener('hashchange', () => setView(location.hash.slice(1)));
-questions.renderHistory(); setView(location.hash.slice(1)); renderRuntime();
+setView(location.hash.slice(1));
 if (!localHttp) {
   $('#connectionBanner').hidden = false;
   documents.showConnectionError();
 } else {
   $('#connectionBanner').hidden = true;
-  documents.loadDocuments(); model.refreshModel();
+  Promise.allSettled([documents.loadDocuments(), model.refreshModel()]).then(() => {
+    checkingConnection = false;
+    renderRuntime();
+  });
 }
