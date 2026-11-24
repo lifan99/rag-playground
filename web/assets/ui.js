@@ -20,6 +20,10 @@ export function safeUrl(value) {
     return ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password ? url.href : '';
   } catch { return ''; }
 }
+export function isWordDocument(doc) {
+  return doc?.metadata?.source_format === 'docx' || doc?.source_format === 'docx'
+    || /\.docx$/i.test(doc?.summary?.original_filename || doc?.original_filename || '');
+}
 export function docTitle(doc) { return doc.metadata?.title || doc.summary.original_filename; }
 
 // 这里只持久化明确允许的收藏与问题文本；模型配置/Key 不进入该对象。
@@ -31,7 +35,7 @@ try {
 } catch {}
 function savePreferences() {
   try { localStorage.setItem(STORE, JSON.stringify(preferences)); }
-  catch { toast('浏览器记录未保存；服务端 PDF 不受影响。'); }
+  catch { toast('浏览器记录未保存；服务端文档 不受影响。'); }
 }
 export const history = () => preferences.history;
 export function removeFavorite(ident) {

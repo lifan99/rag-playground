@@ -6,6 +6,7 @@ an old missing receipt is uncertain and is never automatically executed again.
 from contextlib import contextmanager
 import hashlib
 import json
+import re
 from pathlib import Path
 import sqlite3
 from uuid import UUID, uuid4, uuid5, NAMESPACE_URL
@@ -16,8 +17,9 @@ from .jobs import JobConflict, _decode_payload
 from .lifecycle import DocumentBusy
 
 STATES = {'receiving', 'parse_failed', 'upload_interrupted', 'pending', 'publishing',
-          'published', 'dispatch_uncertain', 'deleted'}
+          'published', 'dispatch_uncertain', 'needs_review', 'deleted'}
 PARSED_STATES = {'pending', 'publishing', 'published', 'dispatch_uncertain'}
+STORED_STATES = PARSED_STATES | {'needs_review'}
 COLUMNS = ('request_id', 'document_id', 'job_id', 'policy_version', 'request_fingerprint',
            'source_revision_id', 'state', 'error_code', 'created_at', 'updated_at')
 COLUMN_SCHEMA = (
@@ -40,7 +42,7 @@ SCHEMA = """CREATE TABLE upload_intents (
  request_fingerprint TEXT,
  source_revision_id TEXT,
  state TEXT NOT NULL CHECK(state IN ('receiving','parse_failed','upload_interrupted',
-   'pending','publishing','published','dispatch_uncertain','deleted')),
+   'pending','publishing','published','dispatch_uncertain','needs_review','deleted')),
  error_code TEXT,
  created_at TEXT NOT NULL,
  updated_at TEXT NOT NULL,
@@ -85,6 +87,26 @@ def schema_present(connection):
             or not {('request_id',), ('document_id',), ('job_id',)} <= unique):
         raise ServiceError(503, 'UPLOAD_INTENT_SCHEMA_INVALID', '上传回执结构不可用，请先核对数据。')
     return True
+
+
+def migrate_review_state(connection):
+    """Extend the original v1 state constraint inside initialize's write transaction."""
+    sql = connection.execute("SELECT sql FROM sqlite_master WHERE name='upload_intents'").fetchone()[0]
+    check = re.search(r"(?i)\bCHECK\s*\(\s*state\s+IN\s*\(([^()]+)\)\s*\)", sql)
+    if check is None or "'needs_review'" in check.group(1):
+        return
+    # Rebuild only the state constraint. Keep the ledger's other constraints and
+    # restore explicit indexes and triggers after copying the existing rows.
+    extended = sql[:check.end(1)] + ",'needs_review'" + sql[check.end(1):]
+    objects = connection.execute("""SELECT sql FROM sqlite_master WHERE tbl_name='upload_intents'
+        AND type IN ('index','trigger') AND sql IS NOT NULL ORDER BY rowid""").fetchall()
+    connection.execute('CREATE TEMP TABLE saved_upload_intents AS SELECT * FROM upload_intents')
+    connection.execute('DROP TABLE upload_intents')
+    connection.execute(extended)
+    connection.execute('INSERT INTO upload_intents SELECT * FROM temp.saved_upload_intents')
+    connection.execute('DROP TABLE temp.saved_upload_intents')
+    for row in objects:
+        connection.execute(row[0])
 
 
 def maintain_on_initialize(connection):
@@ -140,7 +162,7 @@ def validate_row(raw):
                 raise ValueError('Deleted receipt was not scrubbed')
         elif row['request_fingerprint'] is None:
             raise ValueError('Missing request fingerprint')
-        if row['state'] in PARSED_STATES and row['source_revision_id'] is None:
+        if row['state'] in STORED_STATES and row['source_revision_id'] is None:
             raise ValueError('Missing source revision')
     except (KeyError, ValueError, TypeError, ServiceError):
         raise ServiceError(503, 'UPLOAD_INTENT_INVALID', '上传回执内容不可用，请先核对数据。') from None
@@ -166,9 +188,15 @@ class Reservation:
         self.owner, self.request_id, self.document_id = owner, row['request_id'], row['document_id']
 
     def parsed(self, connection, revision):
-        changed = connection.execute("""UPDATE upload_intents SET state='pending',source_revision_id=?,
+        self._store_revision(connection, revision, 'pending')
+
+    def needs_review(self, connection, revision):
+        self._store_revision(connection, revision, 'needs_review')
+
+    def _store_revision(self, connection, revision, state):
+        changed = connection.execute("""UPDATE upload_intents SET state=?,source_revision_id=?,
             error_code=NULL,updated_at=? WHERE request_id=? AND state='receiving'""",
-            (revision, now(), self.request_id)).rowcount
+            (state, revision, now(), self.request_id)).rowcount
         if changed != 1:
             raise ServiceError(409, 'UPLOAD_REQUEST_CONFLICT', '上传回执已变化，不能提交解析结果。', self.document_id)
 
@@ -186,8 +214,9 @@ class Reservation:
                 doc = connection.execute('SELECT status FROM documents WHERE document_id=?', (self.document_id,)).fetchone()
                 evidence = connection.execute('SELECT revision_id FROM document_evidence WHERE document_id=?', (self.document_id,)).fetchone()
                 pages = connection.execute('SELECT count(*) FROM pages WHERE document_id=?', (self.document_id,)).fetchone()[0]
-                if row and doc and doc[0] == 'parsed' and row['state'] in PARSED_STATES and evidence and pages:
-                    if evidence[0] == row['source_revision_id']:
+                if row and doc and evidence and pages and evidence[0] == row['source_revision_id']:
+                    if ((doc[0] == 'parsed' and row['state'] in PARSED_STATES)
+                            or doc[0] == row['state'] == 'needs_review'):
                         return True
                 if row and doc and doc[0] == 'received' and row['state'] == 'receiving' and evidence is None and pages == 0:
                     return False
@@ -205,10 +234,15 @@ class UploadIntents:
     def initialize(self):
         self._enabled()
         with self.store.connection() as connection:
+            # SQLite's table rebuild must not run ON DELETE actions in referring
+            # tables. This connection is dedicated to schema initialization.
+            connection.execute('PRAGMA foreign_keys=OFF')
             connection.execute('BEGIN IMMEDIATE')
             if not validate_existing(connection):
                 connection.execute(SCHEMA)
                 connection.execute('CREATE INDEX upload_intents_pending ON upload_intents(state,created_at,request_id)')
+            else:
+                migrate_review_state(connection)
 
     def recover(self):
         # 两个数据库没有共同事务；重启后 pending/publishing 都可能已入队甚至执行。
@@ -277,7 +311,7 @@ class UploadIntents:
         # 上传状态不能单独证明入队成功；还要核对任务账本中的 ID、参数与任务来源。
         state = row['state']
         upload = 'parsed' if state in PARSED_STATES else {'receiving': 'receiving', 'parse_failed': 'failed',
-                 'upload_interrupted': 'interrupted', 'deleted': 'deleted'}[state]
+                 'upload_interrupted': 'interrupted', 'needs_review': 'needs_review', 'deleted': 'deleted'}[state]
         job, lookup = (None, 'missing') if state == 'deleted' else self._job(row)
         dispatch = {'pending': 'pending', 'publishing': 'publishing', 'published': 'uncertain',
                     'dispatch_uncertain': 'uncertain', 'deleted': 'deleted'}.get(state, 'not_ready')
@@ -361,11 +395,12 @@ class UploadIntents:
                 except ServiceError:
                     # A post-commit result read is not an ingestion rollback.
                     committed = self._row(ident)
-                    if committed['state'] not in PARSED_STATES:
+                    if committed['state'] not in STORED_STATES:
                         raise
-                if self.notify is not None:
+                receipt = self.get(ident)
+                if receipt['state'] == 'pending' and self.notify is not None:
                     self.notify()
-                return self.get(ident)
+                return receipt
         except DocumentBusy:
             raise ServiceError(409, 'DOCUMENT_BUSY', '已有文档操作，请稍后用相同上传请求 ID 核对。') from None
         except sqlite3.Error:
@@ -394,6 +429,8 @@ class UploadIntents:
             row = self._row(ident)
             if row['state'] == 'deleted':
                 raise ServiceError(410, 'DOCUMENT_DELETED', '文档已删除。', row['document_id'])
+            if row['state'] == 'needs_review':
+                raise ServiceError(409, 'DOCUMENT_NEEDS_REVIEW', '文档待复核，无法发布索引任务。', row['document_id'])
             if row['state'] not in PARSED_STATES:
                 raise ServiceError(409, 'DOCUMENT_NOT_PARSED', '上传尚未解析成功，不能发布任务。', row['document_id'])
             job, lookup = self._job(row)

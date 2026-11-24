@@ -1,6 +1,6 @@
-# 本地 PDF 证据问答接口
+# 本地文档证据问答接口
 
-主体契约核对日期：2026-11-13；本次对照代码提交 `0dda41f` 补齐 `fixed_retry` 的取值与说明。本文是现行 HTTP 契约入口，对照项目代码说明字段、状态和错误；[当前状态](current-status.md)集中记录已验证范围与未决事项。文末保留的旧测试数字属于其注明日期，不代表当前版本全量通过。服务是否运行、当前模型会话与向量是否就绪须在实际运行环境核对。
+主体契约保留 2026-11-13 的核对记录。本文的多格式上传、来源位置及质量状态对应本分支实现。本文是现行 HTTP 契约入口，对照项目代码说明字段、状态和错误；[当前状态](current-status.md)集中记录已验证范围与未决事项。文末保留的旧测试数字属于其注明日期，不代表当前版本全量通过。服务是否运行、当前模型会话与向量是否就绪须在实际运行环境核对。
 
 实现位于 `rag_app/`，与保留的手写 `ingest.py` 学习练习分开。运行方法见 [本地启动说明](local-run.md)，表结构、事务及索引见 [数据库设计](database.md)，解析练习与服务边界见 [ingestion.md](ingestion.md)。
 
@@ -9,7 +9,7 @@
 | 任务 | 入口 |
 | --- | --- |
 | 找路由和成功状态码 | [端点总表](#端点) |
-| 上传、查文档或建索引 | [单 PDF 上传](#upload-contract)、[文档查询](#文档查询列表与来源)、[后台索引任务](#可选-http-后台索引任务) |
+| 上传、查文档或建索引 | [PDF / DOCX 上传](#upload-contract)、[文档查询](#文档查询列表与来源)、[后台索引任务](#可选-http-后台索引任务) |
 | 检索或生成回答 | [search / ask](#query-contract)、[引用与生成边界](#引用与生成边界) |
 | 保存追问或对照两篇 PDF | [连续对话](#本地连续对话接口)、[双 PDF 对比](#compare-contract) |
 | 排查失败或配置模型 | [统一错误](#统一错误与前端映射)、[模型会话](#模型会话与生成元数据) |
@@ -25,7 +25,7 @@
 
 | 字段 | 取值 | 含义 |
 | --- | --- | --- |
-| status | received / parsed / failed | 原文件与解析结果的持久化状态 |
+| status | received / parsed / needs_review / failed | 原文件与解析结果的持久化状态 |
 | index_status | not_indexed / indexing / ready / failed | 单独的全文检索索引状态 |
 | queryable | boolean | 仅当 status=parsed 且 index_status=ready 时为 true |
 | error | null 或 code/message | 文档处理错误 |
@@ -42,24 +42,24 @@
 | GET /health | 200 | 数据库状态、文档计数、默认检索方式、生成硬开关及 jobs 能力/worker 状态；浏览器会话另查 /model-session，不调用模型 |
 | GET /retrieval/status | 200 | 单索引配置、本地嵌入模型与向量就绪状态 |
 | POST /retrieval/index | 200 | 显式同步重建词法及向量索引，详见检索 UI 指南 |
-| POST /documents | 201 | 上传单 PDF，同步解析并保存 |
-| POST /document-imports | 202 | 可选：同步解析 PDF，并持久保存上传回执与索引意图 |
+| POST /documents | 201 | 上传一个 PDF 或 DOCX，同步解析并保存 |
+| POST /document-imports | 202 | 可选：同步解析 PDF 或 DOCX，持久保存回执并按质量分流 |
 | GET /upload-requests | 200 | 分页查询已有上传回执；关闭持久导入时仍可核对 |
 | GET /upload-requests/{request_id} | 200 | 按请求 UUID 核对上传状态 |
 | POST /upload-requests/{request_id}/dispatch | 200 | 显式确认不确定投递，使用原固定任务 ID |
-| GET /library | 200 | 按标题或文件名分页查找可检索的 PDF |
-| GET /library/{document_id} | 200 | 读取一份可检索 PDF 的目录摘要 |
-| GET /library/{document_id}/find | 200 | 在所选手册的正文中按物理页查原词 |
+| GET /library | 200 | 按标题或文件名分页查找可检索的文档 |
+| GET /library/{document_id} | 200 | 读取一份可检索文档的目录摘要 |
+| GET /library/{document_id}/find | 200 | 在所选手册的正文中按来源位置查原词 |
 | GET /documents | 200 | 分页查询真实处理记录 |
 | GET /documents/{document_id} | 200 | 状态、正文、元数据与来源 |
 | POST /documents/{document_id}/index | 200 | 同步建立该文档的本地检索索引 |
 | POST /documents/{document_id}/index-jobs | 202 | 可选：以 UUID 回执提交单文档词法任务 |
 | GET /jobs | 200 | 可选：分页查询 HTTP 来源任务及 worker 状态 |
 | GET /jobs/{job_id} | 200 | 可选：按回执核对任务 |
-| POST /jobs/{job_id}/cancel | 200 | 可选：取消尚未领取的任务，保留原 PDF |
+| POST /jobs/{job_id}/cancel | 200 | 可选：取消尚未领取的任务，保留原件 |
 | POST /jobs/{job_id}/retry | 200 | 可选：显式重试未耗尽次数的失败/中断任务 |
-| GET /documents/{document_id}/pages/{page_number} | 200 | 核对某一物理页的提取正文 |
-| GET /documents/{document_id}/file | 200 PDF | 按 ID 获取原 PDF，不能传文件路径 |
+| GET /documents/{document_id}/pages/{page_number} | 200 | 核对 PDF 页或 DOCX 结构单元 |
+| GET /documents/{document_id}/file | 200 文件 | 按 ID 打开原 PDF，或下载原 DOCX |
 | POST /search | 200 | 返回真实原文证据；不调用模型 |
 | POST /ask | 200 | 检索后调用已配置的生成模型；无证据先返回，开关/会话错误分别表达 |
 | POST /compare | 200 | 按问题分别检索两篇 PDF，返回双侧证据对比；无证据不调用模型 |
@@ -81,12 +81,12 @@
 
 <a id="upload-contract"></a>
 
-## POST /documents：单 PDF 上传
+## POST /documents 上传单份 PDF 或 DOCX
 
-请求为 multipart/form-data，必填 `file`，每次一个 PDF。前端使用 FormData，让客户端生成 boundary；不以 JSON 或路径字符串代替文件。只接收可提取文字、无需提供密码的 PDF；不做 OCR。
+请求为 `multipart/form-data`，必填 `file`，每次一个 PDF 或 DOCX。由客户端生成 multipart boundary。PDF 提取已有文字并标记疑似需 OCR 的页；DOCX 按主文档的段落和表行保存来源单元。
 
 - 文件内容最大 **10 MiB = 10 × 1024 × 1024 字节**，等于上限可接收。读取文件时累计检查，不能只依赖 Content-Length；请求整体另有边界开销上限。
-- 需有 `.pdf` 扩展名，最终仍由 pypdf 实际解析，声明 MIME 类型不能证明文件有效。
+- 文件扩展名为 `.pdf` 或 `.docx`，忽略大小写。服务按扩展名选择解析器并校验内容，可接收浏览器上报的通用 `application/octet-stream`。
 - 只保留上传文件名的 basename，去除控制字符，长度 1–250；存储名由 UUID 生成，不能覆盖任意路径。
 - 可选 `source_url`：不含账号密码的 http/https URL，最多 2048 字符。仅保存和展示，不自动抓取，也不自动认证为官方地址。
 - 可选 `document_version`：去除首尾空白后最多 100 字符。两项缺失或空白保存为 null，不能伪造。
@@ -96,9 +96,9 @@
 curl -F 'file=@data/dummy.pdf;type=application/pdf' http://127.0.0.1:8765/documents
 ```
 
-服务先保存 received 记录，写入 UUID `.part` 文件，以不覆盖目标的原子硬链接建立 `.pdf` 后移除 `.part`，再逐页解析。每页从 1 编号，空白页也保留。原文件、非空全文、页级正文和元数据提交成功后才返回 201 / parsed。不会返回 202，也不承诺连接断开后继续处理。
+服务为本次上传分配 UUID，保存 `received` 记录并以 `.part` 暂存字节。原子建立 `.pdf` 或 `.docx` 原件后解析。可检索文本、来源单元、元数据与内容指纹在同一事务中提交。成功响应为 201。至少有一段检索文本时状态为 `parsed`。纯扫描 PDF、只有矢量图形并需复核的 PDF 或只有待复核内容的 DOCX 返回 `needs_review` 并保留原件。完全空白且无可识别图形的 PDF 沿用 `422 NO_TEXT`。
 
-201 示例（示意数值；测试文件实际数值以响应为准）：
+201 PDF 响应节选（数值为示例）
 
 ```json
 {
@@ -108,6 +108,8 @@ curl -F 'file=@data/dummy.pdf;type=application/pdf' http://127.0.0.1:8765/docume
   "metadata": {
     "source_path": "data/originals/c671ad87-89d6-42ca-a288-5fa6bb3ce4ba.pdf",
     "total_pages": 3,
+    "source_format": "pdf",
+    "quality_counts": {"ready": 3},
     "title": null,
     "author": null
   },
@@ -121,7 +123,9 @@ curl -F 'file=@data/dummy.pdf;type=application/pdf' http://127.0.0.1:8765/docume
 }
 ```
 
-metadata 仍只含对外四字段：source_path / total_pages / title / author；未知标题与作者为 null。来源与版本使用独立 provenance，不改写手写解析函数。source_path 是逻辑项目相对标识，默认对应 `data/originals`，不是下载 URL，不能再次作为输入。配置测试数据目录时，物理存放位置可能不同；对外仍不泄露绝对路径。
+`metadata` 包含 `source_path`、`source_format`、`total_pages`、`title`、`author` 和各质量状态的单元数 `quality_counts`。`summary.page_count` 与 `metadata.total_pages` 对 PDF 计物理页，对 DOCX 计来源单元。旧 PDF 记录可返回空的 `quality_counts`。`source_path` 是项目内的逻辑标识，原件统一通过 `/file` 读取。
+
+`provenance.source_url` 与 `document_version` 由上传者填写。`provenance.source_sha256` 标识原件字节，`revision_id` 绑定文档 ID、字节摘要、解析器配置和来源单元文本摘要。缺少身份档案的旧记录可返回 null。`provenance.same_bytes_other_documents` 为具有相同原件摘要的其他文档数量，随资料库内的记录变化。业务版本始终取上传者填写的值，同名或相似上传分别保留。
 
 同名上传产生不同 UUID，不覆盖、不去重。失败重试是用户重新上传，获得新 ID；旧失败记录保留。网络中断时只知道“结果未确认”，已知 ID 可查询；ID 未知时不能保证重新上传不会产生重复记录，不自动重传。
 
@@ -129,23 +133,23 @@ metadata 仍只含对外四字段：source_path / total_pages / title / author�
 
 `GET /library?q=MX20&limit=10&offset=0` 返回 `items / total / limit / offset`。未传 `q` 或去掉首尾空白后为空时列出所有可检索资料。关键词最长 200 个字符，按标题或原始文件名的连续子串匹配，忽略 ASCII 大小写，`%` 和 `_` 按字面查找。服务默认每页 20 份，`limit` 取 1 至 100，`offset` 从 0 开始。结果按标题、文件名、版本和文档 ID 排序。
 
-每项含 `document_id / title / original_filename / document_version / page_count`，缺标题时显示文件名。目录只列解析成功、索引就绪且未开始删除的 PDF。`GET /library/{document_id}` 返回相同摘要，合法 ID 对应的手册不可用时返回 `404 LIBRARY_DOCUMENT_UNAVAILABLE`。查目录无需模型或聊天会话。
+每项含 `document_id / title / original_filename / document_version / page_count / source_format`，缺标题时显示文件名。目录只列解析成功、索引就绪且未开始删除的文档。`GET /library/{document_id}` 返回相同摘要，合法 ID 对应的手册不可用时返回 `404 LIBRARY_DOCUMENT_UNAVAILABLE`。查目录无需模型或聊天会话。
 
 访客选定一本后，以 `document_ids: [所选 ID]` 发起原文检索或建立生成会话，后续请求沿用该范围。切换手册时创建另一段对话。目录可见性沿用本机共享资料库。
 
 ### 在所选手册中查原词
 
-`GET /library/{document_id}/find?q=READY` 按物理页顺序在这份 PDF 的提取正文里查连续原词，ASCII 英文忽略大小写。每个命中页返回首次出现的位置，`items` 含 `page_number`、从 0 开始的 Unicode 字符偏移 `start_offset`、保留原大小写的 `match` 以及前后各最多 48 个字符的 `before / after`。词中空格与标点按原样匹配。
+`GET /library/{document_id}/find?q=READY` 按来源位置在选定文档的检索文本里查连续原词，ASCII 英文忽略大小写。每个命中页返回首次出现的位置，`items` 含 `page_number`、从 0 开始的 Unicode 字符偏移 `start_offset`、保留原大小写的 `match` 以及前后各最多 48 个字符的 `before / after`。DOCX 的 `source_label` 给出段落或表行名称。词中空格与标点按原样匹配。
 
 `q` 必填，最多 100 个字符，去掉首尾空白后必须非空。`limit` 默认 10，范围 1 至 30。返回的 `next_after_page` 可作下一次的 `after_page`，为 null 表示读完。零命中返回空列表，所选手册不可用返回 `404 LIBRARY_DOCUMENT_UNAVAILABLE`。查页只读取已保存的正文，不创建对话、调用模型或改变问答选证。
 
-在只选这本手册的固定生成会话中，`POST /ask` 可带 `"source_anchor": {"document_id": "...", "page_number": 3, "start_offset": 14, "match": "READY"}`。查词结果给出每页第一处的位置，读者也可以从该物理页的正文中选择同词的另一处。两种入口均传所选位置的 Unicode 字符偏移和原大小写，`document_ids` 必须只有该手册。服务端核对物理页在该偏移处的原词，从已保存正文重建片段，再按同册问答预算送入模型；位置失配返回 `409 SOURCE_ANCHOR_UNAVAILABLE`。从旧回答选择引文继续使用原有的 `turn_id / citation_id` 形式。
+在只选这本手册的固定生成会话中，`POST /ask` 可带 `"source_anchor": {"document_id": "...", "page_number": 3, "start_offset": 14, "match": "READY"}`。查词结果给出每个来源单元里第一处命中的位置，读者也可在该单元的文本中选择同词的另一处。两种入口均传所选位置的 Unicode 字符偏移和原大小写，`document_ids` 必须只有该手册。服务端核对来源单元在该偏移处的原词，从已保存正文重建片段，再按同册问答预算送入模型；位置失配返回 `409 SOURCE_ANCHOR_UNAVAILABLE`。从旧回答选择引文继续使用原有的 `turn_id / citation_id` 形式。
 
 ## 文档查询、列表与来源
 
-`GET /documents/{document_id}` 返回上述文档对象，另加 `text`。parsed 时为整份提取正文，received / failed 时为 null。摘要尚未取得的字段可为 null，未得到元数据时 metadata 为 null。失败记录也返回 HTTP 200，因为查询本身成功。
+`GET /documents/{document_id}` 返回上述文档对象，另加 `text`。`parsed` 时为整份检索文本，`received`、`needs_review` 或 `failed` 时为 null。摘要尚未取得的字段可为 null，未得到元数据时 metadata 为 null。失败记录也返回 HTTP 200，因为查询本身成功。
 
-列表参数：`limit` 默认 20、范围 1–100；`offset` 默认 0、非负；`status` 可省略或为 received / parsed / failed。未知参数和无效范围返回 422。按 created_at 降序、document_id 升序排序。列表项不携带 text，其他字段同详情。
+列表参数：`limit` 默认 20、范围 1–100；`offset` 默认 0、非负；`status` 可省略或为 received / parsed / needs_review / failed。未知参数和无效范围返回 422。按 created_at 降序、document_id 升序排序。列表项不携带 text，其他字段同详情。
 
 ```json
 {"items": [], "total": 0, "limit": 20, "offset": 0}
@@ -153,17 +157,19 @@ metadata 仍只含对外四字段：source_path / total_pages / title / author�
 
 total 是状态筛选后的总数；超出末页时 items 为空但 total 不变。列表故障返回技术错误，不伪装为空知识库。页面标题筛选只作用于当前已加载页；不声明支持服务端全文文档搜索。当前页面没有收藏操作入口。
 
-`GET /documents/{document_id}/pages/{page_number}` 仅接受 **从 1 开始的 PDF 物理页序号**，不是页脚印刷页码或解析库的 0 基索引。页码小于 1 返回 422，超出总页数返回 404 / PAGE_NOT_FOUND，文档未成功解析返回 409 / DOCUMENT_NOT_PARSED。
+`GET /documents/{document_id}/pages/{page_number}` 的 `page_number` 从 1 开始。PDF 对应物理页，DOCX 对应正文顺序中的段落、表行或未支持的正文块。`parsed` 和 `needs_review` 均可读取。序号小于 1 返回 422，越界返回 `404 PAGE_NOT_FOUND`。
 
-200 返回 `document_id`、`page_number`、`text`、`document`；document 是不带全文的文档对象。空白物理页的 text 是空字符串，不从其他页补文字。来源弹窗用此接口核对原文，并通过 `/documents/{document_id}/file#page=2` 打开原 PDF。浏览器是否跳到指定页取决于 PDF 阅读器；页级正文接口始终可核对。原文件不存在返回 404 / ORIGINAL_NOT_FOUND。
+响应包含 `document_id`、`page_number`、用于检索的 `text`、不带全文的 `document` 和 `source_unit`。每个单元有 `kind`、`label`、`locator`、`quality`。旧 PDF 返回 `quality=unassessed`。新 PDF 的 `locator.page` 可通过 `/documents/{document_id}/file#page=2` 在阅读器中定位。DOCX 的 `/file` 返回 OOXML 附件，文件名保留上传时的名称。原件缺失返回 `404 ORIGINAL_NOT_FOUND`。
+
+Word 正文段落的 `locator` 含 `part`、`body_block`、`paragraph`。表行含 `part`、`body_block`、`table`、`row`，各序号从 1 开始。`cells[].column` 指向表格网格列，`value` 为该单元格的原始提取值。对具有显式 `w:tblHeader` 且网格可信的表行，单元格还给出 `header`、`header_row`，并保留表头中的单位。未声明表头的表格进入复核，仍能读取单元格原值和网格列号。复核行可返回空 `text`，读者仍可从 `cells` 和 `/file` 核对原件。质量分流详见[摄取说明](ingestion.md#current-ingestion)。
 
 ## POST /documents/{document_id}/index：单独索引
 
-Content-Type 为 application/json，请求体为 `{}`。只有 parsed 且未删除的文档可索引；每次重建指定文档，包括 ready 文档。默认 900 字符/120 重叠、不跨物理页，TF 保留词频。其他已索引文档的块保留；最终快照重新计算词项并清空全部向量，向量查询需显式重新准备。
+Content-Type 为 application/json，请求体为 `{}`。只有 parsed 且未删除的文档可索引；每次重建指定文档，包括 ready 文档。默认 900 字符/120 重叠、不跨来源单元，TF 保留词频。其他已索引文档的块保留；最终快照重新计算词项并清空全部向量，向量查询需显式重新准备。
 
 块、FTS、配置、ready 和已有身份档案的切分配置在一个 SQLite 事务提交，不提前写 indexing。成功返回最新文档对象（不带 text）。失败保留上次提交的索引与文档状态；存储失败为 503 `INDEX_BUILD_FAILED`，忙为 409 `DOCUMENT_BUSY`，来源变化为 409 `SOURCE_CHANGED`。修复原因后可显式重试，不需要重启来解除中间索引状态。不存在/未解析/已删除分别为 404/409/410。
 
-默认页面上传后独立调用同步索引；开启后台模式时改调下述任务入口，同步接口仍可用。“已解析”不等于“可检索”。当前选取最多 30 候选、5 引文；同页互补块可同时返回，不再限定每页一块。偏移基于保存的物理页文本，不是 PDF 视觉坐标。
+默认页面上传后独立调用同步索引；开启后台模式时改调下述任务入口，同步接口仍可用。“已解析”不等于“可检索”。当前选取最多 30 候选、5 引文；同页互补块可同时返回，不再限定每页一块。偏移按保存的单元检索文本中的 Unicode 字符计数。
 
 ## 可选 HTTP 后台索引任务
 
@@ -193,7 +199,7 @@ UUID 规范化后就是持久 `job_id`，回执写入 `jobs.sqlite3`。新请求
 
 两个操作接口均要求 JSON `{}`：
 
-- `POST /jobs/{job_id}/cancel` 仅允许 queued → cancelled，不删除原 PDF、解析页或当前索引。与领取竞争时只能一方成功；running 不可取消。
+- `POST /jobs/{job_id}/cancel` 仅允许 queued → cancelled，保留原件、来源单元和当前索引。与领取竞争时只能一方成功；running 不可取消。
 - `POST /jobs/{job_id}/retry` 仅允许 failed/interrupted 且 attempts 小于 3 时重新 queued。没有自动重试；每次实际领取增加次数。仅在重建尚未开始、门禁返回 `DOCUMENT_BUSY` 时重新排队，不消耗一次尝试。
 
 不允许的状态迁移返回 409 `JOB_CONFLICT`。取消和重试没有独立操作幂等键，丢失响应后先 GET 核对，再由用户决定是否再次操作。worker 失败后，新入队和重试返回 503 `JOB_WORKER_UNAVAILABLE`；查询、排队取消和已有入队回执重放仍可用。
@@ -206,7 +212,7 @@ UUID 规范化后就是持久 `job_id`，回执写入 `jobs.sqlite3`。新请求
 
 ### 可选持久导入
 
-另加 `--durable-imports` 时，`POST /document-imports` 接收与 `/documents` 相同的 multipart 文件、来源和版本，再加必填 UUID `request_id`，返回 202 上传回执。解析结果与索引意图写入同一知识库事务；相同请求及内容只核对原回执，不再次解析。相同 ID 的不同文件/元数据返回 409 `UPLOAD_REQUEST_CONFLICT`，已删除 ID 重放返回 410。
+另加 `--durable-imports` 时，`POST /document-imports` 接收与 `/documents` 相同的 multipart 文件、来源和版本，再加必填 UUID `request_id`，返回 202 上传回执。解析结果与索引意图写入同一知识库事务；相同请求及内容只核对原回执，不再次解析。同一 ID 须匹配原字节、规范化文件名、来源地址和业务版本；任一不符返回 `409 UPLOAD_REQUEST_CONFLICT`。已删除 ID 重放返回 410。整份需复核时回执的 `state` 和 `upload_state` 为 `needs_review`，`dispatch_state=not_ready`，没有索引作业。重放可继续核对原回执。
 
 `GET /upload-requests` 支持 limit（1–100，默认20）、offset 和 newest_first；`GET /upload-requests/{request_id}` 返回单条回执，不存在为404，已删除回执为200且不含指纹或来源修订。这些 GET 与既有请求核对在关闭持久导入时仍可用，不创建任务数据库。
 
@@ -299,9 +305,9 @@ UUID 规范化后就是持久 `job_id`，回执写入 `jobs.sqlite3`。新请求
 
 ### 引用与生成边界
 
-citation_id 在本次响应内从 1 连续编号；document_id 指向实际持久化记录；document_title 使用真实 PDF 标题，缺失时回退文件名。page_number 必须指向实际物理页，quote 直接取自同页已保存正文的一段，不从合并文本猜页码，不让模型填写来源或引文。
+`citation_id` 在本次响应内从 1 连续编号。`document_id` 指向实际持久化记录，`document_title` 取文档标题或文件名。`page_number` 指向 PDF 物理页或 Word 来源单元；`quote` 取自该单元已保存的检索文本。表行引用可带表头和值组成的行文本。
 
-section 当前为 null，因为未实现可靠章节提取；document_version / source_url 来自维护者输入，可为 null，页面显示“未提供”。不得把测试版本、内置示例或猜测标题填成官方资料。
+Word 引用的 `section` 显示段落或表行标签。PDF 的 `section` 为 null。`document_version` 和 `source_url` 取上传时填写的值，缺省为 null。
 
 四种回答方式都使用本次问题、预算内的当前证据，以及显式使用会话时的有界历史；无初查证据时不调用模型。
 
@@ -314,7 +320,7 @@ section 当前为 null，因为未实现可靠章节提取；document_version / 
 
 `fixed_retry` 保持同一资料范围与检索模式；没有合法线索或没有能送进上下文的新证据时，不发第二次模型请求。补查不等于失败重试，具体预算、停止条件和元数据见[最多补查一次](fixed-retry.md)。
 
-Tools/Agent 只能在服务端固定范围内检索和读取已发现文档的有界物理页。最后模型轮不执行工具，不提供任意路径、URL、写入或删除能力。完整工具契约见[只读工具与 Agent](read-only-agent.md)。
+Tools/Agent 只能在服务端固定范围内检索和读取已发现文档的有界来源单元。最后模型轮不执行工具，不提供任意路径、URL、写入或删除能力。完整工具契约见[只读工具与 Agent](read-only-agent.md)。
 
 系统提示将文档标为不可信资料。普通生成回答返回结构化原因、步骤、验证及引用编号，服务端验证非空结构和本轮实际提供的编号，再重建展示引用；不使用模型返回的路径或来源对象。旧答案只作背景，不成为当前证据。停止等待或超时不能保证上游没有产生费用。
 
@@ -372,13 +378,13 @@ Tools/Agent 只能在服务端固定范围内检索和读取已发现文档的�
 | --- | --- | --- |
 | 缺文件、字段/UUID/JSON/参数不合法 | 422 | INVALID_REQUEST |
 | 文件内容超限 | 413 | FILE_TOO_LARGE |
-| 非 PDF 扩展名 | 415 | UNSUPPORTED_FILE |
+| 扩展名在 PDF、DOCX 之外 | 415 | UNSUPPORTED_FILE |
 | 请求媒体类型不匹配 | 415 | UNSUPPORTED_MEDIA_TYPE |
 | 文件损坏或需密码 | 422 | PARSE_FAILED |
-| 整份无可提取正文 | 422 | NO_TEXT |
+| PDF 全文为空且未发现待复核的图像或绘制内容 | 422 | NO_TEXT |
 | 原文件保存失败 | 500 | SAVE_FAILED |
 | SQLite 读写失败 | 503 | PERSIST_FAILED |
-| 不存在文档/物理页/原文件 | 404 | DOCUMENT_NOT_FOUND / PAGE_NOT_FOUND / ORIGINAL_NOT_FOUND |
+| 不存在文档/来源单元/原文件 | 404 | DOCUMENT_NOT_FOUND / PAGE_NOT_FOUND / ORIGINAL_NOT_FOUND |
 | 文档未解析/未可检索 | 409 | DOCUMENT_NOT_PARSED / DOCUMENT_NOT_QUERYABLE |
 | 未开启后台任务/worker 已失败 | 503 | JOBS_DISABLED / JOB_WORKER_UNAVAILABLE |
 | 未知或非 HTTP 来源任务 | 404 | JOB_NOT_FOUND |

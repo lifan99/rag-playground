@@ -38,7 +38,7 @@
         <div id="connectionBanner" class="connection-banner" role="alert">前端模块尚未加载。请通过本地服务打开页面；若已使用服务地址，请检查界面资源是否完整。<a href="http://127.0.0.1:8765/#ask">打开本地问答 ↗</a></div>
         <header class="page-heading">
           <h1 id="pageTitle">从资料中找答案</h1>
-          <p id="pageSubtitle">输入一个问题，点开回答中的页码就能核对原文。</p>
+          <p id="pageSubtitle">输入一个问题，点开回答中的引用就能核对原文。</p>
         </header>
 
         <section id="askView" aria-label="文档问答">
@@ -54,8 +54,8 @@
                 <textarea id="questionInput" maxlength="1000" placeholder="输入你想了解的术语、报错或操作步骤…" rows="2" aria-describedby="questionAnchorLabel questionAnchorPreview questionNotice"></textarea>
                 <details class="query-options workbench-only" id="queryOptions"><summary>文档范围</summary><label for="askScope">在这些资料中查找</label><select id="askScope"><option value="all">全部可检索文档</option></select></details>
                 <div class="compare-options workbench-only" id="compareOptions" hidden>
-                  <div class="compare-selectors"><label for="compareA">PDF A<select id="compareA"><option value="">选择已就绪的 PDF</option></select></label><label for="compareB">PDF B<select id="compareB"><option value="">选择另一篇已就绪的 PDF</option></select></label></div>
-                  <p class="field-help">选择两篇不同的已就绪 PDF，在问题框描述要比较的内容。按提问分别检索证据后生成对比，不是全文逐页差异检查；未找到依据不代表文档中不存在相关内容。</p>
+                  <div class="compare-selectors"><label for="compareA">资料 A<select id="compareA"><option value="">选择已就绪的资料</option></select></label><label for="compareB">资料 B<select id="compareB"><option value="">选择另一篇已就绪的资料</option></select></label></div>
+                  <p class="field-help">选择两篇不同的已就绪资料，在问题框描述要比较的内容。按提问分别检索证据后生成对比，不是全文逐页差异检查；未找到依据不代表文档中不存在相关内容。</p>
                   <p id="compareAvailability" class="field-help" role="status"></p>
                 </div>
                   <details class="query-options workbench-only" id="strategyOptions"><summary>回答方式</summary>
@@ -67,7 +67,7 @@
                     </select><p class="field-help">工具只检索文档和读取原文页，总时限最多 60 秒。请选择支持原生工具调用的 OpenAI 兼容模型并关闭思考模式；不同服务的真实兼容性需分别验证。未指定单篇文档时，工具范围限定为首次检索命中的文档。</p>
                   </details>
                   <div class="composer-footer">
-                  <label class="mode-select workbench-only"><span class="sr-only">结果类型</span><select id="answerMode" aria-label="结果类型"><option value="search">原文证据</option><option value="ask" disabled>生成回答</option><option value="compare">PDF 对比</option></select></label>
+                  <label class="mode-select workbench-only"><span class="sr-only">结果类型</span><select id="answerMode" aria-label="结果类型"><option value="search">原文证据</option><option value="ask" disabled>生成回答</option><option value="compare">资料对比</option></select></label>
                   <span class="keyboard-hint">Ctrl / ⌘ + Enter</span>
                   <button class="ask-button" type="submit"><span id="askAction">查原文</span><span data-icon="arrow-right"></span></button>
                 </div>
@@ -82,7 +82,7 @@
           <p id="operationNote" class="operation-note" role="status"></p>
           <div id="contentGrid">
             <section class="documents-panel" aria-labelledby="documentTitle">
-              <div class="section-heading"><div><h2 id="documentTitle">知识库 <span id="documentTotal" class="count-badge">—</span></h2><p id="documentSubtitle">正在读取文档状态…</p></div><button type="button" class="primary-button" id="importBtn"><span data-icon="upload"></span>上传 PDF</button></div>
+              <div class="section-heading"><div><h2 id="documentTitle">知识库 <span id="documentTotal" class="count-badge">—</span></h2><p id="documentSubtitle">正在读取文档状态…</p></div><button type="button" class="primary-button" id="importBtn"><span data-icon="upload"></span>上传资料</button></div>
               <div class="document-tools"><div class="category-tabs" id="categoryTabs" aria-label="文档状态"></div><button type="button" class="text-button" id="sortBtn" title="刷新文档与索引状态"><span id="sortLabel">刷新</span></button></div>
               <label class="document-search" id="docSearchWrap"><span data-icon="search"></span><input id="docSearch" type="search" placeholder="筛选当前页文档…" aria-label="筛选当前页文档"></label>
               <div id="documentList"></div>
@@ -91,7 +91,7 @@
           </div>
 
           <section id="indexJobsPanel" class="settings-panel" aria-labelledby="indexJobsTitle" hidden>
-            <div class="section-heading"><div><h2 id="indexJobsTitle">索引任务</h2><p id="indexJobsDescription">任务接受后可关闭页面。仅取消尚未执行的索引任务，原 PDF 会保留。</p></div><button type="button" class="text-button" id="refreshIndexJobs">刷新任务与回执</button></div>
+            <div class="section-heading"><div><h2 id="indexJobsTitle">索引任务</h2><p id="indexJobsDescription">任务接受后可关闭页面。仅取消尚未执行的索引任务，原文件 会保留。</p></div><button type="button" class="text-button" id="refreshIndexJobs">刷新任务与回执</button></div>
             <p id="indexJobsStatus" class="index-jobs-status" role="status"></p>
             <p id="indexJobsStorage" class="index-jobs-status state-error" role="status"></p>
             <div id="uploadRequestsPanel" hidden><h3>上传回执</h3><div id="uploadRequestsList" class="index-jobs-list"></div></div>
@@ -139,7 +139,7 @@
             </div>
           </details>
         </section>
-        <footer class="page-footer workbench-only">回答以文档为依据，请核对原文与物理页码。</footer>
+        <footer class="page-footer workbench-only">回答以文档为依据，请核对原文与来源位置。</footer>
       </main>
     </div>
   </div>
@@ -158,14 +158,14 @@
     <div id="articleContent"></div>
   </dialog>
   <dialog id="importDialog" class="modal" aria-labelledby="importTitle">
-    <div class="modal-header"><h2 id="importTitle">上传 PDF</h2><button type="button" class="icon-button" data-close="importDialog" aria-label="关闭上传"><span data-icon="x"></span></button></div>
+    <div class="modal-header"><h2 id="importTitle">上传资料</h2><button type="button" class="icon-button" data-close="importDialog" aria-label="关闭上传"><span data-icon="x"></span></button></div>
     <p id="importIntro" class="modal-intro">选择文件后自动上传、解析并建立词法索引。已有的全部向量索引会失效，需另行手动重建；开始前可以取消。</p>
-    <p id="importModeNote" class="import-note">上传和解析仍需等待响应。若已启用后台索引，须看到任务已接受后再关闭页面；在上传完成与任务接受之间关闭，可能留下已保存但未索引的 PDF。重新打开后请核对文档与任务状态，不会自动继续提交。</p>
+    <p id="importModeNote" class="import-note">上传和解析仍需等待响应。若已启用后台索引，须看到任务已接受后再关闭页面；在上传完成与任务接受之间关闭，可能留下已保存但未索引的文档。重新打开后请核对文档与任务状态，不会自动继续提交。</p>
     <p id="importRequestId" class="import-note" hidden></p><button type="button" class="text-button" id="importNewUpload" hidden>明确改为一次新上传</button>
     <label class="field-label" for="sourceUrl">来源地址（可选）</label><input class="field-select" id="sourceUrl" type="url" maxlength="2048" placeholder="https://…">
     <label class="field-label" for="documentVersion">文档版本（可选）</label><input class="field-select" id="documentVersion" maxlength="100" placeholder="未知可留空">
-    <label class="dropzone" id="dropzone"><span class="upload-circle" data-icon="upload"></span><strong>选择 PDF 并上传</strong><span>也可拖到这里 · 每次一个 · 最大 10 MiB</span><input type="file" id="fileInput" accept=".pdf,application/pdf" aria-label="选择一个 PDF 上传"></label>
-    <div id="importFeedback" role="status"></div><p class="import-note">需可提取文字、无需密码的 PDF。原文件保存在本机；原文证据检索不调用外部模型。</p>
+    <label class="dropzone" id="dropzone"><span class="upload-circle" data-icon="upload"></span><strong>选择 PDF 或 DOCX</strong><span>也可拖到这里 · 每次一个 · 最大 10 MiB</span><input type="file" id="fileInput" accept=".pdf,.docx,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document" aria-label="选择 PDF 或 DOCX 上传"></label>
+    <div id="importFeedback" role="status"></div><p class="import-note">支持无需密码的 PDF 和 DOCX。扫描页会标记待 OCR，可打开本机原件核对。</p>
     <div class="modal-actions"><button type="button" class="secondary-button" data-close="importDialog">关闭</button></div>
   </dialog>
   <dialog id="manualFindDialog" class="modal" aria-labelledby="manualFindTitle">
@@ -176,7 +176,7 @@
       <div><input type="search" id="manualFindQuery" maxlength="100" required autocomplete="off"><button type="submit" class="secondary-button">查页</button></div>
     </form>
     <p id="manualFindStatus" role="status"></p>
-    <ul id="manualFindResults" aria-label="出现原词的物理页"></ul>
+    <ul id="manualFindResults" aria-label="出现原词的来源位置"></ul>
     <button type="button" class="secondary-button" id="manualFindMore" hidden>显示更多页</button>
   </dialog>
   <dialog id="libraryDialog" class="modal" aria-labelledby="libraryTitle">
@@ -195,7 +195,7 @@
   <dialog id="deleteDialog" class="modal" aria-labelledby="deleteTitle">
     <div class="modal-header"><h2 id="deleteTitle">删除文档</h2><button type="button" class="icon-button" id="deleteClose" aria-label="取消删除">×</button></div>
     <p>删除文档「<strong id="deleteFilename"></strong>」？</p><p class="article-details">文档 UUID：<span id="deleteUuid"></span></p>
-    <p>将移除此文档及其原 PDF、页级正文、检索索引，并清理包含它的本地查询轨迹。混合引用其他文档的轨迹也会整条清理。</p><p>此操作不能在应用内撤销；已下载或导出的副本不会撤回。</p>
+    <p>将移除此文档及其原文件、提取正文、检索索引，并清理包含它的本地查询轨迹。混合引用其他文档的轨迹也会整条清理。</p><p>此操作不能在应用内撤销；已下载或导出的副本不会撤回。</p>
     <div class="modal-actions"><button type="button" class="secondary-button" id="deleteCancel" autofocus>取消</button><button type="button" class="danger-button" id="deleteConfirm">删除文档</button></div>
   </dialog>
   <dialog id="prepareDialog" class="modal" aria-labelledby="prepareTitle">

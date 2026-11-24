@@ -23,6 +23,7 @@
 !/docs/document-deletion.md
 !/docs/indexing-jobs.md
 !/docs/ingestion.md
+!/docs/multiformat-acceptance.md
 !/docs/local-conversations.md
 !/docs/local-run.md
 !/docs/offline-evaluation.md
@@ -73,6 +74,7 @@
 !/rag_app/documents/evidence.py
 !/rag_app/documents/processing.py
 !/rag_app/documents/records.py
+!/rag_app/documents/word.py
 !/rag_app/errors.py
 !/rag_app/job_worker.py
 !/rag_app/jobs.py
@@ -150,6 +152,12 @@
 !/tests/test_phase_four_evaluation.py
 !/tests/test_probe_privacy.py
 !/tests/test_processing.py
+!/tests/test_multiformat_ingestion.py
+!/tests/test_multiformat_originals.py
+!/tests/test_multiformat_storage.py
+!/tests/test_pdf_page_quality.py
+!/tests/test_review_upload_receipts.py
+!/tests/test_word_structure.py
 !/tests/test_provider_http.py
 !/tests/test_provider_model_call.py
 !/tests/test_provider_preflight.py

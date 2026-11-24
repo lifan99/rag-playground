@@ -1,6 +1,6 @@
-# 知源：本地 PDF 技术知识库
+# 知源本地技术知识库
 
-输入技术名词、错误码或故障现象，从 PDF 中找原文，再带着页码核对答案。知源把文字 PDF 入库、原文检索、生成回答和连续追问放在一个本机页面里，也支持围绕一个问题比较两份 PDF。
+上传 PDF 或 Word（`.docx`），用技术名词、错误码或故障现象检索。点击引用可查看 PDF 物理页，或核对 Word 正文中的段落、表和行。工作台另支持生成回答、连续追问和两份资料的证据比较。
 
 项目面向本地单用户，尚不提供公开部署或多用户权限体系。
 
@@ -16,11 +16,11 @@ python3.12 -m venv .venv
 
 已有环境只需执行最后一行。打开 <http://127.0.0.1:8765/#ask>，依次操作：
 
-1. 从「本地工作台」进入「管理」，上传一份不超过 10 MiB 的文字 PDF，等到资料显示可检索。
+1. 从「本地工作台」进入「管理」，上传一份不超过 10 MiB 的文字 PDF 或 DOCX，等到资料显示可检索。
 2. 回到「资料问答」，点「选择资料」选定手册，输入技术名词、错误码或现象。生成关闭时点「查原文」即可查看证据，无需模型配置。
-3. 点击出处可核对从 1 开始的物理页。要找面板上的原词，可点「在书中查词」，打开命中页，用「上一处」「下一处」定位到具体步骤。 没有相关证据时会提示不足；查看引用时也可以打开原 PDF。
+3. 点击出处核对 PDF 的物理页或 Word 的段落、表行。原文视图可打开 PDF 或下载上传时的 Word 原件。「在书中查词」可定位到所选资料里的具体词句。
 
-扫描件暂不支持 OCR。“上传成功”和“索引就绪”是两个状态，遇到失败先查看原因，不要把已上传当成已可检索。
+纯扫描 PDF 会保存原件并显示待复核。混合 PDF 的文字仍可建索引，图片页会标记需要 OCR。当前版本尚未运行 OCR。[摄取范围与复核方法](docs/ingestion.md#current-ingestion)
 
 服务只监听本机，资料默认保存在 `data/`。用 Ctrl+C 停止自己启动的实例；端口或数据目录已被占用时，先核对原实例，不要另开服务共用数据目录。启动选项、后台索引和可选向量检索见[本地运行](docs/local-run.md)与[界面指南](docs/retrieval-ui.md)。
 
@@ -49,11 +49,13 @@ API 地址、代理与模型会话清理见[本地运行](docs/local-run.md)，�
 
 ```mermaid
 flowchart LR
-    PDF[文字 PDF] --> Pages[按物理页提取文本]
-    Pages --> Index[页内切块与 SQLite 索引]
+    PDF[PDF] --> Pages[物理页与质量标记]
+    Word[DOCX] --> Units[正文段落与表行]
+    Pages --> Index[按来源位置切块并索引]
+    Units --> Index
     Question[问题与文档范围] --> Search[检索原文证据]
     Index --> Search
-    Search --> Raw[直接返回原文与页码]
+    Search --> Raw[返回证据与来源位置]
     Search -->|有证据| Fixed[默认固定 RAG：一次生成]
     Search -->|有证据且选择 Agent| Agent[Agent：只读搜索与读页]
     Fixed --> Validate[结构与引用校验]
@@ -61,7 +63,7 @@ flowchart LR
     Validate --> Answer[回答与可点击引用]
 ```
 
-块保留物理页和页内位置，检索限定在所选文档中。生成只能引用本轮实际发送的证据，页码和原句由服务端重建。引用合法能帮助定位来源，但回答中的每句解释是否有依据，仍需回页核对。
+块保留文档 ID、来源位置序号和检索文本内的字符偏移。Word 的表行另有表号、行号和列号，表头与单位随数值保存。检索限定在所选文档中。生成只能引用本轮实际发送的证据，页码和原句由服务端重建。引用合法能帮助定位来源，但回答中的每句解释是否有依据，仍需回页核对。
 
 默认固定 RAG 的编排在 [`answering.py`](rag_app/answering.py)，由项目代码管理检索、上下文预算、一次模型请求和结果校验。可选 Tools/Agent 才使用 LangChain `create_agent`（底层 LangGraph）做模型与工具路由，仍遵守相同的范围和引用规则。另有 [LangGraph SQLite saver](docs/local-conversations.md) 保存已提交对话，不恢复执行中的 Agent 任务，也不自动重发中断请求。
 
@@ -73,7 +75,7 @@ flowchart LR
 
 ## 如何验证，哪些还没验证
 
-离线工程回归使用临时目录、合成 PDF 和模拟模型，检查文档范围、页码、引用、取消、删除和恢复契约。已有环境可运行：
+离线工程回归使用临时目录、合成 PDF / DOCX 和模拟模型，检查文档范围、页码、引用、取消、删除和恢复契约。已有环境可运行：
 
 ```bash
 PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m tests.run_offline
@@ -95,4 +97,4 @@ PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m tests.run_offline
 | 查已有验证和下一步工作 | [状态记录](docs/current-status.md) · [路线图](docs/ROADMAP.md) |
 | 找专项文档 | [文档目录](docs/README.md) |
 
-服务代码在 `rag_app/`。[历史导入练习记录](docs/ingestion.md)保留当时的学习过程。
+服务代码在 `rag_app/`。[摄取说明](docs/ingestion.md#current-ingestion)列出当前格式范围，后半保留历史练习。

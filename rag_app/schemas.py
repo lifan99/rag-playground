@@ -5,7 +5,7 @@ responses always include it, including JSON null for unparsed documents.
 """
 from typing import Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 from .contracts import Outcome
 
@@ -18,6 +18,8 @@ class DocumentSummary(BaseModel):
 
 
 class DocumentMetadata(BaseModel):
+    source_format: Literal["pdf", "docx"] = "pdf"
+    quality_counts: dict[str, int]
     source_path: str
     total_pages: int
     title: str | None
@@ -25,6 +27,9 @@ class DocumentMetadata(BaseModel):
 
 
 class DocumentProvenance(BaseModel):
+    same_bytes_other_documents: int = 0
+    source_sha256: str | None = None
+    revision_id: str | None = None
     source_url: str | None
     document_version: str | None
 
@@ -36,7 +41,7 @@ class DocumentError(BaseModel):
 
 class DocumentResponse(BaseModel):
     document_id: str
-    status: Literal["received", "parsed", "failed"]
+    status: Literal["received", "parsed", "needs_review", "failed"]
     summary: DocumentSummary
     metadata: DocumentMetadata | None
     provenance: DocumentProvenance
@@ -60,6 +65,7 @@ class DocumentListResponse(BaseModel):
 
 
 class LibraryDocument(BaseModel):
+    source_format: Literal["pdf", "docx"]
     document_id: str
     title: str
     original_filename: str
@@ -75,6 +81,7 @@ class LibraryResponse(BaseModel):
 
 
 class PageTextMatch(BaseModel):
+    source_label: str | None = None
     page_number: int
     start_offset: int
     before: str
@@ -87,7 +94,16 @@ class ManualFindResponse(BaseModel):
     next_after_page: int | None
 
 
+class SourceUnit(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    kind: str
+    label: str
+    locator: dict
+    quality: Literal["ready", "review", "needs_ocr", "no_text", "unassessed"]
+
+
 class PageResponse(BaseModel):
+    source_unit: SourceUnit
     document_id: str
     page_number: int
     text: str

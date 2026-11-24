@@ -46,7 +46,7 @@ export function renderOperationControls(snapshot) {
       : docs.preparing ? '正在重建索引，完成后才能查询。'
       : vectorBlocked ? '所选向量或混合检索尚未就绪；请到管理 → 高级检索设置查看原因，或改选词法。'
       : !docs.health ? '服务状态未确认；请求失败时会显示原因，可手动重试。'
-      : $('#answerMode').value === 'compare' ? (generationReady ? '对比分别检索所选 PDF A / B 的证据；不发送对话历史。请核对两侧引用。' : 'PDF 对比需要启用生成并在管理页配置模型；当前可检索原文证据。')
+      : $('#answerMode').value === 'compare' ? (generationReady ? '对比分别检索所选 资料 A / B 的证据；不发送对话历史。请核对两侧引用。' : '资料对比需要启用生成并在管理页配置模型；当前可检索原文证据。')
       : !generationReady ? '当前提供原文证据检索；生成回答未启用或模型未配置。'
       : '生成回答发送本次问题、选中证据及当前对话最近最多 4 轮有效背景。';
   }

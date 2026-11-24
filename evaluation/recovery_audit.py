@@ -19,7 +19,7 @@ import stat
 import tempfile
 from uuid import NAMESPACE_URL, uuid5
 
-from rag_app.safe_paths import open_directory
+from rag_app.safe_paths import ORIGINAL_MEDIA_TYPES, open_directory, original_suffix
 from rag_app.tracing import validated_references
 
 
@@ -37,7 +37,7 @@ LIMITATIONS = {
 }
 SCHEMAS = {
     "knowledge": {
-        "documents": {"document_id", "status", "byte_size", "index_status"},
+        "documents": {"document_id", "original_filename", "status", "byte_size", "index_status"},
         "pages": {"document_id"}, "chunks": {"document_id"},
         "document_evidence": {"document_id", "source_sha256"},
         "document_deletions": {"document_id", "state"},
@@ -74,8 +74,9 @@ _INTENT_COLUMNS = (
     ("created_at", "TEXT", 1, 0), ("updated_at", "TEXT", 1, 0),
 )
 _INTENT_STATES = {"receiving", "parse_failed", "upload_interrupted", "pending", "publishing",
-                  "published", "dispatch_uncertain", "deleted"}
+                  "published", "dispatch_uncertain", "needs_review", "deleted"}
 _PARSED_INTENT_STATES = {"pending", "publishing", "published", "dispatch_uncertain"}
+_STORED_INTENT_STATES = _PARSED_INTENT_STATES | {"needs_review"}
 
 
 class AuditFault(Exception):
@@ -426,11 +427,12 @@ class _Audit:
     def knowledge(self, connection):
         documents, tombstones, evidence, counts = {}, {}, {}, {}
         for row in self.rows(connection, "SELECT substr(document_id,1,129) AS id,substr(status,1,32) AS status,"
-                             "byte_size,substr(index_status,1,32) AS index_status FROM documents ORDER BY document_id"):
+                             "substr(original_filename,-5) AS filename_tail, byte_size,"
+                             "substr(index_status,1,32) AS index_status FROM documents ORDER BY document_id"):
             if not isinstance(row["id"], str) or not _UUID.fullmatch(row["id"]):
                 self.incomplete("DOCUMENT_ID_INVALID", "knowledge", row["id"])
                 continue
-            if (row["status"] not in ("received", "parsed", "failed") or
+            if (not isinstance(row["filename_tail"], str) or row["status"] not in ("received", "parsed", "needs_review", "failed") or
                     row["index_status"] not in ("not_indexed", "indexing", "ready", "failed") or
                     type(row["byte_size"]) is not int or row["byte_size"] < 0):
                 self.incomplete("DOCUMENT_RECORD_INVALID", "knowledge", row["id"])
@@ -445,9 +447,19 @@ class _Audit:
                 self.finding("DELETION_PENDING", "knowledge", "warning", row[0])
             elif row[0] in documents:
                 self.finding("COMPLETE_DELETION_DOCUMENT_RESIDUAL", "knowledge", "error", row[0])
-        for table in ("pages", "chunks", "document_evidence"):
+        content_tables = ["pages", "chunks", "document_evidence"]
+        units = connection.execute("SELECT type FROM sqlite_master WHERE name='source_units'").fetchone()
+        if units:
+            if units[0] != "table":
+                raise AuditFault("SCHEMA_UNSUPPORTED")
+            content_tables.append("source_units")
+        for table in content_tables:
             rows = self.rows(connection, "SELECT substr(document_id,1,129) FROM " + table)
             counts[table] = Counter(row[0] for row in rows)
+        for ident, document in documents.items():
+            # Before multi-format ingestion all retained originals used .pdf.
+            has_units = counts.get("source_units", {}).get(ident, 0)
+            document["suffix"] = original_suffix(document["filename_tail"]) if has_units else ".pdf"
         for ident in sorted(tombstones):
             residual = sum(values[ident] for values in counts.values())
             if residual:
@@ -476,16 +488,17 @@ class _Audit:
                                                   "entries": len(source.names), "bytes_hashed": 0}
         documents, tombstones = knowledge["documents"], knowledge["tombstones"]
         for ident, document in sorted(documents.items()):
-            if ident not in tombstones and document["status"] == "parsed" and ident + ".pdf" not in source.names:
-                self.finding("ORIGINAL_MISSING", "originals", "error", ident)
+            if ident not in tombstones and document["status"] in ("parsed", "needs_review"):
+                suffix = document["suffix"]
+                if suffix is None or ident + suffix not in source.names:
+                    self.finding("ORIGINAL_MISSING", "originals", "error", ident)
             if ident not in tombstones and document["status"] == "received":
                 self.finding("UPLOAD_STATE_REQUIRES_REVIEW", "originals", "warning", ident)
         consumed = 0
         for name in source.names:
-            if name.endswith(".part"):
-                ident, suffix = name[:-5], ".part"
-            elif name.endswith(".pdf"):
-                ident, suffix = name[:-4], ".pdf"
+            suffix = Path(name).suffix
+            if suffix == ".part" or suffix in ORIGINAL_MEDIA_TYPES:
+                ident = name[:-len(suffix)]
             else:
                 self.finding("ORIGINAL_ENTRY_UNSUPPORTED", "originals", "warning", name)
                 continue
@@ -508,7 +521,9 @@ class _Audit:
                         self.finding("FAILED_UPLOAD_RESIDUAL", "originals", "warning", ident)
                     elif suffix == ".part":
                         self.finding("ORIGINAL_PART_RESIDUAL", "originals", "warning", ident)
-                    elif document["status"] == "parsed":
+                    elif document["status"] in ("parsed", "needs_review"):
+                        if suffix != document["suffix"]:
+                            self.finding("ORIGINAL_SUFFIX_MISMATCH", "originals", "error", ident)
                         if consumed + size > self.bounds["original_bytes"]:
                             raise AuditFault("ORIGINAL_BYTE_LIMIT_EXCEEDED")
                         digest = _stream(incoming.fileno(), size)
@@ -654,10 +669,10 @@ class _Audit:
                 if state != "deleted" and (not isinstance(row["request_fingerprint"], str) or
                                             not _HASH.fullmatch(row["request_fingerprint"])):
                     raise ValueError
-                if state in _PARSED_INTENT_STATES and (not isinstance(row["source_revision_id"], str) or
+                if state in _STORED_INTENT_STATES and (not isinstance(row["source_revision_id"], str) or
                                                        not _REVISION.fullmatch(row["source_revision_id"])):
                     raise ValueError
-                if state not in _PARSED_INTENT_STATES | {"deleted"} and row["source_revision_id"] is not None and (
+                if state not in _STORED_INTENT_STATES | {"deleted"} and row["source_revision_id"] is not None and (
                         not isinstance(row["source_revision_id"], str) or not _REVISION.fullmatch(row["source_revision_id"])):
                     raise ValueError
             except (ValueError, TypeError, AttributeError):
@@ -682,10 +697,10 @@ class _Audit:
                     self.finding("UPLOAD_INTENT_DOCUMENT_MISSING", component, "error", ident)
                 else:
                     expected = ("parsed" if state in _PARSED_INTENT_STATES else
-                                "received" if state == "receiving" else "failed")
+                                "received" if state == "receiving" else "needs_review" if state == "needs_review" else "failed")
                     if source["status"] != expected:
                         self.finding("UPLOAD_INTENT_SOURCE_STATE_MISMATCH", component, "error", ident)
-                    if state in _PARSED_INTENT_STATES:
+                    if state in _STORED_INTENT_STATES:
                         revision = revisions.get(document) if revisions is not None else None
                         if not isinstance(revision, str) or not _REVISION.fullmatch(revision):
                             self.incomplete("UPLOAD_INTENT_REVISION_UNAVAILABLE", component, ident)
@@ -705,7 +720,7 @@ class _Audit:
                     self.finding("UPLOAD_INTENT_JOB_CONFLICT", component, "error", ident)
                 else:
                     self.finding("UPLOAD_INTENT_JOB_PRESENT", component, reference=ident)
-                    if state in ("receiving", "parse_failed", "upload_interrupted"):
+                    if state in ("receiving", "parse_failed", "upload_interrupted", "needs_review"):
                         self.finding("UPLOAD_INTENT_JOB_BEFORE_READY", component, "error", ident)
                     elif state in ("pending", "publishing", "dispatch_uncertain"):
                         self.finding("UPLOAD_INTENT_DELIVERY_UNACKNOWLEDGED", component, reference=ident)

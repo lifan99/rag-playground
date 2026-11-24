@@ -8,6 +8,17 @@ import re
 from ..config import COORDINATES, ChunkingSpec
 
 
+@dataclass
+class ParsedDocument:
+    """Ordered retrieval projections and their matching source-native units."""
+    pages: list[tuple[int, str]]
+    text: str
+    title: str | None
+    author: str | None
+    parser_spec: dict
+    units: list[dict]
+
+
 def canonical_json(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
 

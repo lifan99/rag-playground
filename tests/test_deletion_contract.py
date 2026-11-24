@@ -155,12 +155,15 @@ class DeletionContractTests(unittest.TestCase):
         ident, other = (self.ready(), self.ready())
         before = self.store.get(other)
         with self.store.connection() as conn:
-            rows = {table: [tuple(row) for row in conn.execute(f'SELECT * FROM {table} WHERE document_id=?', (other,))] for table in ['pages', 'chunks']}
+            rows = {table: [tuple(row) for row in conn.execute(f'SELECT * FROM {table} WHERE document_id=?', (other,))] for table in ['pages', 'chunks', 'source_units', 'document_evidence']}
             target_chunks = [row[0] for row in conn.execute('SELECT chunk_id FROM chunks WHERE document_id=?', (ident,))]
         original = (self.store.originals / (other + '.pdf')).read_bytes()
         result = search_index(self.store, 'ZX768', [other])
         self.assertEqual(self.delete(ident).status_code, 200)
-        self.assertEqual(self.store.get(other), before)
+        after = self.store.get(other)
+        self.assertEqual(before['provenance'].pop('same_bytes_other_documents'), 1)
+        self.assertEqual(after['provenance'].pop('same_bytes_other_documents'), 0)
+        self.assertEqual(after, before)
         self.assertEqual((self.store.originals / (other + '.pdf')).read_bytes(), original)
         self.assertEqual(search_index(self.store, 'ZX768', [other]), result)
         with self.store.connection() as conn:

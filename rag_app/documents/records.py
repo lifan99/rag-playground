@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import sqlite3
+from collections import Counter
 from functools import wraps
 from typing import Any
 from datetime import datetime, timezone
@@ -16,8 +17,9 @@ from .evidence import canonical_json, text_sha256, make_revision
 from hashlib import sha256
 from ..config import ChunkingSpec
 from .processing import parse_pdf
+from .word import parse_docx
 from ..lifecycle import DocumentBusy, gate_for
-from ..safe_paths import absolute_path, identity, open_directory, unlink_originals
+from ..safe_paths import ORIGINAL_MEDIA_TYPES, absolute_path, identity, open_directory, original_suffix, unlink_originals
 
 from pypdf.errors import DependencyError, PdfReadError
 
@@ -25,9 +27,19 @@ from pypdf.errors import DependencyError, PdfReadError
 logger = logging.getLogger(__name__)
 
 
+_DOCUMENT_WITH_PROVENANCE = """
+    SELECT d.*, e.source_sha256, e.revision_id, (
+        SELECT count(*) FROM document_evidence other
+        WHERE other.source_sha256=e.source_sha256 AND other.document_id<>d.document_id
+          AND NOT EXISTS (SELECT 1 FROM document_deletions x WHERE x.document_id=other.document_id)
+    ) AS same_bytes_other_documents
+    FROM documents d LEFT JOIN document_evidence e USING(document_id)
+"""
+
 _FIND_CONTEXT_CHARS = 48
 _LIBRARY_DOCUMENTS = """
     SELECT d.document_id, d.original_filename, d.document_version, d.page_count,
+           COALESCE(json_extract(d.metadata_json, '$.source_format'), 'pdf') AS source_format,
            COALESCE(NULLIF(json_extract(d.metadata_json, '$.title'), ''), d.original_filename) AS title
     FROM documents d
     WHERE d.status='parsed' AND d.index_status='ready'
@@ -115,6 +127,12 @@ class Store:
                   document_id TEXT NOT NULL REFERENCES documents(document_id),
                   page_number INTEGER NOT NULL, text TEXT NOT NULL,
                   PRIMARY KEY(document_id, page_number));
+                CREATE TABLE IF NOT EXISTS source_units (
+                  document_id TEXT NOT NULL, page_number INTEGER NOT NULL,
+                  unit_json TEXT NOT NULL,
+                  PRIMARY KEY(document_id, page_number),
+                  FOREIGN KEY(document_id, page_number) REFERENCES pages(document_id, page_number)
+                    ON DELETE CASCADE);
                 CREATE TABLE IF NOT EXISTS chunks (
                   chunk_id INTEGER PRIMARY KEY,
                   document_id TEXT NOT NULL REFERENCES documents(document_id),
@@ -140,6 +158,8 @@ class Store:
                   page_manifest_json TEXT NOT NULL,
                   revision_id TEXT NOT NULL,
                   chunking_spec_json TEXT);
+                CREATE INDEX IF NOT EXISTS idx_document_evidence_source
+                  ON document_evidence(source_sha256);
             """)
             interrupted = [r[0] for r in c.execute("SELECT document_id FROM documents WHERE status='received'")]
             for ident in interrupted:
@@ -189,7 +209,7 @@ class Store:
         """仅清理失败/中断上传的文件；清理失败提示追加到原错误，不掩盖原错误。"""
         ident = document_id(ident)
         failed = False
-        for suffix in (".part", ".pdf"):
+        for suffix in (".part", *ORIGINAL_MEDIA_TYPES):
             try:
                 (self.originals / (ident + suffix)).unlink(missing_ok=True)
             except OSError as exc:
@@ -197,10 +217,37 @@ class Store:
                 failed = True
         return " 部分临时文件清理失败，请保留文档 ID 排查。" if failed else ""
 
+    def _ordinary_parse_result_after_error(self, ident, expected_status, revision_id, unit_count):
+        """Return the stored result, or authorize cleanup only for an empty received record."""
+        from ..upload_intents import readonly
+
+        try:
+            with readonly(self.db) as db:
+                db.execute('BEGIN')
+                row = db.execute(_DOCUMENT_WITH_PROVENANCE + ' WHERE d.document_id=?', (ident,)).fetchone()
+                counts = db.execute("""
+                    SELECT (SELECT count(*) FROM pages WHERE document_id=:id),
+                           (SELECT count(*) FROM source_units WHERE document_id=:id)
+                    """, {'id': ident}).fetchone()
+                if (row and revision_id is not None and row['revision_id'] == revision_id
+                        and row['status'] == expected_status and row['page_count'] == unit_count
+                        and tuple(counts) == (unit_count, unit_count)):
+                    return self.serialize(row)
+                if (row and row['status'] == 'received' and row['revision_id'] is None
+                        and row['page_count'] is None and row['text'] is None and row['metadata_json'] is None
+                        and tuple(counts) == (0, 0)):
+                    return None
+        except (sqlite3.Error, OSError, TypeError, ValueError) as exc:
+            log_failure("ingest_verify_commit", ident, exc)
+        raise ServiceError(503, "UPLOAD_COMMIT_UNCERTAIN", "解析提交结果未确认，原件已保留，请按文档 ID 核对。", ident)
+
     @document_operation
     def ingest(self, content: bytes, filename: str, source_url: str | None = None,
                version: str | None = None, *, _intent=None) -> dict[str, Any]:
         # 先留下可查询的接收记录；后续失败也能用这个 ID 定位。
+        suffix = original_suffix(filename)
+        if suffix is None:
+            raise ServiceError(415, "UNSUPPORTED_FILE", "请选择 PDF 或 DOCX 文件。")
         ident = _intent.document_id if _intent is not None else str(uuid4())
         timestamp = now()
         if _intent is None:
@@ -217,9 +264,10 @@ class Store:
 
         # 保存原件后再解析；文件与数据库不能共用事务，失败时在下方统一清理。
         parse_commit_started = False
+        revision_id = None
         try:
             partial_path = self.originals / (ident + ".part")
-            original_path = self.originals / (ident + ".pdf")
+            original_path = self.originals / (ident + suffix)
             try:
                 with partial_path.open("xb") as stream:
                     stream.write(content)
@@ -230,14 +278,15 @@ class Store:
                 log_failure("ingest_save_original", ident, exc)
                 raise ServiceError(500, "SAVE_FAILED", "原文件保存失败。", ident) from None
             try:
-                parsed_pdf = parse_pdf(original_path)
-                parsed_pages = parsed_pdf.pages
-                full_text = parsed_pdf.text
+                parsed = parse_docx(original_path) if suffix == ".docx" else parse_pdf(original_path)
+                quality_counts = Counter(unit["quality"] for unit in parsed.units)
                 metadata = {
-                    "source_path": f"data/originals/{ident}.pdf",
-                    "total_pages": len(parsed_pages),
-                    "title": parsed_pdf.title,
-                    "author": parsed_pdf.author,
+                    "source_format": suffix[1:],
+                    "source_path": f"data/originals/{ident}{suffix}",
+                    "total_pages": len(parsed.pages),
+                    "title": parsed.title,
+                    "author": parsed.author,
+                    "quality_counts": dict(quality_counts),
                 }
             except DependencyError as exc:
                 log_failure("ingest_parse", ident, exc)
@@ -247,33 +296,46 @@ class Store:
                 raise ServiceError(500, "INTERNAL_ERROR", "已保存文件无法读取。", ident) from None
             except (PdfReadError, ValueError, TypeError, KeyError, IndexError) as exc:
                 log_failure("ingest_parse", ident, exc)
-                raise ServiceError(422, "PARSE_FAILED", "PDF 无法解析或需要密码，请使用可直接读取的 PDF。", ident) from None
-            if not full_text:
-                raise ServiceError(422, "NO_TEXT", "PDF 未提取到正文；扫描件需要先转换为可提取文字的 PDF。", ident)
+                raise ServiceError(422, "PARSE_FAILED", f"无法解析此 {suffix[1:].upper()}，请核对格式或加密状态。", ident) from None
+            status = "parsed" if parsed.text else "needs_review"
+            if not parsed.text and suffix == ".pdf" and not (quality_counts["needs_ocr"] or quality_counts["review"]):
+                raise ServiceError(422, "NO_TEXT", "PDF 没有可提取的正文或已识别的图像。", ident)
 
             # 页文本、来源指纹和 parsed 状态一起提交，不能留下半份解析结果。
             parse_commit_started = True
             with self.connection() as connection:
                 connection.executemany(
                     "INSERT INTO pages VALUES(?,?,?)",
-                    [(ident, number, body) for number, body in parsed_pages],
+                    [(ident, number, body) for number, body in parsed.pages],
+                )
+                connection.executemany(
+                    "INSERT INTO source_units(document_id,page_number,unit_json) VALUES(?,?,?)",
+                    [(ident, number, canonical_json(unit))
+                     for (number, _), unit in zip(parsed.pages, parsed.units, strict=True)],
                 )
                 source_digest = sha256(content).hexdigest()
-                page_manifest = [[number, text_sha256(body)] for number, body in parsed_pages]
-                revision_id = make_revision(ident, source_digest, parsed_pdf.parser_spec, page_manifest)
+                page_manifest = [[number, text_sha256(body)] for number, body in parsed.pages]
+                revision_id = make_revision(ident, source_digest, parsed.parser_spec, page_manifest)
                 connection.execute(
                     "INSERT INTO document_evidence VALUES(?,1,?,?,?,?,NULL)",
-                    (ident, source_digest, canonical_json(parsed_pdf.parser_spec),
+                    (ident, source_digest, canonical_json(parsed.parser_spec),
                      canonical_json(page_manifest), revision_id),
                 )
                 connection.execute(
-                    "UPDATE documents SET status='parsed',page_count=?,text=?,metadata_json=?,updated_at=? WHERE document_id=?",
-                    (len(parsed_pages), full_text, json.dumps(metadata, ensure_ascii=False), now(), ident),
+                    "UPDATE documents SET status=?,page_count=?,text=?,metadata_json=?,updated_at=? WHERE document_id=?",
+                    (status, len(parsed.pages), parsed.text, canonical_json(metadata), now(), ident),
                 )
                 if _intent is not None:
                     # 解析结果与待投递回执共用本事务，任务入队由提交后的发布流程负责。
-                    _intent.parsed(connection, revision_id)
+                    if status == "needs_review":
+                        _intent.needs_review(connection, revision_id)
+                    else:
+                        _intent.parsed(connection, revision_id)
         except Exception as exc:
+            if _intent is None and parse_commit_started:
+                result = self._ordinary_parse_result_after_error(ident, status, revision_id, len(parsed.pages))
+                if result is not None:
+                    return result
             if _intent is not None and parse_commit_started and _intent.committed():
                 # 提交报错不等于回滚：必须重新读库确认解析和回执是否已一起提交。
                 # 已提交或无法确认时都保留原件，不能按普通上传失败清理。
@@ -323,11 +385,18 @@ class Store:
             error = {"code": row["error_code"], "message": row["error_message"]}
         # 解析完成只说明正文已保存；索引另行建立成功后，文档才可参与检索。
         queryable = row["status"] == "parsed" and row["index_status"] == "ready"
+        metadata = json.loads(row["metadata_json"]) if row["metadata_json"] else None
+        if metadata is not None:
+            # Older evidence predates unit-level quality assessment.
+            metadata.setdefault("source_format", "pdf")
+            metadata.setdefault("quality_counts", {})
         result = {
             "document_id": row["document_id"], "status": row["status"],
             "summary": summary,
-            "metadata": json.loads(row["metadata_json"]) if row["metadata_json"] else None,
-            "provenance": {"source_url": row["source_url"], "document_version": row["document_version"]},
+            "metadata": metadata,
+            "provenance": {"source_url": row["source_url"], "document_version": row["document_version"],
+                           "source_sha256": row["source_sha256"], "revision_id": row["revision_id"],
+                           "same_bytes_other_documents": row["same_bytes_other_documents"]},
             "error": error,
             "index_status": row["index_status"], "index_error": row["index_error"],
             "queryable": queryable,
@@ -343,7 +412,7 @@ class Store:
         with self.connection() as c:
             if c.execute("SELECT 1 FROM document_deletions WHERE document_id=?", (ident,)).fetchone():
                 raise ServiceError(410, "DOCUMENT_DELETED", "文档已删除或删除待完成，原文不可用。", ident)
-            row = c.execute("SELECT * FROM documents WHERE document_id=?", (ident,)).fetchone()
+            row = c.execute(_DOCUMENT_WITH_PROVENANCE + " WHERE d.document_id=?", (ident,)).fetchone()
         if not row:
             raise ServiceError(404, "DOCUMENT_NOT_FOUND", "文档不存在。", ident)
         return self.serialize(row, include_text=include_text)
@@ -353,7 +422,8 @@ class Store:
         where, values = ("WHERE status=?", [status]) if status else ("", [])
         with self.connection() as c:
             total = c.execute(f"SELECT count(*) FROM documents {where}", values).fetchone()[0]
-            rows = c.execute(f"SELECT * FROM documents {where} ORDER BY created_at DESC, document_id ASC LIMIT ? OFFSET ?", values + [limit, offset]).fetchall()
+            rows = c.execute(_DOCUMENT_WITH_PROVENANCE + f" {where} "
+                             "ORDER BY created_at DESC, document_id ASC LIMIT ? OFFSET ?", values + [limit, offset]).fetchall()
         return {"items": [self.serialize(r) for r in rows], "total": total, "limit": limit, "offset": offset}
 
     @document_operation
@@ -394,10 +464,13 @@ class Store:
             # 从指定物理页往后找，每页只给第一次命中的短上下文。SQLite 的字符位置从 1 开始。
             rows = db.execute("""
                 WITH hits AS (
-                    SELECT page_number, text, instr(lower(text), lower(:phrase)) AS pos
-                    FROM pages WHERE document_id=:ident AND page_number>:after
+                    SELECT page_number, text, instr(lower(text), lower(:phrase)) AS pos,
+                           CASE WHEN json_extract(u.unit_json, '$.kind') != 'page'
+                                THEN json_extract(u.unit_json, '$.label') END AS source_label
+                    FROM pages LEFT JOIN source_units u USING(document_id, page_number)
+                    WHERE document_id=:ident AND page_number>:after
                 )
-                SELECT page_number, pos-1 AS start_offset,
+                SELECT page_number, source_label, pos-1 AS start_offset,
                        substr(text, max(1, pos-:radius), min(:radius, pos-1)) AS before,
                        substr(text, pos, length(:phrase)) AS match,
                        substr(text, pos+length(:phrase), :radius) AS after
@@ -424,18 +497,27 @@ class Store:
                 'document_title': (document['metadata'] or {}).get('title') or document['summary']['original_filename'],
                 'document_version': document['provenance']['document_version'],
                 'page_number': number, 'quote': text[max(0, offset - _FIND_CONTEXT_CHARS):end + _FIND_CONTEXT_CHARS],
-                'source_url': document['provenance']['source_url'], 'section': None}
+                'source_url': document['provenance']['source_url'],
+                'section': page['source_unit']['label'] if document['metadata']['source_format'] == 'docx' else None}
 
     @document_operation
     def page(self, ident: str, number: int) -> dict[str, Any]:
         doc = self.get(ident, include_text=False)
-        if doc["status"] != "parsed":
+        if doc["status"] not in ("parsed", "needs_review"):
             raise ServiceError(409, "DOCUMENT_NOT_PARSED", "文档尚未解析成功。", ident)
         with self.connection() as c:
-            row = c.execute("SELECT text FROM pages WHERE document_id=? AND page_number=?", (ident, number)).fetchone()
+            row = c.execute("SELECT p.text, u.unit_json FROM pages p LEFT JOIN source_units u "
+                            "USING(document_id,page_number) WHERE document_id=? AND page_number=?",
+                            (ident, number)).fetchone()
         if row is None:
-            raise ServiceError(404, "PAGE_NOT_FOUND", "该物理页不存在。", ident)
-        return {"document_id": ident, "page_number": number, "text": row[0], "document": doc}
+            raise ServiceError(404, "PAGE_NOT_FOUND", "该原文位置不存在。", ident)
+        if row["unit_json"] is not None:
+            unit = json.loads(row["unit_json"])
+        elif doc["metadata"]["quality_counts"]:
+            raise ServiceError(503, "SOURCE_UNIT_UNAVAILABLE", "原文定位记录缺失。", ident)
+        else:
+            unit = {"kind": "page", "locator": {"page": number}, "label": f"第 {number} 页", "quality": "unassessed"}
+        return {"document_id": ident, "page_number": number, "text": row["text"], "document": doc, "source_unit": unit}
 
 
     def has_deleted_documents(self, ids: set[str]) -> bool:

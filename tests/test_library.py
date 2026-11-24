@@ -45,7 +45,7 @@ class VisitorLibraryTests(unittest.TestCase):
         entry = response.json()["items"][0]
         self.assertEqual(response.json(), {
             "items": [{"title": "泵站手册", "document_id": min(newer, same),
-                       "original_filename": "Atlas_90%.pdf", "document_version": "v2", "page_count": 1}],
+                       "original_filename": "Atlas_90%.pdf", "source_format": "pdf", "document_version": "v2", "page_count": 1}],
             "total": 3, "limit": 1, "offset": 1,
         })
         self.assertEqual(self.client.get("/library/" + entry["document_id"]).json(), entry)

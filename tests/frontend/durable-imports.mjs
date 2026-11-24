@@ -110,6 +110,15 @@ await check('UUID is stored before the first combined POST and storage contains 
   assert.doesNotMatch(element('#uploadRequestsList').innerHTML,/词法索引已就绪/);
 });
 
+await check('a review-only original has a receipt without an index job',async()=>{
+  const pendingReview = receipt({upload_state:'needs_review',state:'needs_review',dispatch_state:'not_ready'});
+  const env = await setup({uploads:[pendingReview]});
+  assert.equal(env.jobs.state().uploads[0].upload_state,'needs_review');
+  assert.match(element('#uploadRequestsList').innerHTML,/待复核/);
+  assert.match(env.jobs.uploadMessage(pendingReview),/暂无可索引正文/);
+  assert.equal(env.calls.some(x=>x.options.method==='POST'),false);
+});
+
 await check('storage failure prevents a new upload POST',async()=>{
   const env=await setup({saved:[REQUEST]});const previous=stored.get(STORAGE);
   env.calls.length=0;storageFails=true;
@@ -392,7 +401,7 @@ await check('a receipt read failure stops polling and manual refresh recovers wi
   assert.equal(env.calls.some(x=>x.options.method==='POST'),false);
 });
 
-await check('documents choose the combined route and freeze queries during the pending POST',async()=>{
+await check('DOCX documents choose the combined route and freeze queries during the pending POST',async()=>{
   reset();const documents=await fresh('documents');const operations=await fresh('operations');
   const pending=deferred(),paths=[],confirmations=[];let requestId;
   window.confirm=message=>{confirmations.push(message);return true;};
@@ -411,7 +420,7 @@ await check('documents choose the combined route and freeze queries during the p
     return notFound();
   };
   await documents.loadDocuments();await settle();
-  const file=new File(['synthetic-only'],'synthetic.pdf',{type:'application/pdf'});
+  const file=new File(['synthetic-only'],'synthetic.docx',{type:'application/vnd.openxmlformats-officedocument.wordprocessingml.document'});
   const upload=element('#fileInput').handlers.get('change')({target:{files:[file]}});
   assert.equal(documents.state().backgroundIndexing,true);
   const allowed=operations.availableOperations({documents:documents.state(),questions:{asking:false},
@@ -421,6 +430,28 @@ await check('documents choose the combined route and freeze queries during the p
   pending.resolve(response(uncertain({request_id:requestId}),202));await upload;await settle();
   assert.deepEqual(paths.filter(x=>x.options.method==='POST').map(x=>x.path),['/document-imports']);
   assert.doesNotMatch(element('#importFeedback').textContent,/词法索引已就绪/);
+});
+
+await check('ordinary upload keeps a review-only original without sending an index request',async()=>{
+  reset();
+  const documents = await fresh('documents'), writes = [];
+  window.confirm = () => true;
+  documents.initDocuments({changed(){},listChanged(){},unavailable(){},can:()=>true});
+  globalThis.fetch = async (path,options={}) => {
+    if (options.method === 'POST') {
+      writes.push(path);
+      return response({document_id:DOC,status:'needs_review',summary:{page_count:1}},201);
+    }
+    if (path === '/health') return response({jobs:{enabled:false},deletion:{pending:0}});
+    if (path.startsWith('/documents?')) return response({items:[],total:0});
+    if (path === '/retrieval/status') return response({vector:{state:'index_missing'}});
+    return notFound();
+  };
+  await documents.loadDocuments();await settle();
+  const file = new File(['synthetic-only'],'synthetic.pdf',{type:'application/pdf'});
+  await element('#fileInput').handlers.get('change')({target:{files:[file]}});
+  assert.deepEqual(writes,['/documents']);
+  assert.match(element('#importFeedback').textContent,/原件已保存，暂无可索引正文/);
 });
 
 console.log(JSON.stringify({tests:results.length,passed:results.length,failed:0,

@@ -4,6 +4,17 @@ from pathlib import Path
 import stat
 
 
+ORIGINAL_MEDIA_TYPES = {
+    ".pdf": "application/pdf",
+    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+}
+
+
+def original_suffix(filename: str) -> str | None:
+    name = filename.lower()
+    return next((suffix for suffix in ORIGINAL_MEDIA_TYPES if name.endswith(suffix)), None)
+
+
 def absolute_path(path):
     # 不先 resolve 跟随符号链接；让后面的逐层 O_NOFOLLOW 检查有机会拒绝它。
     return Path(os.path.abspath(path))
@@ -62,7 +73,7 @@ def unlink_originals(root, root_identity, originals_identity, ident):
         directory_fd = os.open("originals", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=root_fd)
         if identity(directory_fd) != originals_identity:
             raise OSError("Originals directory was replaced")
-        for suffix in (".part", ".pdf"):
+        for suffix in (".part", *ORIGINAL_MEDIA_TYPES):
             name = ident + suffix
             try:
                 item = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
@@ -72,7 +83,7 @@ def unlink_originals(root, root_identity, originals_identity, ident):
                 raise OSError("Unexpected original file type")
             os.unlink(name, dir_fd=directory_fd)
         os.fsync(directory_fd)
-        for suffix in (".part", ".pdf"):
+        for suffix in (".part", *ORIGINAL_MEDIA_TYPES):
             try:
                 os.stat(ident + suffix, dir_fd=directory_fd, follow_symlinks=False)
             except FileNotFoundError:

@@ -108,11 +108,11 @@ function accept(job) {
 }
 function acceptUpload(receipt, expectedId = null) {
   const id = uuid(receipt?.request_id), doc = uuid(receipt?.document_id), jobId = uuid(receipt?.job_id);
-  const uploadStates = ['receiving','parsed','failed','interrupted','deleted'];
+  const uploadStates = ['receiving','parsed','needs_review','failed','interrupted','deleted'];
   const dispatchStates = ['not_ready','pending','publishing','accepted','uncertain','blocked','deleted'];
   if (!id || !doc || !jobId || expectedId && id !== expectedId || receipt.policy_version !== 1
       || !uploadStates.includes(receipt.upload_state) || !dispatchStates.includes(receipt.dispatch_state)
-      || !['receiving','parse_failed','upload_interrupted','pending','publishing','published','dispatch_uncertain','deleted'].includes(receipt.state)
+      || !['receiving','needs_review','parse_failed','upload_interrupted','pending','publishing','published','dispatch_uncertain','deleted'].includes(receipt.state)
       || !['present','missing','unavailable','conflict'].includes(receipt.job_lookup)) {
     throw new Error('上传回执与请求不一致，请保留原请求 ID 刷新核对。');
   }
@@ -226,7 +226,7 @@ export async function uploadImport(body, {requestId = null, confirmed = false} =
   if (deletedUploads.has(id)) { toast('文档已删除；此上传请求 ID 不可再次使用。'); return null; }
   if (replay && uploads.has(id)) { toast('已找到原上传回执；不会重新解析或重试索引。'); return uploads.get(id); }
   if (replay && !uploadRequests.has(id)) throw new Error('请先恢复或核对原上传请求 ID。');
-  if (!confirmed && !hooks.confirm?.(replay ? '使用原上传请求 ID 重放此 PDF ' : '上传此 PDF ')) return null;
+  if (!confirmed && !hooks.confirm?.(replay ? '使用原上传请求 ID 重放此文件 ' : '上传此文件 ')) return null;
   // 发文件前先保存请求 UUID；响应丢失后才能核对原请求，保存失败时不能开始新上传。
   rememberUpload(id, {strict:true}); lastUploadRequestId = id;
   body.set('request_id', id); uploadIssues.delete(id); begin('upload:' + id);
@@ -322,13 +322,14 @@ export function uploadMessage(receipt) {
   if (!receipt) return '上传结果未确认，请用原请求 ID 查询回执。';
   if (receipt.upload_state === 'deleted') return '文档已删除；此上传请求 ID 不可再次使用，也不会重新创建文档。';
   if (receipt.upload_state === 'failed' || receipt.upload_state === 'interrupted') return '上传解析失败或中断，不会自动重新解析。需要重新上传时，请明确开始一次使用新请求 ID 的上传。';
+  if (receipt.upload_state === 'needs_review') return '原件已保存，暂无可索引正文。请打开知识库中的文档核对来源。';
   if (receipt.upload_state === 'receiving') return '上传已登记，解析尚未完成；尚未建立索引。请刷新回执核对。';
-  if (receipt.dispatch_state === 'blocked') return 'PDF 已解析保留，但索引投递被阻止。任务历史缺失或不一致，请维护者核对；不会自动另建任务。';
-  if (receipt.dispatch_state === 'uncertain') return 'PDF 已解析，索引意图已暂停等待确认。先前索引可能已执行、任务历史可能缺失；不会自动再次投递。';
+  if (receipt.dispatch_state === 'blocked') return '文件已解析保留，但索引投递被阻止。任务历史缺失或不一致，请维护者核对；不会自动另建任务。';
+  if (receipt.dispatch_state === 'uncertain') return '文件已解析，索引意图已暂停等待确认。先前索引可能已执行、任务历史可能缺失；不会自动再次投递。';
   if (['pending','publishing'].includes(receipt.dispatch_state)) return durableImports
-    ? 'PDF 已解析保存，索引意图已提交，正在等待服务端投递；尚未确认索引任务完成。无需页面再次提交。'
-    : 'PDF 已解析保存，存在尚未投递的索引意图。后台投递未启用，当前不会自动执行。';
-  if (receipt.dispatch_state === 'accepted') return 'PDF 已解析，索引任务已接受。任务接受不等于索引完成；请核对下方任务及当前文档、检索状态。';
+    ? '文件已解析保存，索引意图已提交，正在等待服务端投递；尚未确认索引任务完成。无需页面再次提交。'
+    : '文件已解析保存，存在尚未投递的索引意图。后台投递未启用，当前不会自动执行。';
+  if (receipt.dispatch_state === 'accepted') return '文件已解析，索引任务已接受。任务接受不等于索引完成；请核对下方任务及当前文档、检索状态。';
   return '上传回执已记录，请刷新核对解析和索引状态。';
 }
 function renderUploads() {
@@ -338,10 +339,10 @@ function renderUploads() {
   if (panel.hidden) return;
   const disabled = pending.size ? 'disabled' : '';
   const unknown = [...uploadRequests].filter(id => !uploads.has(id));
-  list.innerHTML = unknown.map(id => `<article class="index-job" data-upload-request="${id}" data-upload-state="${deletedUploads.has(id) ? 'deleted' : 'unknown'}"><div class="index-job-summary"><strong>${deletedUploads.has(id) ? '上传已删除' : '上传回执未确认'}</strong><p>${esc(uploadIssues.get(id) || '正在查询原请求；刷新或重新打开页面只读取回执，不会重新上传。')}</p><p>上传请求 ID：${id}</p></div><div class="index-job-actions"><button type="button" class="text-button" data-upload-reconcile="${id}" ${disabled}>刷新回执</button>${deletedUploads.has(id) ? '' : `<button type="button" class="secondary-button" data-upload-replay="${id}" ${disabled}>选择原 PDF，以原 ID 重放</button>`}</div></article>`).join('')
+  list.innerHTML = unknown.map(id => `<article class="index-job" data-upload-request="${id}" data-upload-state="${deletedUploads.has(id) ? 'deleted' : 'unknown'}"><div class="index-job-summary"><strong>${deletedUploads.has(id) ? '上传已删除' : '上传回执未确认'}</strong><p>${esc(uploadIssues.get(id) || '正在查询原请求；刷新或重新打开页面只读取回执，不会重新上传。')}</p><p>上传请求 ID：${id}</p></div><div class="index-job-actions"><button type="button" class="text-button" data-upload-reconcile="${id}" ${disabled}>刷新回执</button>${deletedUploads.has(id) ? '' : `<button type="button" class="secondary-button" data-upload-replay="${id}" ${disabled}>选择原文件，以原 ID 重放</button>`}</div></article>`).join('')
     + [...uploads.values()].sort((a,b) => String(b.created_at).localeCompare(String(a.created_at))).map(receipt => {
       const id = receipt.request_id;
-      const title = ({receiving:'已登记 · 解析中',failed:'解析失败',interrupted:'上传中断',deleted:'已删除'})[receipt.upload_state]
+      const title = ({receiving:'已登记 · 解析中',needs_review:'原件已保存 · 待复核',failed:'解析失败',interrupted:'上传中断',deleted:'已删除'})[receipt.upload_state]
         || ({pending:'已解析 · 等待投递',publishing:'已解析 · 投递中',accepted:'已解析 · 任务已接受',uncertain:'已解析 · 投递待确认',blocked:'已解析 · 投递被阻止'})[receipt.dispatch_state] || '上传状态待确认';
       const dispatch = canDispatch(receipt) && !uncertainUploads.has(id)
         ? `<button type="button" class="secondary-button" data-upload-dispatch="${id}" ${disabled}>确认风险并投递</button>` : '';
@@ -374,7 +375,7 @@ function render() {
       const id = job.job_id, failed = ['failed','interrupted'].includes(job.state), disabled = pending.size || uncertainActions.has(id) ? 'disabled' : '';
       const action = !enabled ? '' : job.state === 'queued' ? `<button type="button" class="text-button" data-job-cancel="${id}" ${disabled}>取消索引</button>`
         : failed && !job.payload_error && job.attempts < job.max_attempts ? `<button type="button" class="secondary-button" data-job-retry="${id}" ${disabled}>确认并重试</button>` : '';
-      return `<article class="index-job"><div class="index-job-summary"><strong class="${failed ? 'state-error' : ''}">${esc(labels[job.state] || job.state)}</strong><span class="count-badge">执行 ${esc(job.attempts)} / ${esc(job.max_attempts)}</span><p>${job.state === 'running' ? '已开始执行，不能取消。' : job.state === 'interrupted' ? '索引可能已提交。请核对当前检索状态后决定是否重试。' : job.state === 'cancelled' ? '仅取消索引，原 PDF 仍保留。' : job.state === 'succeeded' ? '这是任务完成记录；当前可检索状态以文档及检索状态为准。' : failed && job.attempts >= job.max_attempts ? '已达到执行次数上限。' : ''}${job.error_code ? ' [' + esc(job.error_code) + ']' : ''}</p>${job.result_error ? `<p class="state-error">任务结果记录损坏 [${esc(job.result_error)}]；请刷新当前文档及检索状态核对。</p>` : ''}${job.payload_error ? `<p class="state-error">任务参数不可用 [${esc(job.payload_error)}]，无法重试。</p>` : ''}${issues.has(id) ? `<p class="state-error">${esc(issues.get(id))}</p>` : ''}<details><summary>任务与文档 ID</summary><p>任务 ID：${id}<br>文档 ID：${esc((job.payload?.document_ids || []).join(', '))}${job.result?.index_id ? '<br>完成时的索引 ID（历史）：' + esc(job.result.index_id) : ''}</p></details></div>${action}</article>`;
+      return `<article class="index-job"><div class="index-job-summary"><strong class="${failed ? 'state-error' : ''}">${esc(labels[job.state] || job.state)}</strong><span class="count-badge">执行 ${esc(job.attempts)} / ${esc(job.max_attempts)}</span><p>${job.state === 'running' ? '已开始执行，不能取消。' : job.state === 'interrupted' ? '索引可能已提交。请核对当前检索状态后决定是否重试。' : job.state === 'cancelled' ? '仅取消索引，原文件 仍保留。' : job.state === 'succeeded' ? '这是任务完成记录；当前可检索状态以文档及检索状态为准。' : failed && job.attempts >= job.max_attempts ? '已达到执行次数上限。' : ''}${job.error_code ? ' [' + esc(job.error_code) + ']' : ''}</p>${job.result_error ? `<p class="state-error">任务结果记录损坏 [${esc(job.result_error)}]；请刷新当前文档及检索状态核对。</p>` : ''}${job.payload_error ? `<p class="state-error">任务参数不可用 [${esc(job.payload_error)}]，无法重试。</p>` : ''}${issues.has(id) ? `<p class="state-error">${esc(issues.get(id))}</p>` : ''}<details><summary>任务与文档 ID</summary><p>任务 ID：${id}<br>文档 ID：${esc((job.payload?.document_ids || []).join(', '))}${job.result?.index_id ? '<br>完成时的索引 ID（历史）：' + esc(job.result.index_id) : ''}</p></details></div>${action}</article>`;
     }).join('') || '<p class="empty-state">暂无索引任务。</p>';
 }
 export function initIndexJobs(callbacks) {

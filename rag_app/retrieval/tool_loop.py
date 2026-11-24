@@ -152,7 +152,8 @@ class ReadTools:
         return self.pack([{
             'citation_id': 0, 'document_id': document_id, 'page_number': page_number,
             'document_title': document['metadata']['title'] or document['summary']['original_filename'],
-            'section': None, 'document_version': document['provenance']['document_version'],
+            'section': page['source_unit']['label'] if document['metadata'].get('source_format') == 'docx' else None,
+            'document_version': document['provenance']['document_version'],
             'source_url': document['provenance']['source_url'], 'quote': page['text'],
         }])
 

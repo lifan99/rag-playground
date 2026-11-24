@@ -35,7 +35,7 @@ function renderRuntime() {
   const comparing = mode === 'compare';
   questions.setComparisonMode(comparing);
   $('#askAction').textContent = visitor ? (mode === 'ask' ? '发送' : '查原文')
-    : comparing ? '对比 PDF' : mode === 'ask' ? '生成回答' : '查找证据';
+    : comparing ? '对比资料' : mode === 'ask' ? '生成回答' : '查找证据';
   $('#compareOptions').hidden = !comparing;
   $('#queryOptions').hidden = comparing;
   $('#strategyOptions').hidden = comparing;
@@ -52,7 +52,7 @@ let citationLink, returnToQuestion = false, replayingSource = false;
 let lastReadMatch = null, citationOrigin = null;
 $('#askPageMatch').addEventListener('click', () => {
   const selected = documents.currentPageSelection();
-  if (!selected || !questions.selectManualMatch(selected.anchor, selected.preview)) return;
+  if (!selected || !questions.selectManualMatch(selected.anchor, selected.preview, selected.sourceLabel)) return;
   returnToQuestion = true;
   if ($('#manualFindDialog').open) $('#manualFindDialog').close();
   article.close();
@@ -132,8 +132,8 @@ function setView(next) {
   $('#askView').hidden = view === 'manage';
   $('#manageView').hidden = view !== 'manage';
   const heading = {
-    ask: ['资料问答', '从资料中找答案', '输入一个问题，点开回答中的页码就能核对原文。'],
-    workbench: ['本地工作台', '问答工作台', '选择资料范围和回答方式，或对比两份 PDF。'],
+    ask: ['资料问答', '从资料中找答案', '输入一个问题，点开回答中的引用就能核对原文。'],
+    workbench: ['本地工作台', '问答工作台', '选择资料范围和回答方式，或对比两份资料。'],
     manage: ['管理', '管理知识库与模型', '本地单用户演示；管理视图不代表账号权限。'],
   }[view];
   $('#breadcrumbCurrent').textContent = heading[0];
@@ -193,7 +193,7 @@ document.addEventListener('click', event => {
 $('#helpBtn').addEventListener('click', () => {
   setMenu(false);
   $('#infoTitle').textContent = '使用说明';
-  $('#infoContent').innerHTML = '<ol><li>直接提问，查看原文证据和物理页引用。</li><li>需要生成回答时，由维护者在管理页配置模型并确认服务开关。</li><li>导入、删除文档和检索高级设置都在管理页。</li></ol><p>生成回答支持连续对话：历史保存在本机，最近最多 4 轮有效背景会随追问发送。旧引用不能替代本轮证据；重启不自动继续调用。原文证据检索仍独立提交。</p><p>Ctrl / ⌘ + Enter 提交；Ctrl / ⌘ + K 筛选文档；Esc 关闭弹窗或侧栏。</p>';
+  $('#infoContent').innerHTML = '<ol><li>直接提问，查看原文证据和来源位置。</li><li>需要生成回答时，由维护者在管理页配置模型并确认服务开关。</li><li>导入、删除文档和检索高级设置都在管理页。</li></ol><p>生成回答支持连续对话：历史保存在本机，最近最多 4 轮有效背景会随追问发送。旧引用不能替代本轮证据；重启不自动继续调用。原文证据检索仍独立提交。</p><p>Ctrl / ⌘ + Enter 提交；Ctrl / ⌘ + K 筛选文档；Esc 关闭弹窗或侧栏。</p>';
   $('#infoDialog').showModal();
 });
 window.addEventListener('hashchange', () => setView(location.hash.slice(1)));

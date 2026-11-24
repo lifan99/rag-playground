@@ -78,7 +78,7 @@ def citations(rows):
             'document_id': row['document_id'],
             'document_title': json.loads(row['metadata_json']).get('title') or row['original_filename'],
             'page_number': row['page_number'],
-            'section': None,
+            'section': row.get('source_section'),
             'document_version': row['document_version'],
             'source_url': row['source_url'],
             'quote': row['text'],
@@ -133,9 +133,12 @@ def _search(store, question, ids, mode, encoder, trace, snapshot=None, priority_
         source_chunks = [dict(row) for row in connection.execute('''SELECT ch.*, d.original_filename,d.metadata_json,
             d.source_url,d.document_version,p.text AS page_text,e.document_id AS evidence_document_id,
             e.identity_version,e.source_sha256,e.parser_spec_json,e.page_manifest_json,e.revision_id,
-            e.chunking_spec_json AS evidence_chunking_spec_json
+            e.chunking_spec_json AS evidence_chunking_spec_json,
+            CASE WHEN json_extract(d.metadata_json, '$.source_format')='docx'
+                 THEN json_extract(u.unit_json, '$.label') END AS source_section
             FROM chunks ch JOIN documents d ON d.document_id=ch.document_id
             JOIN pages p ON p.document_id=ch.document_id AND p.page_number=ch.page_number
+            LEFT JOIN source_units u ON u.document_id=ch.document_id AND u.page_number=ch.page_number
             LEFT JOIN document_evidence e ON e.document_id=ch.document_id
             WHERE d.status='parsed' AND d.index_status='ready'
             AND NOT EXISTS(SELECT 1 FROM document_deletions x WHERE x.document_id=d.document_id)

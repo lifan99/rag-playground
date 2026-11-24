@@ -27,6 +27,7 @@ from starlette.formparsers import MultiPartException
 
 from .documents.records import Store, document_id, log_failure
 from .errors import ServiceError
+from .safe_paths import ORIGINAL_MEDIA_TYPES, original_suffix
 from .model_session import COOKIE, PROVIDERS, ModelSettings, ModelSessionStore
 from .retrieval.model_call import ModelClient, cancellable_call
 from .answering import answer_question, retrieve_evidence
@@ -354,7 +355,7 @@ def create_app(data_dir=None, frontend=None, max_file_bytes=MAX_FILE_BYTES, *, t
                 except ServiceError as exc:
                     log_failure("delete_recovery", ident, exc)
 
-    app = FastAPI(title="知援本地 PDF 证据服务", lifespan=lifespan)
+    app = FastAPI(title="知援本地文档证据服务", lifespan=lifespan)
     app.state.store = store
     app.state.generation_enabled = bool(generation_enabled)
     app.state.model_sessions = sessions
@@ -518,7 +519,7 @@ def create_app(data_dir=None, frontend=None, max_file_bytes=MAX_FILE_BYTES, *, t
         try:
             return await run_owned(worker.queue.cancel, job['job_id'])
         except JobConflict:
-            raise ServiceError(409, 'JOB_CONFLICT', '仅可取消尚未领取的任务；原 PDF 不会删除。') from None
+            raise ServiceError(409, 'JOB_CONFLICT', '仅可取消尚未领取的任务。原件将保留。') from None
 
     @app.post('/jobs/{ident}/retry')
     async def retry_job(ident: str, body: EmptyBody):
@@ -578,8 +579,9 @@ def create_app(data_dir=None, frontend=None, max_file_bytes=MAX_FILE_BYTES, *, t
             filename = "".join(char for char in filename if ord(char) >= 32).strip()
             if not filename or len(filename) > 250:
                 raise ServiceError(422, "INVALID_REQUEST", "文件名为空或过长。")
-            if not filename.lower().endswith(".pdf"):
-                raise ServiceError(415, "UNSUPPORTED_FILE", "仅接收 PDF 文件。")
+            # Office 客户端也可能上报通用 MIME。用白名单扩展名选择解析器，由解析器核实实际内容。
+            if original_suffix(filename) is None:
+                raise ServiceError(415, "UNSUPPORTED_FILE", "支持上传 PDF 和 DOCX 文件。")
             provenance = {}
             for name, limit in (("source_url", 2048), ("document_version", 100)):
                 value = form.get(name, "")
@@ -672,7 +674,7 @@ def create_app(data_dir=None, frontend=None, max_file_bytes=MAX_FILE_BYTES, *, t
         return store.find_in_manual(ident, phrase, after_page, limit)
 
     @app.get("/documents", response_model=DocumentListResponse)
-    def documents(request: Request, limit: int = Query(20, ge=1, le=100), offset: int = Query(0, ge=0), status: Literal["received", "parsed", "failed"] | None = None):
+    def documents(request: Request, limit: int = Query(20, ge=1, le=100), offset: int = Query(0, ge=0), status: Literal["received", "parsed", "needs_review", "failed"] | None = None):
         if set(request.query_params) - {"limit", "offset", "status"}:
             raise ServiceError(422, "INVALID_REQUEST", "包含不支持的列表参数。")
         return store.list(limit, offset, status)
@@ -714,19 +716,25 @@ def create_app(data_dir=None, frontend=None, max_file_bytes=MAX_FILE_BYTES, *, t
     @app.get("/documents/{ident}/pages/{page_number}", response_model=PageResponse)
     def page(ident: str, page_number: int):
         if page_number < 1:
-            raise ServiceError(422, "INVALID_REQUEST", "物理页码从 1 开始。")
+            raise ServiceError(422, "INVALID_REQUEST", "来源位置序号从 1 开始。")
         return store.page(document_id(ident), page_number)
 
     @app.get("/documents/{ident}/file")
     def original(ident: str):
         ident = document_id(ident)
         doc = store.get(ident, include_text=False)
-        if doc["status"] != "parsed":
-            raise ServiceError(409, "DOCUMENT_NOT_PARSED", "文档尚未解析成功。", ident)
-        path = store.originals / (ident + ".pdf")
+        if doc["status"] not in ("parsed", "needs_review"):
+            raise ServiceError(409, "DOCUMENT_NOT_PARSED", "文档尚未完成解析。", ident)
+        filename = doc["summary"]["original_filename"]
+        # The parser that saved the original determines its type, including historical PDFs.
+        suffix = "." + doc["metadata"]["source_format"]
+        if suffix not in ORIGINAL_MEDIA_TYPES:
+            raise ServiceError(404, "ORIGINAL_NOT_FOUND", "原件格式无法确认。", ident)
+        path = store.originals / (ident + suffix)
         if not path.is_file():
-            raise ServiceError(404, "ORIGINAL_NOT_FOUND", "原 PDF 不可用，已保存的页级正文仍可核对。", ident)
-        return FileResponse(path, media_type="application/pdf", filename=doc["summary"]["original_filename"], content_disposition_type="inline")
+            raise ServiceError(404, "ORIGINAL_NOT_FOUND", "原件不可用。", ident)
+        return FileResponse(path, media_type=ORIGINAL_MEDIA_TYPES[suffix], filename=filename,
+                            content_disposition_type="inline" if suffix == ".pdf" else "attachment")
 
     @app.post("/documents/{ident}/index", response_model=DocumentResponse)
     async def build_index(ident: str, body: EmptyBody):
@@ -756,7 +764,7 @@ def create_app(data_dir=None, frontend=None, max_file_bytes=MAX_FILE_BYTES, *, t
     def enqueue_index_now(ident, request_id):
         document = store.get(ident, include_text=False)
         if document['status'] != 'parsed':
-            raise ServiceError(409, 'DOCUMENT_NOT_PARSED', '请先完成 PDF 解析。', ident)
+            raise ServiceError(409, 'DOCUMENT_NOT_PARSED', '请先完成文档解析。', ident)
         try:
             job = worker.queue.enqueue([ident], request_id=request_id)
         except JobConflict:

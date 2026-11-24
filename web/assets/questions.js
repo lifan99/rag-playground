@@ -1,4 +1,4 @@
-import {$, esc, safeUrl, docTitle, toast, rememberQuestion, history, clearHistory} from './ui.js';
+import {$, esc, safeUrl, docTitle, isWordDocument, toast, rememberQuestion, history, clearHistory} from './ui.js';
 import {api, jsonPost} from './http.js';
 import {strategyNames, toolActions, retryActions} from './tool-actions.js';
 
@@ -76,12 +76,12 @@ export function updateScope(records = scopeRecords) {
     const saved = select.value, label = select.selectedOptions[0]?.textContent;
     const current = records.find(doc => doc.document_id === saved);
     const unavailable = hooks.isUnavailable(saved) || (current && !current.queryable);
-    select.innerHTML = '<option value="">选择已就绪的 PDF</option>' + records.filter(doc => doc.queryable && !hooks.isUnavailable(doc.document_id)).map(doc => `<option value="${esc(doc.document_id)}">${esc(doc.summary.original_filename)} · ${esc(docTitle(doc))}</option>`).join('');
+    select.innerHTML = '<option value="">选择已就绪的资料</option>' + records.filter(doc => doc.queryable && !hooks.isUnavailable(doc.document_id)).map(doc => `<option value="${esc(doc.document_id)}">${esc(doc.summary.original_filename)} · ${esc(docTitle(doc))}</option>`).join('');
     if (saved && !current && !unavailable && label) select.add(new Option(label, saved));
     if (!unavailable && [...select.options].some(option => option.value === saved)) select.value = saved;
   }
   const ready = records.filter(doc => doc.queryable && !hooks.isUnavailable(doc.document_id)).length;
-  if ($('#compareAvailability')) $('#compareAvailability').textContent = ready < 2 ? '本页不足两篇已就绪 PDF；可在管理页切换文档页，或上传并完成索引后刷新。跨页已选文档会保留。' : '可选择本页文档；跨页已选文档会保留。对比问题会保留在输入框中。';
+  if ($('#compareAvailability')) $('#compareAvailability').textContent = ready < 2 ? '本页不足两篇已就绪资料；可在管理页切换文档页，或上传并完成索引后刷新。跨页已选文档会保留。' : '可选择本页文档；跨页已选文档会保留。对比问题会保留在输入框中。';
 }
 export function invalidateDocument(ident) {
   let changed = false;
@@ -125,13 +125,13 @@ function submissionContext(submission) {
       const key = cited.start_offset === undefined ? submission.sourceAnchor.turn_id + ':' + cited.citation_id
         : 'match:' + cited.document_id + ':' + cited.page_number + ':' + cited.start_offset + ':' + cited.quote.length;
       const label = cited.start_offset === undefined ? '关于' + anchorPage(cited) + ' · 引用 [' + cited.citation_id + ']'
-        : '关于第 ' + cited.page_number + ' 页的「' + cited.quote + '」';
+        : '关于' + citationPosition(cited) + '的「' + cited.quote + '」';
       currentCitations.set(key, cited);
       context = `<button type="button" class="text-button source-anchor-link" data-citation-id="${esc(key)}">${esc(label)}</button>`;
     }
     return `<div class="chat-user visitor-question"><small>你</small>${context}<p>${esc(submission.question)}</p></div>`;
   }
-  if (submission.mode === 'compare') return `<section class="qa-submission-context" data-submission-context aria-label="本次对比"><p><strong>对比问题：</strong>${esc(submission.question)}</p><p><strong>PDF A：</strong>${esc(submission.labels[0])}</p><p><strong>PDF B：</strong>${esc(submission.labels[1])}</p><p>按问题检索的证据对比 · ${esc(retrievalNames[submission.retrievalMode])}</p></section>`;
+  if (submission.mode === 'compare') return `<section class="qa-submission-context" data-submission-context aria-label="本次对比"><p><strong>对比问题：</strong>${esc(submission.question)}</p><p><strong>资料 A：</strong>${esc(submission.labels[0])}</p><p><strong>资料 B：</strong>${esc(submission.labels[1])}</p><p>按问题检索的证据对比 · ${esc(retrievalNames[submission.retrievalMode])}</p></section>`;
   return `<section class="qa-submission-context" data-submission-context aria-label="本次提交"><p><strong>本次问题：</strong><span data-submitted-question>${esc(submission.question)}</span></p>
     <p><strong>文档范围：</strong><span data-submitted-scope>${esc(submission.scopeLabel)}</span>${submission.scope === 'all' ? '' : `<small>文档 ID：${esc(submission.scope)}</small>`}</p>
     <p><strong>提交模式：</strong><span data-submitted-mode>${submission.mode === 'ask' ? '生成回答' : '原文证据'} · ${esc(retrievalNames[submission.retrievalMode])}</span>${submission.mode === 'ask' && submission.strategy !== 'fixed' ? `<small>${esc(strategyNames[submission.strategy])}</small>` : ''}</p></section>`;
@@ -149,11 +149,11 @@ function renderComparison(result, submission) {
   sources.forEach(c => currentCitations.set('compare:' + c.citation_id, c));
   const cell = value => `<p>${esc(value.text)}</p>${value.citation_ids.map(id => {
     const c = sources.find(source => source.citation_id === id);
-    return c ? `<button class="inline-citation" data-citation-id="compare:${id}">${c.side.toUpperCase()} · 物理第 ${c.page_number} 页 [${id}]</button>` : '';
+    return c ? `<button class="inline-citation" data-citation-id="compare:${id}">${c.side.toUpperCase()} · ${esc(citationPosition(c))} [${id}]</button>` : '';
   }).join(' ')}`;
-  const table = result.rows.length ? `<div class="comparison-table-wrap"><table class="comparison-table"><caption>PDF 证据对比表</caption><thead><tr><th scope="col">对比点</th><th scope="col">PDF A 内容</th><th scope="col">PDF B 内容</th><th scope="col">差异结论</th></tr></thead><tbody>${result.rows.map(row => `<tr><th scope="row">${esc(row.topic)}</th><td data-label="PDF A 内容">${cell(row.a)}</td><td data-label="PDF B 内容">${cell(row.b)}</td><td data-label="差异结论">${cell(row.difference)}</td></tr>`).join('')}</tbody></table></div>` : '<div class="qa-empty-state"><h3>两侧均未找到依据</h3><p>请具体描述要比较的主题，或更换文档后重新提交；不能据此判断两篇文档相同。</p></div>';
-  const evidence = sources.map(c => `<article class="response-source evidence-item"><h3><button class="evidence-open" data-citation-id="compare:${c.citation_id}">${c.side.toUpperCase()} [${c.citation_id}] ${esc(c.document_title)} · 物理第 ${c.page_number} 页 ↗</button></h3><details><summary>查看原文证据</summary><blockquote class="quote-text">${esc(c.quote)}</blockquote></details></article>`).join('');
-  $('#answerPanel').innerHTML = submissionContext(submission) + '<div class="qa-result-header"><h2>PDF 对比</h2><span class="result-label">请核对两侧引用</span></div>' + `<p class="qa-answer-note">${esc(result.notice)}</p>` + table + (sources.length ? `<section class="qa-evidence" aria-label="对比来源">${evidence}</section>` : '');
+  const table = result.rows.length ? `<div class="comparison-table-wrap"><table class="comparison-table"><caption>资料证据对比表</caption><thead><tr><th scope="col">对比点</th><th scope="col">资料 A 内容</th><th scope="col">资料 B 内容</th><th scope="col">差异结论</th></tr></thead><tbody>${result.rows.map(row => `<tr><th scope="row">${esc(row.topic)}</th><td data-label="资料 A 内容">${cell(row.a)}</td><td data-label="资料 B 内容">${cell(row.b)}</td><td data-label="差异结论">${cell(row.difference)}</td></tr>`).join('')}</tbody></table></div>` : '<div class="qa-empty-state"><h3>两侧均未找到依据</h3><p>请具体描述要比较的主题，或更换文档后重新提交；不能据此判断两篇文档相同。</p></div>';
+  const evidence = sources.map(c => `<article class="response-source evidence-item"><h3><button class="evidence-open" data-citation-id="compare:${c.citation_id}">${c.side.toUpperCase()} [${c.citation_id}] ${esc(c.document_title)} · ${esc(citationPosition(c))} ↗</button></h3><details><summary>查看原文证据</summary><blockquote class="quote-text">${esc(c.quote)}</blockquote></details></article>`).join('');
+  $('#answerPanel').innerHTML = submissionContext(submission) + '<div class="qa-result-header"><h2>资料对比</h2><span class="result-label">请核对两侧引用</span></div>' + `<p class="qa-answer-note">${esc(result.notice)}</p>` + table + (sources.length ? `<section class="qa-evidence" aria-label="对比来源">${evidence}</section>` : '');
   document.body.classList.add('has-results'); $('#answerPanel').hidden = false;
 }
 export function canAskAboutMatch(id) {
@@ -162,9 +162,9 @@ export function canAskAboutMatch(id) {
     && (!conversation || conversation.settings.generation_strategy === 'fixed')
     && ids?.length === 1 && ids[0] === id && !hooks.isUnavailable(id) && !hooks.visitorScopeUnavailable?.(id);
 }
-export function selectManualMatch(anchor, preview = '') {
+export function selectManualMatch(anchor, preview = '', sourceLabel = '') {
   if (!canAskAboutMatch(anchor.document_id)) return false;
-  questionAnchor = {...anchor, preview};
+  questionAnchor = {...anchor, preview, sourceLabel};
   const last = conversation?.turns.at(-1);
   if (!$('#questionInput').value.trim() && last?.result?.outcome === 'insufficient_evidence') {
     $('#questionInput').value = last.question;
@@ -176,14 +176,21 @@ function anchorCitation(anchor) {
   if (anchor.match) {
     const ids = visitorLibraryContext().documentIds;
     if (anchor.unavailableForFollowup || ids?.length !== 1 || ids[0] !== anchor.document_id || hooks.isUnavailable(anchor.document_id)) return null;
-    return {document_id:anchor.document_id, page_number:anchor.page_number, start_offset:anchor.start_offset, quote:anchor.match};
+    return {document_id:anchor.document_id, page_number:anchor.page_number, start_offset:anchor.start_offset, quote:anchor.match, section:anchor.sourceLabel};
   }
   const turn = conversation?.turns.find(item => item.id === anchor.turn_id);
   if (turn?.status !== 'completed' || turn.result?.outcome !== 'answered') return null;
   return turn.result.citations.find(item => item.citation_id === anchor.citation_id && !item.unavailableForFollowup && !hooks.isUnavailable(item.document_id));
 }
+function citationPosition(citation) {
+  if (citation.section) return citation.section;
+  const record = scopeRecords.find(doc => doc.document_id === citation.document_id)
+    || (visitorDocument?.document_id === citation.document_id ? visitorDocument : null);
+  if (citation.start_offset !== undefined && !record) return '原文位置 ' + citation.page_number;
+  return isWordDocument(record) ? '正文位置 ' + citation.page_number : '第 ' + citation.page_number + ' 页';
+}
 function anchorPage(citation) {
-  return `《${citation.document_title}》第 ${citation.page_number} 页`;
+  return `《${citation.document_title}》${citationPosition(citation)}`;
 }
 function draftCitation() {
   if (!questionAnchor || !isVisitor() || openingConversation || resumeId) return null;
@@ -198,7 +205,7 @@ export function renderQuestionComposer() {
   $('#openQuestionAnchor').hidden = !citation;
   if (questionAnchor) {
     if (!citation) label = '所选原文已不可用，请重新选取或取消。';
-    else label = questionAnchor.match ? '关于物理第 ' + citation.page_number + ' 页的「' + citation.quote + '」'
+    else label = questionAnchor.match ? '关于' + citationPosition(citation) + '的「' + citation.quote + '」'
       : '追问原文：' + anchorPage(citation);
   }
   $('#questionAnchorLabel').textContent = label;
@@ -210,7 +217,7 @@ export function renderQuestionComposer() {
   if (visitor) hooks.renderLibraryScope?.();
   const followup = visitor && mode === 'ask' && !!conversation?.turns.length;
   $('#questionLabel').textContent = followup ? '继续追问' : '你的问题';
-  $('#questionInput').placeholder = mode === 'compare' ? '例如：比较两篇 PDF 中的索引方式、适用场景和限制…'
+  $('#questionInput').placeholder = mode === 'compare' ? '例如：比较两份资料 中的索引方式、适用场景和限制…'
     : visitor && questionAnchor ? '关于这段原文，你想问什么？'
     : followup ? '接着上一个回答，写下你的问题…' : visitor ? '输入术语、报错，或你想核对的操作步骤…' : '描述问题，或继续追问…';
 }
@@ -218,7 +225,7 @@ function visitorAnswer(result, citations, found, turnId, submission) {
   const title = {evidence_found:'找到的原文', needs_clarification:'需要补充信息', insufficient_evidence:'资料依据不足'}[result.outcome];
   const evidence = citations.map(c => {
     const follow = turnId && !c.unavailableForFollowup ? ` <button type="button" class="text-button source-followup" data-anchor-citation="${esc(turnId)}:${c.citation_id}" aria-label="就${esc(anchorPage(c))}的引用 [${c.citation_id}] 追问">就这段追问</button>` : '';
-    return `<li><button type="button" class="evidence-open" data-citation-id="${c.citation_id}">[${c.citation_id}] ${esc(c.document_title)} · 第 ${c.page_number} 页 ↗</button>${follow}${found ? `<blockquote class="quote-text">${esc(c.quote)}</blockquote>` : ''}</li>`;
+    return `<li><button type="button" class="evidence-open" data-citation-id="${c.citation_id}">[${c.citation_id}] ${esc(c.document_title)} · ${esc(citationPosition(c))} ↗</button>${follow}${found ? `<blockquote class="quote-text">${esc(c.quote)}</blockquote>` : ''}</li>`;
   }).join('');
   let find = '';
   const ids = visitorLibraryContext().documentIds;
@@ -254,7 +261,7 @@ function renderResult(result, submission, turnId = null) {
   const sourceCards = sources.map(citation => {
     const sourceUrl = safeUrl(citation.source_url);
     const quote = `<blockquote class="quote-text">${esc(citation.quote)}</blockquote>`;
-    return `<article class="response-source evidence-item"><h3><button class="evidence-open" data-citation-id="${citation.citation_id}">[${citation.citation_id}] ${esc(citation.document_title)} · 物理第 ${citation.page_number} 页 ↗</button></h3>
+    return `<article class="response-source evidence-item"><h3><button class="evidence-open" data-citation-id="${citation.citation_id}">[${citation.citation_id}] ${esc(citation.document_title)} · ${esc(citationPosition(citation))} ↗</button></h3>
       ${found ? quote : ''}<details class="source-details"><summary>${found ? '来源信息' : '证据片段与来源信息'}</summary>${found ? '' : quote}
       <dl class="source-metadata"><dt>版本</dt><dd>${esc(citation.document_version || '未提供')}</dd><dt>章节</dt><dd>${esc(citation.section || '未提供')}</dd></dl>
       ${sourceUrl ? `<a href="${esc(sourceUrl)}" target="_blank" rel="noopener noreferrer">查看登记的来源 ↗</a>` : '<p>来源地址未提供</p>'}</details></article>`;
@@ -293,7 +300,7 @@ function renderPanel(view) {
   } else if (kind === 'invalid') {
     message = '<div class="qa-empty-state"><h3>引用文档已删除或撤下</h3><p>先前结果已清除，请重新查询。</p></div>';
   } else {
-    message = `<div class="qa-empty-state" role="status"><h3>${submission.mode === 'compare' ? '正在分别检索两篇 PDF 并生成对比…' : submission.mode === 'ask' ? '正在检索并生成回答…' : '正在检索 PDF 原文…'}</h3><p>请稍候，本次请求不会重复提交。</p></div>`;
+    message = `<div class="qa-empty-state" role="status"><h3>${submission.mode === 'compare' ? '正在分别检索两份资料 并生成对比…' : submission.mode === 'ask' ? '正在检索并生成回答…' : '正在检索 资料原文…'}</h3><p>请稍候，本次请求不会重复提交。</p></div>`;
   }
   $('#answerPanel').innerHTML = submissionContext(submission) + message;
   $('#answerPanel').hidden = false;
@@ -434,12 +441,12 @@ export async function runQuestion() {
   }
   if (mode === 'compare') {
     submission.documentIds = [$('#compareA').value, $('#compareB').value];
-    submission.labels = [$('#compareA').selectedOptions[0]?.textContent || 'PDF A', $('#compareB').selectedOptions[0]?.textContent || 'PDF B'];
+    submission.labels = [$('#compareA').selectedOptions[0]?.textContent || '资料 A', $('#compareB').selectedOptions[0]?.textContent || '资料 B'];
     if (submission.documentIds.some(id => !id || hooks.isUnavailable(id)) || submission.documentIds[0] === submission.documentIds[1]) {
-      toast('请选择两篇不同的已就绪 PDF。'); return;
+      toast('请选择两篇不同的已就绪资料。'); return;
     }
   }
-  // 检索、问答和 PDF 对比共用序号；回包与收尾都须核对，旧请求不能覆盖结果或解除新请求的忙碌状态。
+  // 检索、问答和 资料对比共用序号；回包与收尾都须核对，旧请求不能覆盖结果或解除新请求的忙碌状态。
   const sequence = ++questionSequence;
   activeSubmission = submission;
   if (!conversation || mode === 'compare') currentCitations.clear();

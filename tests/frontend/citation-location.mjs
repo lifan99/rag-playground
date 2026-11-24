@@ -187,6 +187,37 @@ await check('ordinary document open and rendered page controls clear citation po
   assert.equal(scrolls.length,2);
 });
 
+await check('DOCX citations highlight the row and link to a versioned original without a PDF page anchor',async()=>{
+  const documents = await setupDocuments();
+  const doc = metadata();
+  doc.metadata.source_format = 'docx';
+  doc.provenance.same_bytes_other_documents = 2;
+  doc.summary.original_filename = 'plan.docx';
+  const text = '华东 · FY25（万元） 21.4';
+  const unit = {kind:'table_row',label:'表 1，第 2 行',quality:'ready',
+    cells:[{column:3,column_span:1,header:'FY25（万元）',value:'21.4'}]};
+  fetchHandler = async () => response({document:doc,source_unit:unit,text});
+  await documents.openArticle(DOC,2,citation('21.4',1,2));
+  assert.equal(mark().textContent,'21.4');
+  const html = element('#articleContent').innerHTML;
+  assert.match(html,/表 1，第 2 行/);assert.match(html,/版本 v1/);
+  assert.match(html,/另有 2 条文档记录的原件字节完全相同/);
+  assert.match(html,/<th scope="row">3<\/th><td>FY25（万元）<\/td><td>21.4<\/td>/);
+  assert.ok(html.includes('href="/documents/' + DOC + '/file" download'));
+  assert.doesNotMatch(html,/物理第|#page=/);
+});
+
+await check('a review-only scanned PDF can be opened on its original physical page',async()=>{
+  const documents = await setupDocuments();
+  const doc = {...metadata(),status:'needs_review',queryable:false};
+  fetchHandler = async () => response({document:doc,source_unit:{quality:'needs_ocr'},text:''});
+  await documents.openArticle(DOC,2);
+  const html = element('#articleContent').innerHTML;
+  assert.match(html,/物理第 2 \/ 3 页/);assert.match(html,/待识别/);
+  assert.ok(html.includes('href="/documents/' + DOC + '/file#page=2"'));
+  assert.doesNotMatch(html,/data-upload|data-index=/);
+});
+
 await check('same-page newer citation wins when an earlier page response arrives later',async()=>{
   const documents=await setupDocuments(),old=deferred();let pageCalls=0;
   fetchHandler=path=>Promise.resolve(path.includes('/pages/')?(++pageCalls===1?old.promise:response({document:metadata(),text:'FIRST then SECOND'})):response(metadata()));
@@ -252,6 +283,15 @@ await check('evidence cards and answer inline references pass the current full c
     assert.equal(button.hasAttribute('data-quote'),false);await click(button);}
   assert.deepEqual(opened,[item,item]);
   assert.doesNotMatch(element('#answerPanel').innerHTML,/<b>quote<\/b>/);
+});
+
+await check('Word search results show the stored structural citation label',async()=>{
+  const {questions} = await setupQuestions();
+  const item = {...citation('21.4'),section:'表 1，第 2 行'};
+  fetchHandler = async () => response(result([item]));
+  await questions.runQuestion();
+  assert.match(buttonWithClass('#answerPanel','evidence-open').textContent,/表 1，第 2 行/);
+  assert.doesNotMatch(buttonWithClass('#answerPanel','evidence-open').textContent,/第 1 页/);
 });
 
 await check('new question and a replacement request clear old citation mappings before the response',async()=>{
@@ -322,7 +362,7 @@ await check('comparison refuses missing or same selections before HTTP and provi
 
 await check('comparison loading stop late-result and error paths retain input without stale citation actions',async()=>{
   const {questions,opened}=await setupQuestions();chooseComparison();const late=deferred();fetchHandler=()=>late.promise;
-  const running=questions.runQuestion();assert.match(element('#answerPanel').innerHTML,/正在分别检索两篇 PDF/);
+  const running=questions.runQuestion();assert.match(element('#answerPanel').innerHTML,/正在分别检索两份资料/);
   questions.stopQuestion();late.resolve(response(comparison()));await running;await click(node({'data-citation-id':'compare:1'}));
   assert.equal(opened.length,0);assert.match(element('#answerPanel').innerHTML,/已停止等待/);
   fetchHandler=async()=>response({error:{code:'DOCUMENT_NOT_QUERYABLE',message:'文档尚未就绪'}},409);
