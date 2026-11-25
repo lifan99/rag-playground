@@ -98,7 +98,7 @@ def status(store, encoder=None):
     return {key: result[key] for key in ('index_id', 'lexical', 'chunking')} | {'vector': vector}
 
 
-def rebuild(store, document_ids=None, *, encoder=None, splitter=None, lexical=None):
+def rebuild(store, document_ids=None, *, encoder=None, splitter=None, lexical=None, _legacy_scoped_override=False):
     """The index rebuild entry point; no staging, publish or resume phase.
 
     The local server owns its process lock; the offline CLI takes that same lock.
@@ -107,21 +107,25 @@ def rebuild(store, document_ids=None, *, encoder=None, splitter=None, lexical=No
     """
     try:
         with store.gate.exclusive():
-            return _rebuild(store, document_ids, encoder, splitter, lexical or store.lexical)
+            return _rebuild(store, document_ids, encoder, splitter, lexical, _legacy_scoped_override)
     except DocumentBusy:
         raise ServiceError(409, 'DOCUMENT_BUSY', '已有文档操作或查询，请完成后重试索引。') from None
     except (sqlite3.Error, OSError, MemoryError) as error:
         raise ServiceError(503, 'INDEX_BUILD_FAILED', '索引未完成，原资料与上次已提交索引保留，可手动重试。') from error
 
 
-def _rebuild(store, document_ids, encoder, splitter, lexical):
+def _rebuild(store, document_ids, encoder, splitter, lexical, legacy_scoped_override):
     # 阶段一：读取并验证来源快照；document_ids 只限定重新切分的文档。
-    if lexical not in ('tf', 'legacy_unique', 'tf_technical'):
-        raise ValueError('Unknown lexical mode')
     if document_ids is not None:
         document_ids = [str(UUID(value)) for value in document_ids]
     with store.connection() as connection:
         connection.execute('BEGIN')
+        active = connection.execute('SELECT index_id,lexical FROM index_metadata WHERE singleton=1').fetchone()
+        active_mode = active['lexical'] if active['index_id'] is not None else None
+        if lexical is None:
+            lexical = store.lexical if active_mode is None else active_mode
+        if lexical not in ('tf', 'legacy_unique', 'tf_technical'):
+            raise ValueError('Unknown lexical mode')
         eligible_document_ids = {r[0] for r in connection.execute("""SELECT document_id FROM documents d
             WHERE status='parsed' AND NOT EXISTS(SELECT 1 FROM document_deletions x WHERE x.document_id=d.document_id)""")}
         rechunk_document_ids = set(document_ids) if document_ids is not None else eligible_document_ids
@@ -134,6 +138,8 @@ def _rebuild(store, document_ids, encoder, splitter, lexical):
                 if not connection.execute('SELECT 1 FROM documents WHERE document_id=?',(document_id,)).fetchone():
                     raise ServiceError(404, 'DOCUMENT_NOT_FOUND', '文档不存在。', document_id)
             raise ServiceError(409, 'DOCUMENT_NOT_PARSED', '指定文档未解析。')
+        if document_ids is not None and active_mode is not None and lexical != active_mode and not legacy_scoped_override:
+            raise ServiceError(409, 'LEXICAL_MODE_REQUIRES_FULL_REBUILD', '切换词法模式需要全库重建，请去掉 --document 后重试。')
         existing_chunks = [dict(r) for r in connection.execute('SELECT * FROM chunks ORDER BY chunk_id')]
         page_text_by_source = {(r['document_id'], r['page_number']): r['text'] for r in connection.execute('SELECT * FROM pages')}
     # 阶段二：保留其他合格文档的旧块，只重新切分选中的文档。
@@ -159,10 +165,12 @@ def _rebuild(store, document_ids, encoder, splitter, lexical):
                     'start_offset': start, 'end_offset': end, 'text': piece,
                     'chunking_spec_json': canonical_json(requested_chunking_spec),
                 })
-    # 阶段三：对整个快照重新编号、分词，并清空或重新编码所有向量。
+    # 同一模式保留未选中文档的持久词项；全库重建或旧版离线任务显式切换模式才重新分词。
     snapshot_chunks.sort(key=lambda row: (document_order[row['document_id']], row['page_number'], row['start_offset'], row['end_offset']))
     for i, row in enumerate(snapshot_chunks, 1):
-        row.update(chunk_id=i, search_terms=' '.join(lexical_tokens(row['text'], lexical)), vector=None, vector_sha256=None)
+        if 'search_terms' not in row or lexical != active_mode:
+            row['search_terms'] = ' '.join(lexical_tokens(row['text'], lexical))
+        row.update(chunk_id=i, vector=None, vector_sha256=None)
     chunking_profiles = sorted({row['chunking_spec_json'] or canonical_json({'algorithm': 'legacy-unrecorded'}) for row in snapshot_chunks})
     snapshot_chunking = json.loads(chunking_profiles[0]) if len(chunking_profiles) == 1 else {
         'algorithm': 'mixed-per-document', 'profiles': [json.loads(profile) for profile in chunking_profiles]}

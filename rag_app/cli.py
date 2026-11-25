@@ -16,7 +16,8 @@ def main(argv=None):
     parser.add_argument("--root", type=Path, required=True, help="Local data directory")
     parser.add_argument("operation", choices=("rebuild", "status"))
     parser.add_argument("--document", action="append", help="Rebuild only this document UUID; repeat for more")
-    parser.add_argument("--lexical", choices=("legacy_unique", "tf", "tf_technical"), default="tf")
+    parser.add_argument("--lexical", choices=("legacy_unique", "tf", "tf_technical"),
+                        help="Defaults to the active mode (initially tf); changing modes requires a full rebuild")
     parser.add_argument("--vectors", action="store_true", help="Explicitly encode vectors with a verified local model")
     parser.add_argument("--model-dir", type=Path, help="Required with --vectors; never downloads a model")
     parser.add_argument("--token-split", action="store_true", help="Use 256-token chunks instead of 900/120 characters")
@@ -40,7 +41,7 @@ def main(argv=None):
             except BlockingIOError:
                 raise ServiceError(409, "LOCAL_SERVICE_RUNNING", "Stop the local service before using this command.") from None
             stage, failure_hint = 'initialize_store', '检查数据目录权限及现有数据库结构。'
-            store = Store(args.root, lexical=args.lexical)
+            store = Store(args.root)
             store.initialize()
             if args.operation == "status":
                 stage, failure_hint = 'read_index_status', '检查现有索引元数据是否可读取。'
@@ -59,7 +60,7 @@ def main(argv=None):
                     tokenizer = Path(__file__).resolve().parent.parent / "evaluation/assets/bge-tokenizer.json"
                     splitter = RecursivePageSplitter(tokenizer)
                 stage, failure_hint = 'rebuild_index', '按错误码检查文档、切分或编码输入；修复后可手动重试。'
-                result = rebuild(store, ids, encoder=encoder, splitter=splitter)
+                result = rebuild(store, ids, encoder=encoder, splitter=splitter, lexical=args.lexical)
         print(json.dumps(result, ensure_ascii=False))
         return 0
     except (ServiceError, sqlite3.Error, OSError, ImportError, ValueError, RuntimeError, MemoryError) as error:

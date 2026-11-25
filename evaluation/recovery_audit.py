@@ -19,6 +19,7 @@ import stat
 import tempfile
 from uuid import NAMESPACE_URL, uuid5
 
+from rag_app.job_payload import matches_http_job, valid_rebuild_payload
 from rag_app.safe_paths import ORIGINAL_MEDIA_TYPES, open_directory, original_suffix
 from rag_app.tracing import validated_references
 
@@ -565,15 +566,10 @@ class _Audit:
                         row["max_attempts"] < 1):
                     raise AuditFault("JOB_RECORD_INVALID")
                 payload = _json(row["payload_json"], self.bounds)
-                if (not isinstance(payload, dict) or set(payload) != {"version", "operation", "document_ids", "lexical"} or
-                        type(payload["version"]) is not int or payload["version"] != 1 or payload["operation"] != "rebuild" or
-                        payload["lexical"] not in ("tf", "legacy_unique", "tf_technical")):
+                if not valid_rebuild_payload(payload):
                     raise AuditFault("JOB_RECORD_INVALID")
                 ids = payload["document_ids"]
-                if ids is not None and (not isinstance(ids, list) or not ids or
-                                       any(not isinstance(item, str) or not _UUID.fullmatch(item) for item in ids)):
-                    raise AuditFault("JOB_RECORD_INVALID")
-                if row["origin"] == "http" and (ids is None or len(ids) != 1 or payload["lexical"] != "tf" or row["max_attempts"] != 3):
+                if row["origin"] == "http" and not matches_http_job(payload, row["origin"], row["max_attempts"]):
                     raise AuditFault("JOB_RECORD_INVALID")
                 result = _json(row["result_json"], self.bounds) if row["result_json"] is not None else None
                 if result is not None and not isinstance(result, dict):
@@ -714,9 +710,7 @@ class _Audit:
             job = jobs.get(fixed)
             if job is not None:
                 payload = job["payload"]
-                if (job["origin"] != "http" or job["max_attempts"] != 3 or payload["version"] != 1 or
-                        payload["operation"] != "rebuild" or payload["lexical"] != "tf" or
-                        payload["document_ids"] != [document]):
+                if not matches_http_job(payload, job["origin"], job["max_attempts"], document):
                     self.finding("UPLOAD_INTENT_JOB_CONFLICT", component, "error", ident)
                 else:
                     self.finding("UPLOAD_INTENT_JOB_PRESENT", component, reference=ident)

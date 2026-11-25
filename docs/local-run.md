@@ -121,4 +121,4 @@ cd /path/to/rag-playground
 
 `python -m rag_app.cli --root <测试目录> rebuild` 失败仍退出 1，保留 `status=failed` 和 `error_code`，并返回固定的 `stage` 与 `message`。例如 `load_embedding_model` 表示检查 `--model-dir` 和已有编码依赖，`load_splitter` 表示检查公开 tokenizer 及已有切分依赖；两者即使同为 `FileNotFoundError` 也能区分。提示不会直接打印异常全文或本地路径。参数语法错误仍由 argparse 返回退出码 2。
 
-`--document` 只限定哪些文档重新切块；提交时仍替换完整索引快照。其他文档内容保留，但全快照词项会重新计算，向量在未指定 `--vectors` 时失效；不会自动重新向量化。已有文档操作时门禁立即返回冲突，不等待排空，不自动重试。
+`--document` 按活动词法模式重新切分和索引选中的文档，复用其他文档已有的块和词项。要切换全库词法模式，使用省略 `--document` 的完整重建并指定 `--lexical`。提交时仍替换整个索引快照，省略 `--vectors` 会清空快照中的向量。已有文档操作时门禁立即返回冲突。

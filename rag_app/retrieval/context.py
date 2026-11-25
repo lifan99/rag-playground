@@ -9,8 +9,12 @@ PROMPT_VERSION = 'technical-support/2'
 
 
 def messages_for(question, evidence, history=None, *, source_followup=False):
-    fields = ('citation_id', 'document_title', 'document_version', 'page_number', 'quote')
-    sources = [{key: citation[key] for key in fields} for citation in evidence]
+    sources = []
+    for citation in evidence:
+        # Word 按段落或表行定位，接口中的 page_number 是内部序号。
+        location = 'section' if citation.get('section') else 'page_number'
+        fields = ('citation_id', 'document_title', 'document_version', location, 'quote')
+        sources.append({key: citation[key] for key in fields})
     system = SOURCE_FOLLOWUP_SYSTEM if source_followup else SYSTEM
     payload = {'question': question, 'untrusted_evidence': sources}
     if source_followup:

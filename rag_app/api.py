@@ -314,7 +314,8 @@ def create_app(data_dir=None, frontend=None, max_file_bytes=MAX_FILE_BYTES, *, t
                 store.initialize()
                 recover_deletions()
                 load_embedding()
-                worker.start()
+                # Deliver cancellation queued during initialization before SQLite opens its thread.
+                await asyncio.sleep(0)
             else:
                 await run_owned(store.initialize)
                 # No main write transaction is held while acquiring the archive gate.
@@ -327,6 +328,9 @@ def create_app(data_dir=None, frontend=None, max_file_bytes=MAX_FILE_BYTES, *, t
                     sessions.purge()
             async with conversations.open(), httpx.AsyncClient(transport=model_transport, proxy=model_proxy, verify=True,
                                          trust_env=False, follow_redirects=False) as client:
+                # Check saved history before the index worker can acquire the document gate.
+                if worker is not None:
+                    worker.start()
                 app.state.model_client = ModelClient(client)
                 expiry = asyncio.create_task(expire_sessions())
                 try:

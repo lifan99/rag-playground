@@ -14,7 +14,9 @@ from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 from rag_app.documents.records import Store, now
 from rag_app.errors import ServiceError
 from rag_app.job_worker import ServiceJobWorker
-from rag_app.jobs import JobQueue
+from rag_app.jobs import JobConflict, JobQueue, work
+from rag_app.retrieval.index import rebuild, status
+from rag_app.retrieval.search import search
 from rag_app.upload_intents import UploadIntents
 from tests.fixtures import pdf_bytes
 
@@ -374,6 +376,54 @@ class UploadIntentTests(unittest.TestCase):
         self.intents.publish_pending(limit=1)
         self.assertEqual(self.queue.list(), [])
         self.assert_parsed_intent(receipt)
+
+    def test_held_durable_jobs_inherit_the_execution_time_mode_and_replay(self):
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy):
+                receipt = self.ingest(content=pdf_bytes(['The command accepts --x.']))
+                request, document, ident = (receipt[key] for key in ('request_id', 'document_id', 'job_id'))
+                rebuild(self.store, lexical='tf')
+                self.intents.dispatch(request)
+                if legacy:
+                    old = {'version': 1, 'operation': 'rebuild', 'document_ids': [document], 'lexical': 'tf'}
+                    with sqlite3.connect(self.queue.db) as connection:
+                        connection.execute('UPDATE jobs SET payload_json=? WHERE job_id=?', (json.dumps(old), ident))
+                rebuild(self.store, lexical='tf_technical')
+                self.assertEqual(self.intents.get(request)['dispatch_state'], 'accepted')
+                self.assertEqual(self.queue.replay_http(document, ident)['state'], 'queued')
+                self.assertEqual(self.queue.enqueue([document], request_id=ident)['job_id'], ident)
+                if legacy:
+                    with sqlite3.connect(self.queue.db) as connection:
+                        connection.execute('UPDATE jobs SET payload_json=? WHERE job_id=?', (json.dumps(old, indent=2), ident))
+                    self.assertEqual(self.queue.replay_http(document, ident)['state'], 'queued')
+                    self.assertEqual(self.intents.get(request)['dispatch_state'], 'accepted')
+                    with self.assertRaises(JobConflict):
+                        self.queue.enqueue([document], request_id=ident)
+                self.assertEqual(work(self.queue)['jobs'][0]['state'], 'succeeded')
+                self.assertEqual(self.intents.dispatch(request)['job']['attempts'], 1)
+                self.assertEqual(status(self.store)['lexical'], 'tf_technical')
+                self.assertTrue(search(self.store, '--x', [document])['citations'])
+
+    def test_malformed_http_policy_is_rejected_by_receipt_replay_and_execution(self):
+        for changes, attempts in (({'version': 1.0}, 3), ({'version': True}, 3),
+                                  ({'version': 2.0, 'lexical': 'active'}, 3), ({'extra': 0}, 3),
+                                  ({'lexical': 'tf_technical'}, 3), ({'document_ids': None}, 3), ({}, 4)):
+            with self.subTest(changes=changes, attempts=attempts):
+                receipt = self.ingest()
+                request, document, ident = (receipt[key] for key in ('request_id', 'document_id', 'job_id'))
+                self.intents.dispatch(request)
+                payload = {'version': 1, 'operation': 'rebuild', 'document_ids': [document], 'lexical': 'tf', **changes}
+                with sqlite3.connect(self.queue.db) as connection:
+                    connection.execute('UPDATE jobs SET payload_json=?,max_attempts=? WHERE job_id=?',
+                                       (json.dumps(payload), attempts, ident))
+                result = self.intents.get(request)
+                failed = work(self.queue)['jobs'][0]
+                self.assertEqual((result['dispatch_state'], result['job_lookup'], result['error_code']),
+                                 ('blocked', 'conflict', 'JOB_CONFLICT'))
+                with self.assertRaises(JobConflict):
+                    self.queue.replay_http(document, ident)
+                self.assertEqual((failed['state'], failed['error_code']), ('failed', 'JOB_PAYLOAD_INVALID'))
+                self.assertIsNone(status(self.store)['index_id'])
 
     def test_lost_publishing_transition_commit_ack_remains_manually_recoverable(self):
         receipt = self.ingest()

@@ -26,6 +26,19 @@ class SingleIndexTests(unittest.TestCase):
             return {table:[tuple(row) for row in c.execute('SELECT * FROM '+table)] for table in
                     ('chunks','chunks_fts','index_metadata','documents','pages','document_evidence','document_deletions')}
 
+    def test_partial_rebuild_keeps_unselected_persisted_terms(self):
+        # Model a previous tokenizer release with an extra searchable term.
+        with patch('rag_app.retrieval.index.lexical_tokens', return_value=['historical123']):
+            rebuild(self.store)
+        two = self.store.ingest(pdf_bytes(['A second document ZX999.']), 'two.pdf')['document_id']
+        rebuild(self.store, [two])
+        with self.store.connection() as c:
+            retained = c.execute("""SELECT c.search_terms FROM chunks c JOIN chunks_fts f ON c.chunk_id=f.rowid
+                                    WHERE c.document_id=? AND chunks_fts MATCH 'historical123'""", (self.one,)).fetchall()
+        self.assertTrue(retained)
+        self.assertTrue(all(row[0] == 'historical123' for row in retained))
+        self.assertTrue(search(self.store, 'ZX999', [two])['citations'])
+
     def test_failure_rolls_back_rows_and_document_state_then_retries(self):
         two=self.store.ingest(pdf_bytes(['ZX999 beta verify']),'two.pdf')['document_id']
         before=self.snapshot()

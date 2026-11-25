@@ -342,6 +342,19 @@ const comparison = () => ({outcome:'compared',document_ids:[DOC,OTHER],notice:'�
 function chooseComparison(){element('#answerMode').value='compare';element('#compareA').value=DOC;element('#compareB').value=OTHER;
   element('#compareA').selectedOptions=[{textContent:'PDF A'}];element('#compareB').selectedOptions=[{textContent:'PDF B'}];}
 
+await check('Word stays selectable for questions and only PDFs appear on either comparison side',async()=>{
+  const {questions}=await setupQuestions();
+  const pdf={document_id:DOC,queryable:true,summary:{original_filename:'manual.pdf'},metadata:{title:'Manual'}};
+  const word={document_id:OTHER,queryable:true,summary:{original_filename:'sheet.docx'},metadata:{source_format:'docx'}};
+  questions.updateScope([pdf,word]);
+  assert.ok(element('#askScope').innerHTML.includes(OTHER));
+  for(const selector of ['#compareA','#compareB']){
+    assert.ok(element(selector).innerHTML.includes(DOC));
+    assert.ok(!element(selector).innerHTML.includes(OTHER));
+  }
+  assert.match(element('#compareAvailability').textContent,/不足两篇.*PDF/);
+});
+
 await check('comparison submits exactly two documents, preserves question, escapes content and binds both page citations',async()=>{
   const {questions,opened}=await setupQuestions();chooseComparison();fetchHandler=async()=>response(comparison());
   await questions.runQuestion();const request=calls.find(c=>c.path==='/compare');

@@ -6,18 +6,96 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 import unittest
 from unittest.mock import patch
+from uuid import uuid4
 
 import httpx
 from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage, HumanMessage
 
 from rag_app.api import create_app
-from rag_app.conversations import context_messages, MAX_HISTORY_BYTES
+from rag_app.conversations import Conversations, context_messages, MAX_HISTORY_BYTES
+from rag_app.documents.records import Store
+from rag_app.errors import ServiceError
 from rag_app.retrieval.index import rebuild
 from tests.fixtures import pdf_bytes
 from tests.model_fixture import configure_model
 from tests import test_tool_loop as tool_fixtures
 from tests.test_tool_loop import envelope, tool
+
+
+class ConversationVerificationTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.store = Store(self.root)
+        self.store.initialize()
+        self.doc = self.store.ingest(pdf_bytes(['Source text.']), 'source.pdf')['document_id']
+        self.owner = str(uuid4())
+        async with Conversations(self.root, self.store).open() as history:
+            self.original = await history.create(self.owner, {})
+            await history.append(self.owner, self.original, 'Original question?', result={
+                'outcome': 'answered', 'answer': 'Source text.', 'citations': [],
+            }, source_refs=[{'document_id': self.doc, 'page_number': 1}])
+        self.ident = self.original['id']
+
+    async def test_busy_startup_preserves_checkpoint_after_restart(self):
+        with self.store.gate.exclusive():
+            async with Conversations(self.root, self.store).open() as history:
+                with self.assertRaises(ServiceError) as caught:
+                    await history.get(self.owner, self.ident)
+                self.assertEqual(caught.exception.code, 'DOCUMENT_BUSY')
+        async with Conversations(self.root, self.store).open() as history:
+            self.assertEqual(await history.get(self.owner, self.ident), self.original)
+
+    async def test_transient_failure_hides_only_its_title_and_allows_owner_to_delete(self):
+        async with Conversations(self.root, self.store).open() as history:
+            other = await history.create(self.owner, {})
+        with self.store.connection() as connection:
+            connection.execute('DELETE FROM source_units WHERE document_id=?', (self.doc,))
+        async with Conversations(self.root, self.store).open() as history:
+            items = {item['id']: item for item in await history.list(self.owner)}
+            self.assertEqual(items[other['id']]['title'], other['title'])
+            self.assertNotEqual(items[self.ident]['title'], self.original['title'])
+            await history.create(self.owner, {})
+            with self.assertRaises(ServiceError) as blocked:
+                await history.get(self.owner, self.ident)
+            self.assertEqual(blocked.exception.code, 'SOURCE_UNIT_UNAVAILABLE')
+            with self.assertRaises(ServiceError) as foreign:
+                await history.delete(str(uuid4()), self.ident)
+            self.assertEqual(foreign.exception.http_status, 404)
+            await history.delete(self.owner, self.ident)
+            with self.assertRaises(ServiceError) as gone:
+                await history.get(self.owner, self.ident)
+            self.assertEqual(gone.exception.http_status, 404)
+
+    async def test_list_hides_deferred_title_after_source_disappears(self):
+        history = Conversations(self.root, self.store)
+        with self.store.gate.exclusive():
+            await self.enterAsyncContext(history.open())
+            listed = await history.list(self.owner)
+            self.assertNotEqual(listed[0]['title'], self.original['title'])
+        with self.store.connection() as connection:
+            connection.execute('DELETE FROM pages WHERE document_id=?', (self.doc,))
+        listed = await history.list(self.owner)
+        self.assertEqual([item['id'] for item in listed], [self.ident])
+        self.assertNotEqual(listed[0]['title'], self.original['title'])
+        saved = await history.get(self.owner, self.ident)
+        self.assertEqual(saved['turns'][0]['status'], 'source_invalid')
+        self.assertIsNone(saved['turns'][0]['result'])
+
+    async def test_unavailable_source_unit_blocks_read_without_erasing_history(self):
+        async with Conversations(self.root, self.store).open() as history:
+            with self.store.connection() as connection:
+                unit = connection.execute('SELECT * FROM source_units WHERE document_id=?', (self.doc,)).fetchone()
+                connection.execute('DELETE FROM source_units WHERE document_id=?', (self.doc,))
+            with self.assertRaises(ServiceError) as caught:
+                await history.get(self.owner, self.ident)
+            self.assertEqual(caught.exception.code, 'SOURCE_UNIT_UNAVAILABLE')
+            with self.store.connection() as connection:
+                connection.execute('INSERT INTO source_units VALUES(?,?,?)', tuple(unit))
+        async with Conversations(self.root, self.store).open() as history:
+            self.assertEqual(await history.get(self.owner, self.ident), self.original)
 
 
 class ConversationHTTPTests(unittest.TestCase):

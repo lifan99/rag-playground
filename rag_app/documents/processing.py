@@ -105,10 +105,16 @@ def terms(text: str) -> list[str]:
     return list(dict.fromkeys(tokenize_document(text)))
 
 
-def technical_tokens(text: str) -> list[str]:
+# A language name may touch Chinese prose, but cannot be a fragment of an
+# ASCII identifier, qualified member, or longer symbolic suffix.
+_LANGUAGE_NAME = re.compile(r'(?<![A-Za-z0-9_.*+#])[Cc](?:\+\+|#)(?![A-Za-z0-9_*+#]|\.[A-Za-z0-9_])')
+_TECHNICAL_TERM = re.compile(_LANGUAGE_NAME.pattern + r'|(?i:(?<!\w)(?:\d+(?:\.\d+)+|--[a-z][\w-]*|(?:/[\w.-]+){2,})(?!\w))')
+
+
+def technical_tokens(text: str, *, language_names_only=False) -> list[str]:
     # unicode61 会拆掉技术词的标点；转成十六进制后可作为完整 FTS 词项匹配。
-    patterns = r'(?i)(?<!\w)(?:c\+\+|c#|\d+(?:\.\d+)+|--[a-z][\w-]*|(?:/[\w.-]+){2,})(?!\w)'
-    return ['techx' + item.lower().encode('utf-8').hex() for item in re.findall(patterns, text)]
+    pattern = _LANGUAGE_NAME if language_names_only else _TECHNICAL_TERM
+    return ['techx' + item.lower().encode('utf-8').hex() for item in pattern.findall(text)]
 
 
 def lexical_tokens(text: str, mode: str, *, query=False) -> list[str]:
@@ -116,8 +122,8 @@ def lexical_tokens(text: str, mode: str, *, query=False) -> list[str]:
     if mode not in ('legacy_unique', 'tf', 'tf_technical'):
         raise ValueError('Unknown lexical mode')
     values = tokenize_document(text)
-    if mode == 'tf_technical':
-        values.extend(technical_tokens(text))
+    if mode != 'legacy_unique':
+        values.extend(technical_tokens(text, language_names_only=mode == 'tf'))
     return list(dict.fromkeys(values)) if query or mode == 'legacy_unique' else values
 
 

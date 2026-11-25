@@ -10,6 +10,7 @@ from rag_app.api import create_app
 from rag_app.retrieval.index import rebuild
 from tests.fixtures import pdf_bytes
 from tests.model_fixture import configure_model, model_reply
+from tests.test_multiformat_ingestion import report_docx
 
 
 FIRST = 'AC17 ready signal: wait for a steady amber light.'
@@ -68,6 +69,29 @@ class SourceFollowupHTTPTests(unittest.TestCase):
         self.assertEqual((cite['citation_id'], cite['document_id'], cite['page_number'], cite['quote']),
                          (1, self.first_doc, 2, FIRST))
         return {'turn_id': self.history()[0]['id'], 'citation_id': cite['citation_id']}
+
+    def test_word_table_uses_its_section_in_fixed_model_requests(self):
+        store = self.client.app.state.store
+        document = store.ingest(report_docx(), 'report.docx')['document_id']
+        rebuild(store, [document])
+        query = {'question': '华东 FY25', 'document_ids': [document]}
+        self.answer_quote = '地区 = 华东 | FY24（万元） = 12.4 | FY25（万元） = 21.4'
+        self.conversation = self.client.post('/conversations', json={'document_ids': [document]}).json()['id']
+
+        def check_location(**fields):
+            reply = self.client.post('/ask', json={**query, **fields})
+            self.assertEqual(reply.status_code, 200, reply.text)
+            citation, = reply.json()['citations']
+            self.assertEqual((citation['section'], citation['page_number']), ('表 1，第 2 行', 3))
+            prompt = json.loads(self.requests[-1]['messages'][-1]['content'])
+            sent = next(c for c in prompt['untrusted_evidence'] if c['quote'] == self.answer_quote)
+            self.assertEqual(sent['section'], citation['section'])
+            self.assertNotIn('page_number', sent)
+
+        check_location(conversation_id=self.conversation)
+        anchor = {'turn_id': self.history()[0]['id'], 'citation_id': 1}
+        check_location(conversation_id=self.conversation, source_anchor=anchor)
+        check_location(generation_strategy='fixed_retry')
 
     def test_older_reference_remains_distinct_and_can_use_the_same_manual(self):
         anchor = self.first_anchor()

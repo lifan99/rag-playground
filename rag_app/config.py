@@ -58,7 +58,7 @@ class ChunkingSpec:
 
 RRF_CONSTANT = 60
 EVIDENCE_TOKEN_BUDGET = 1536
-LEXICAL_LITERAL_VERSION = 'symbolic-identifier/1'
+LEXICAL_LITERAL_VERSION = 'symbolic-identifier/2'
 LEXICAL_LITERAL_MAX_LENGTH = 64
 LEXICAL_LITERAL_SUFFIXES = ('*', '**', '++', '#')
 
@@ -75,7 +75,7 @@ def retrieval_spec(chunking: ChunkingSpec, *, mode='lexical', selection='complem
         branches['dense'] = {'algorithm': 'exact_cosine_normalized_vectors',
                              'ordering': ['cosine_descending', 'chunk_id_ascending']}
     return {
-        'spec_version': 'retrieval-description/2', 'retrieval_contract_version': 6,
+        'spec_version': 'retrieval-description/2', 'retrieval_contract_version': 7,
         'mode': mode, 'lexical_mode': lexical if uses_lexical else None,
         'active_build_chunking': active_chunking if active_chunking is not None else chunking.as_dict(),
         'stop_words': sorted(STOP) if uses_lexical else None,
@@ -90,7 +90,8 @@ def retrieval_spec(chunking: ChunkingSpec, *, mode='lexical', selection='complem
             'suffixes': list(LEXICAL_LITERAL_SUFFIXES),
             'activation': 'single_indexed_literal_without_bare_base',
             'match': 'case_sensitive_ascii_identifier_boundaries',
-            'candidate_scope': 'existing_fts_hits',
+            'candidate_scope': 'fts_hits_with_scoped_unindexed_cpp_csharp_literals',
+            'legacy_completion_order': ['exact_fts_by_bm25', 'unindexed_exact_by_chunk_id', 'other_fts_by_bm25'],
         } if mode == 'lexical' else None,
         'deduplication': selection if mode == 'lexical' else 'ranked_unique_spans_v1',
         'evidence_token_budget': None if mode == 'lexical' else EVIDENCE_TOKEN_BUDGET,

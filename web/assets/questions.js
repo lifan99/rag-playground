@@ -61,7 +61,8 @@ export function updateScope(records = scopeRecords) {
   const previousLabel = $('#askScope').selectedOptions[0]?.textContent;
   const current = records.find(doc => doc.document_id === previous);
   const unavailable = hooks.isUnavailable(previous) || (current ? !current.queryable : $('#askScope').selectedOptions[0]?.disabled);
-  $('#askScope').innerHTML = '<option value="all">全部可检索文档</option>' + records.filter(doc => doc.queryable && !hooks.isUnavailable(doc.document_id)).map(doc => `<option value="${esc(doc.document_id)}">${esc(docTitle(doc))}</option>`).join('');
+  const ready = records.filter(doc => doc.queryable && !hooks.isUnavailable(doc.document_id));
+  $('#askScope').innerHTML = '<option value="all">全部可检索文档</option>' + ready.map(doc => `<option value="${esc(doc.document_id)}">${esc(docTitle(doc))}</option>`).join('');
   // A missing page entry is not deletion. Even an unavailable selection stays explicit.
   if (previous && previous !== 'all' && ![...$('#askScope').options].some(option => option.value === previous)) {
     const option = new Option(previousLabel || '已选文档', previous);
@@ -70,18 +71,18 @@ export function updateScope(records = scopeRecords) {
     $('#askScope').add(option);
   }
   if ([...$('#askScope').options].some(option => option.value === previous)) $('#askScope').value = previous;
+  const pdfs = ready.filter(doc => !isWordDocument(doc));
   for (const side of ['A', 'B']) {
     const select = $('#compare' + side);
     if (!select) continue;
     const saved = select.value, label = select.selectedOptions[0]?.textContent;
     const current = records.find(doc => doc.document_id === saved);
     const unavailable = hooks.isUnavailable(saved) || (current && !current.queryable);
-    select.innerHTML = '<option value="">选择已就绪的资料</option>' + records.filter(doc => doc.queryable && !hooks.isUnavailable(doc.document_id)).map(doc => `<option value="${esc(doc.document_id)}">${esc(doc.summary.original_filename)} · ${esc(docTitle(doc))}</option>`).join('');
+    select.innerHTML = '<option value="">选择已就绪的 PDF</option>' + pdfs.map(doc => `<option value="${esc(doc.document_id)}">${esc(doc.summary.original_filename)} · ${esc(docTitle(doc))}</option>`).join('');
     if (saved && !current && !unavailable && label) select.add(new Option(label, saved));
     if (!unavailable && [...select.options].some(option => option.value === saved)) select.value = saved;
   }
-  const ready = records.filter(doc => doc.queryable && !hooks.isUnavailable(doc.document_id)).length;
-  if ($('#compareAvailability')) $('#compareAvailability').textContent = ready < 2 ? '本页不足两篇已就绪资料；可在管理页切换文档页，或上传并完成索引后刷新。跨页已选文档会保留。' : '可选择本页文档；跨页已选文档会保留。对比问题会保留在输入框中。';
+  if ($('#compareAvailability')) $('#compareAvailability').textContent = pdfs.length < 2 ? '本页不足两篇已就绪的 PDF。可在管理页翻页选择，或上传 PDF 并完成索引。跨页选择会保留。' : '可选择本页 PDF，跨页选择会保留。';
 }
 export function invalidateDocument(ident) {
   let changed = false;

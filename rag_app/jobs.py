@@ -17,17 +17,13 @@ from uuid import UUID, uuid4
 from .db import connect
 from .documents.records import Store, document_id, now
 from .errors import ServiceError
+from .job_payload import LEXICAL_MODES, matches_http_job, valid_rebuild_payload
 from .retrieval.index import rebuild
 from .safe_paths import absolute_path, open_directory
 
 
 class JobConflict(ValueError):
     """The requested transition is not allowed."""
-
-
-def _rebuild_payload(document_ids, lexical):
-    """One wire shape; callers validate/normalize parameters before constructing it."""
-    return {"version": 1, "operation": "rebuild", "document_ids": document_ids, "lexical": lexical}
 
 
 def _decode_payload(value):
@@ -70,25 +66,28 @@ class JobQueue:
             # Enforce the single-active-job invariant even across queue connections.
             c.execute("CREATE UNIQUE INDEX IF NOT EXISTS jobs_one_running ON jobs(state) WHERE state='running'")
 
-    def enqueue(self, document_ids=None, *, lexical="tf", max_attempts=3, request_id=None):
-        if lexical not in ("tf", "legacy_unique", "tf_technical"):
+    def enqueue(self, document_ids=None, *, lexical=None, max_attempts=3, request_id=None):
+        if lexical is not None and lexical not in LEXICAL_MODES:
             raise ValueError("Unknown lexical mode")
         if type(max_attempts) is not int or not 1 <= max_attempts <= 5:
             raise ValueError("max_attempts must be between 1 and 5")
         ids = sorted({document_id(value) for value in document_ids}) if document_ids is not None else None
         if ids == []:
             raise ValueError("Empty document scope")
-        payload = _rebuild_payload(ids, lexical)
         ident = UUID(request_id).hex if request_id is not None else uuid4().hex
         origin = 'http' if request_id is not None else 'offline'
-        if origin == 'http' and (ids is None or len(ids) != 1 or lexical != 'tf' or max_attempts != 3):
+        payload = {'version': 2, 'operation': 'rebuild', 'document_ids': ids, 'lexical': lexical or 'active'}
+        if origin == 'http' and not matches_http_job(payload, origin, max_attempts):
             raise ValueError('HTTP jobs require one document and the standard lexical policy')
         encoded, timestamp = json.dumps(payload), now()
         with connect(self.db) as c:
             c.execute('BEGIN IMMEDIATE')
             previous = c.execute('SELECT payload_json,max_attempts,origin FROM jobs WHERE job_id=?', (ident,)).fetchone()
             if previous is not None:
-                if (previous['payload_json'], previous['max_attempts'], previous['origin']) != (encoded, max_attempts, origin):
+                raw = previous['payload_json']
+                legacy_encoding = json.dumps(dict(payload, version=1, lexical='tf'))
+                if (origin != 'http' or raw not in (encoded, legacy_encoding)
+                        or not matches_http_job(_decode_payload(raw), previous['origin'], previous['max_attempts'], ids[0])):
                     raise JobConflict('Request ID already belongs to different task parameters')
             else:
                 c.execute("""INSERT INTO jobs(job_id,state,payload_json,max_attempts,created_at,updated_at,origin)
@@ -100,18 +99,15 @@ class JobQueue:
         """Read an existing HTTP receipt without checking source/worker state.
 
         None means a new request; conflicting parameters raise JobConflict.
-        HTTP replay compares decoded fields. enqueue keeps its exact serialized
-        comparison inside the write transaction; neither path retries work.
+        Replay validates decoded fields; enqueue additionally compares the
+        exact serialized v1 or v2 record inside its write transaction.
         """
         document = document_id(document)
         try:
             previous = self.get(UUID(request_id).hex)
         except JobConflict:
             return None
-        expected = _rebuild_payload([document], 'tf')
-        payload = previous['payload']
-        if (not isinstance(payload, dict) or type(payload.get('version')) is not int
-                or payload != expected or previous['origin'] != 'http' or previous['max_attempts'] != 3):
+        if not matches_http_job(previous['payload'], previous['origin'], previous['max_attempts'], document):
             raise JobConflict('Request ID already belongs to different task parameters')
         return previous
 
@@ -188,7 +184,7 @@ class JobQueue:
             c.execute("BEGIN IMMEDIATE")
             if c.execute("SELECT 1 FROM jobs WHERE state='running'").fetchone():
                 return None
-            row = c.execute("""SELECT job_id,payload_json FROM jobs
+            row = c.execute("""SELECT job_id,payload_json,origin,max_attempts FROM jobs
                                WHERE state='queued' AND attempts<max_attempts AND (? IS NULL OR origin=?)
                                ORDER BY created_at,job_id LIMIT 1""", (origin,origin)).fetchone()
             if row is None:
@@ -196,7 +192,15 @@ class JobQueue:
             token = uuid4().hex
             c.execute("""UPDATE jobs SET state='running',attempts=attempts+1,claim_token=?,updated_at=?
                          WHERE job_id=? AND state='queued'""", (token,now(),row["job_id"]))
-            return row["job_id"], token, _decode_payload(row["payload_json"])
+            payload = _decode_payload(row["payload_json"])
+            if row['origin'] == 'http':
+                if matches_http_job(payload, row['origin'], row['max_attempts']):
+                    # A v1 HTTP caller never selected TF. Resolve its fixed legacy
+                    # marker just like an active-mode v2 job; keep the receipt intact.
+                    payload = dict(payload, version=2, lexical='active')
+                else:
+                    payload = None
+            return row["job_id"], token, payload
 
     def _defer_busy(self, ident, token):
         """Only for rebuild's gate rejection, before any index work has started."""
@@ -223,19 +227,10 @@ class JobQueue:
 
 
 def _execute(store, payload):
-    if (not isinstance(payload, dict) or set(payload) != {"version","operation","document_ids","lexical"}
-            or type(payload["version"]) is not int or payload["version"] != 1 or payload["operation"] != "rebuild"
-            or payload["lexical"] not in ("tf","legacy_unique","tf_technical")):
+    if not valid_rebuild_payload(payload):
         raise ServiceError(400, "JOB_PAYLOAD_INVALID", "Invalid persisted job payload.")
-    ids = payload["document_ids"]
-    if ids is not None:
-        if not isinstance(ids,list) or not ids:
-            raise ServiceError(400, 'JOB_PAYLOAD_INVALID', 'Invalid persisted document scope.')
-        try:
-            ids = [document_id(value) for value in ids]
-        except ServiceError:
-            raise ServiceError(400, 'JOB_PAYLOAD_INVALID', 'Invalid persisted document scope.') from None
-    return rebuild(store, ids, lexical=payload["lexical"])
+    lexical = None if payload['lexical'] == 'active' else payload['lexical']
+    return rebuild(store, payload['document_ids'], lexical=lexical, _legacy_scoped_override=payload['version'] == 1)
 
 
 def execute_claim(queue, claim, *, initialized_store=None, defer_busy=False):
@@ -293,7 +288,8 @@ def main(argv=None):
     sub = parser.add_subparsers(dest="operation",required=True)
     enqueue = sub.add_parser("enqueue")
     enqueue.add_argument("--document",action="append")
-    enqueue.add_argument("--lexical",choices=("tf","legacy_unique","tf_technical"),default="tf")
+    enqueue.add_argument("--lexical", choices=LEXICAL_MODES,
+                         help="Defaults to the active mode at execution; changing modes requires a full rebuild")
     enqueue.add_argument("--max-attempts",type=int,default=3)
     sub.add_parser("list")
     for name in ("retry","cancel"):

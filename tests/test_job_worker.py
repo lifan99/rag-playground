@@ -17,6 +17,7 @@ from rag_app.documents.records import Store, now
 from rag_app.errors import ServiceError
 from rag_app.jobs import JobConflict, JobQueue, work
 from rag_app.job_worker import ServiceJobWorker
+from rag_app.retrieval.index import rebuild
 from tests.fixtures import pdf_bytes
 
 
@@ -63,6 +64,25 @@ class ServiceJobTests(unittest.TestCase):
             self.assertEqual(response.status_code, 503)
             self.assertEqual(response.json()['error']['code'], 'JOBS_DISABLED')
             self.assertFalse((self.root/'jobs.sqlite3').exists())
+
+    def test_single_document_http_index_preserves_technical_search_after_reopen(self):
+        for background in (False, True):
+            with self.subTest(background=background):
+                root = self.root / str(background)
+                store = Store(root)
+                store.initialize()
+                old = store.ingest(pdf_bytes(['The command accepts --x.']), 'old.pdf')['document_id']
+                rebuild(store, lexical='tf_technical')
+                with TestClient(create_app(root, background_jobs=background)) as client:
+                    added = self.upload(client)
+                    if background:
+                        job = self.enqueue(client, added)
+                        self.assertEqual(self.finished(client, job['job_id'])['state'], 'succeeded')
+                    else:
+                        self.assertEqual(client.post(f'/documents/{added}/index', json={}).status_code, 200)
+                    self.assertEqual(client.get('/retrieval/status').json()['lexical'], 'tf_technical')
+                    answer = client.post('/search', json={'question': '--x', 'document_ids': [old]}).json()
+                    self.assertEqual([c['document_id'] for c in answer['citations']], [old])
 
     def test_upload_to_job_to_search_and_idempotency_after_completion(self):
         app = create_app(self.root, background_jobs=True)
@@ -212,6 +232,16 @@ class ServiceJobTests(unittest.TestCase):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         self.assertEqual(app.state.job_worker.queue.get(job['job_id'])['state'], 'succeeded')
 
+    def test_rejected_conversation_store_prevents_worker_start_and_releases_lock(self):
+        app = create_app(self.root, background_jobs=True)
+        (self.root/'conversations.sqlite3').symlink_to(self.root/'absent')
+        with self.assertRaisesRegex(RuntimeError, 'symlink'):
+            with TestClient(app):
+                self.fail('Service accepted requests without checking saved history')
+        self.assertIsNone(app.state.job_worker._thread)
+        with ServiceJobWorker(app.state.store):
+            pass
+
     def test_startup_recovery_is_owned_and_never_automatically_retries(self):
         queue = JobQueue(self.root)
         queue.initialize()
@@ -286,7 +316,7 @@ class ServiceJobTests(unittest.TestCase):
                 asyncio.run(start())
         self.assertTrue(initialized.is_set())
         self.assertEqual(lock_checks, ['held'])
-        self.assertFalse(app.state.job_worker._thread.is_alive())
+        self.assertIsNone(app.state.job_worker._thread)
         with (self.root/'.local-service.lock').open('a') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
 

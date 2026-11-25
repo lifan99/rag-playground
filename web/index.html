@@ -54,8 +54,8 @@
                 <textarea id="questionInput" maxlength="1000" placeholder="输入你想了解的术语、报错或操作步骤…" rows="2" aria-describedby="questionAnchorLabel questionAnchorPreview questionNotice"></textarea>
                 <details class="query-options workbench-only" id="queryOptions"><summary>文档范围</summary><label for="askScope">在这些资料中查找</label><select id="askScope"><option value="all">全部可检索文档</option></select></details>
                 <div class="compare-options workbench-only" id="compareOptions" hidden>
-                  <div class="compare-selectors"><label for="compareA">资料 A<select id="compareA"><option value="">选择已就绪的资料</option></select></label><label for="compareB">资料 B<select id="compareB"><option value="">选择另一篇已就绪的资料</option></select></label></div>
-                  <p class="field-help">选择两篇不同的已就绪资料，在问题框描述要比较的内容。按提问分别检索证据后生成对比，不是全文逐页差异检查；未找到依据不代表文档中不存在相关内容。</p>
+                  <div class="compare-selectors"><label for="compareA">PDF A<select id="compareA"><option value="">选择已就绪的 PDF</option></select></label><label for="compareB">PDF B<select id="compareB"><option value="">选择另一篇已就绪的 PDF</option></select></label></div>
+                  <p class="field-help">选择两篇不同的已就绪 PDF，在问题框描述要比较的内容。按提问分别检索证据后生成对比，不是全文逐页差异检查；未找到依据不代表文档中不存在相关内容。</p>
                   <p id="compareAvailability" class="field-help" role="status"></p>
                 </div>
                   <details class="query-options workbench-only" id="strategyOptions"><summary>回答方式</summary>
@@ -67,7 +67,7 @@
                     </select><p class="field-help">工具只检索文档和读取原文页，总时限最多 60 秒。请选择支持原生工具调用的 OpenAI 兼容模型并关闭思考模式；不同服务的真实兼容性需分别验证。未指定单篇文档时，工具范围限定为首次检索命中的文档。</p>
                   </details>
                   <div class="composer-footer">
-                  <label class="mode-select workbench-only"><span class="sr-only">结果类型</span><select id="answerMode" aria-label="结果类型"><option value="search">原文证据</option><option value="ask" disabled>生成回答</option><option value="compare">资料对比</option></select></label>
+                  <label class="mode-select workbench-only"><span class="sr-only">结果类型</span><select id="answerMode" aria-label="结果类型"><option value="search">原文证据</option><option value="ask" disabled>生成回答</option><option value="compare">PDF 对比</option></select></label>
                   <span class="keyboard-hint">Ctrl / ⌘ + Enter</span>
                   <button class="ask-button" type="submit"><span id="askAction">查原文</span><span data-icon="arrow-right"></span></button>
                 </div>

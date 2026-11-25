@@ -5,6 +5,7 @@ from ..config import (MAX_CITATIONS, MAX_QUERY_TERMS, MAX_SEARCH_CANDIDATES, ret
                       LEXICAL_LITERAL_VERSION, LEXICAL_LITERAL_MAX_LENGTH, LEXICAL_LITERAL_SUFFIXES)
 from ..documents.evidence import candidate_record, decode_profile, fingerprint
 from ..documents.processing import lexical_tokens
+from ..documents.records import document_id
 from ..errors import ServiceError
 from ..lifecycle import DocumentBusy
 from .fusion import rrf, select_spans
@@ -13,6 +14,11 @@ from .embedding import validate_vectors
 
 
 _SYMBOLIC_IDENTIFIER = re.compile(r'(?<![A-Za-z0-9_])([A-Za-z_][A-Za-z0-9_]*)([*+#]+)')
+
+_READY_DOCUMENT = """d.status='parsed' AND d.index_status='ready'
+    AND NOT EXISTS (SELECT 1 FROM document_deletions x WHERE x.document_id=d.document_id)"""
+_CHUNK_SOURCE = """FROM chunks ch JOIN documents d ON d.document_id=ch.document_id
+    JOIN pages p ON p.document_id=ch.document_id AND p.page_number=ch.page_number"""
 
 
 def _identifier_character(character):
@@ -42,7 +48,7 @@ def _contains_literal(text, literal):
 
 
 def _literal_policy(question, tokens, lexical):
-    """Query-only eligibility; stored tokenization and FTS candidates stay unchanged."""
+    """Select the single literal eligible for an exact source-text match."""
     context = {'version': LEXICAL_LITERAL_VERSION, 'state': 'none', 'literal': None, 'folded_terms': []}
     matches = list(_SYMBOLIC_IDENTIFIER.finditer(question))
     if not matches:
@@ -68,6 +74,34 @@ def _literal_policy(question, tokens, lexical):
     if not folded:
         return {**context, 'state': 'unindexable'}
     return {**context, 'state': 'active', 'literal': literal, 'folded_terms': folded}
+
+
+def _include_legacy_language_hits(connection, hits, scope, params, literal_policy):
+    """Older indexes can omit the C++/C# token even when the stored quote contains it."""
+    if not literal_policy or literal_policy['state'] != 'active':
+        return hits
+    literal = literal_policy['literal']
+    if literal.lower() not in ('c++', 'c#'):
+        return hits
+    folded_term, = literal_policy['folded_terms']
+    ranked_ids = {chunk_id for chunk_id, _ in hits}
+    exact_ids = set()
+    missing = []
+    chunks = connection.execute(f'''SELECT ch.chunk_id, ch.text, ch.search_terms {_CHUNK_SOURCE}
+        WHERE {_READY_DOCUMENT} {scope} AND instr(ch.text, ?) > 0 ORDER BY ch.chunk_id''', (*params, literal))
+    for row in chunks:
+        if not _contains_literal(row['text'], literal):
+            continue
+        chunk_id = row['chunk_id']
+        if chunk_id in ranked_ids:
+            exact_ids.add(chunk_id)
+        elif len(missing) < MAX_SEARCH_CANDIDATES and folded_term not in row['search_terms'].split():
+            missing.append((chunk_id, None))  # An exact stored-text hit has no BM25 score.
+    if not missing:
+        return hits
+    exact_hits = [hit for hit in hits if hit[0] in exact_ids]
+    other_hits = [hit for hit in hits if hit[0] not in exact_ids]
+    return (exact_hits + missing + other_hits)[:MAX_SEARCH_CANDIDATES]
 
 
 def citations(rows):
@@ -105,18 +139,88 @@ def search(store, question, ids=None, *, mode='lexical', encoder=None, trace=Non
         raise ServiceError(409, 'DOCUMENT_BUSY', '文档删除或索引正在进行，请稍后重试。') from None
 
 
+def validate_search_scope(store, ids):
+    """Check explicit IDs in caller order without reading document bodies."""
+    formats = {}
+    if not ids:
+        return formats
+    with store.connection() as db:
+        db.execute('BEGIN')
+        for ident in dict.fromkeys(ids):
+            row = db.execute("""SELECT d.status, d.index_status, x.document_id AS deleted,
+                    COALESCE(json_extract(d.metadata_json, '$.source_format'), 'pdf') AS source_format
+                FROM (SELECT ? AS document_id) requested
+                LEFT JOIN documents d USING(document_id)
+                LEFT JOIN document_deletions x USING(document_id)""", (document_id(ident),)).fetchone()
+            if row['deleted'] is not None:
+                raise ServiceError(410, 'DOCUMENT_DELETED', '文档已删除或删除待完成，原文不可用。')
+            if row['status'] is None:
+                raise ServiceError(404, 'DOCUMENT_NOT_FOUND', '文档不存在。')
+            if row['status'] != 'parsed' or row['index_status'] != 'ready':
+                raise ServiceError(409, 'DOCUMENT_NOT_QUERYABLE', '指定文档尚未建立可用索引。')
+            formats[ident] = row['source_format']
+    return formats
+
+
+def _record_scope(connection, ids, index_id, snapshot, trace):
+    if trace is None and snapshot is None:
+        return
+    # A ready document contributes to the snapshot only if it has a retrievable chunk.
+    ready = f"""FROM documents d WHERE {_READY_DOCUMENT} AND EXISTS (
+        SELECT 1 FROM chunks ch JOIN pages p
+        ON p.document_id=ch.document_id AND p.page_number=ch.page_number
+        WHERE ch.document_id=d.document_id)"""
+    if snapshot is not None and ids is None:
+        ready_ids = [r[0] for r in connection.execute(f'SELECT d.document_id {ready} ORDER BY d.document_id')]
+        snapshot.update(document_ids=ready_ids, index_id=index_id)
+        return len(ready_ids)
+    if snapshot is not None:
+        snapshot.update(document_ids=sorted(set(ids)), index_id=index_id)
+    if trace is not None:
+        return connection.execute(f'SELECT count(*) {ready}').fetchone()[0]
+
+
+def _dense_hits(connection, ids, params, scope, embedding, encoder, query_vector):
+    # Corruption anywhere in the ready index invalidates dense/hybrid search.
+    # Validate outside vectors in bounded batches, without fetching source text.
+    if ids is not None:
+        outside = connection.execute(f'''SELECT ch.vector, ch.vector_sha256 {_CHUNK_SOURCE}
+            WHERE {_READY_DOCUMENT} AND ch.document_id NOT IN (SELECT value FROM json_each(?))
+            ORDER BY ch.chunk_id''', params)
+        while batch := outside.fetchmany(128):
+            load_vectors(batch, embedding, encoder)
+    rows = connection.execute(f'''SELECT ch.chunk_id, ch.vector, ch.vector_sha256 {_CHUNK_SOURCE}
+        WHERE {_READY_DOCUMENT} {scope} ORDER BY ch.chunk_id''', params).fetchall()
+    matrix = load_vectors(rows, embedding, encoder)
+    scores = matrix @ query_vector[0]
+    hits = [(row['chunk_id'], float(score)) for row, score in zip(rows, scores)]
+    hits.sort(key=lambda hit: (-hit[1], hit[0]))
+    return hits[:MAX_SEARCH_CANDIDATES]
+
+
+def _candidate_evidence(connection, hits_by_branch):
+    ids = sorted({chunk_id for hits in hits_by_branch.values() for chunk_id, _ in hits})
+    if not ids:
+        return {}
+    rows = connection.execute(f'''SELECT ch.chunk_id, ch.document_id, ch.page_number, ch.start_offset,
+        ch.end_offset, ch.text, d.original_filename, d.metadata_json, d.source_url, d.document_version,
+        p.text AS page_text, e.document_id AS evidence_document_id, e.identity_version, e.source_sha256,
+        e.parser_spec_json, e.page_manifest_json, e.revision_id,
+        e.chunking_spec_json AS evidence_chunking_spec_json,
+        CASE WHEN json_extract(d.metadata_json, '$.source_format')='docx'
+             THEN json_extract(u.unit_json, '$.label') END AS source_section
+        {_CHUNK_SOURCE}
+        LEFT JOIN source_units u ON u.document_id=ch.document_id AND u.page_number=ch.page_number
+        LEFT JOIN document_evidence e ON e.document_id=ch.document_id
+        WHERE ch.chunk_id IN (SELECT value FROM json_each(?))''', (json.dumps(ids),))
+    return {row['chunk_id']: dict(row) for row in rows}
+
+
 def _search(store, question, ids, mode, encoder, trace, snapshot=None, priority_question=None):
     # 1. 先确认指定文档可查询，再准备查询词或查询向量。
     if trace is not None:
         trace.update(status='running', candidates=[])
-    for ident in ids or []:
-        try:
-            document = store.get(ident, include_text=False)
-        except ServiceError as error:
-            error.document_id = None
-            raise
-        if not document['queryable']:
-            raise ServiceError(409, 'DOCUMENT_NOT_QUERYABLE', '指定文档尚未建立可用索引。')
+    validate_search_scope(store, ids)
     if not question.strip():
         return result([], clarification=True)
     query_vector, query_token_counts = None, []
@@ -130,69 +234,47 @@ def _search(store, question, ids, mode, encoder, trace, snapshot=None, priority_
     with store.connection() as connection:
         connection.execute('BEGIN')
         index_info = metadata(connection)
-        source_chunks = [dict(row) for row in connection.execute('''SELECT ch.*, d.original_filename,d.metadata_json,
-            d.source_url,d.document_version,p.text AS page_text,e.document_id AS evidence_document_id,
-            e.identity_version,e.source_sha256,e.parser_spec_json,e.page_manifest_json,e.revision_id,
-            e.chunking_spec_json AS evidence_chunking_spec_json,
-            CASE WHEN json_extract(d.metadata_json, '$.source_format')='docx'
-                 THEN json_extract(u.unit_json, '$.label') END AS source_section
-            FROM chunks ch JOIN documents d ON d.document_id=ch.document_id
-            JOIN pages p ON p.document_id=ch.document_id AND p.page_number=ch.page_number
-            LEFT JOIN source_units u ON u.document_id=ch.document_id AND u.page_number=ch.page_number
-            LEFT JOIN document_evidence e ON e.document_id=ch.document_id
-            WHERE d.status='parsed' AND d.index_status='ready'
-            AND NOT EXISTS(SELECT 1 FROM document_deletions x WHERE x.document_id=d.document_id)
-            ORDER BY ch.chunk_id''')]
-        allowed_document_ids = set(ids) if ids is not None else {row['document_id'] for row in source_chunks}
-        if snapshot is not None:
-            snapshot.update(document_ids=sorted(allowed_document_ids), index_id=index_info['index_id'])
+        ready_count = _record_scope(connection, ids, index_info['index_id'], snapshot, trace)
+        scope = 'AND ch.document_id IN (SELECT value FROM json_each(?))' if ids is not None else ''
+        params = (json.dumps(sorted(set(ids))),) if ids is not None else ()
         query_terms = lexical_tokens(question, index_info['lexical'], query=True)
         if priority_question is not None:
             current_terms = lexical_tokens(priority_question, index_info['lexical'], query=True)
             query_terms = current_terms + [term for term in query_terms if term not in current_terms]
         query_terms = query_terms[:MAX_QUERY_TERMS]
+        literal_policy = _literal_policy(question, query_terms, index_info['lexical']) if mode == 'lexical' else None
+        hits_by_branch = {}
         lexical_hits = []
-        if mode != 'dense' and query_terms and allowed_document_ids:
-            match = ' OR '.join('"' + token.replace('"','""') + '"' for token in query_terms)
-            placeholders = ','.join('?' for _ in allowed_document_ids)
-            lexical_hits = [(row[0], row[1]) for row in connection.execute(f'''SELECT ch.chunk_id,bm25(chunks_fts)
-                FROM chunks_fts JOIN chunks ch ON ch.chunk_id=chunks_fts.rowid
-                WHERE chunks_fts MATCH ? AND ch.document_id IN ({placeholders})
-                ORDER BY bm25(chunks_fts),ch.chunk_id LIMIT ?''', [match,*sorted(allowed_document_ids),MAX_SEARCH_CANDIDATES])]
-        document_vectors = load_vectors(source_chunks, index_info['embedding'], encoder) if mode != 'lexical' else None
+        if mode != 'dense':
+            if query_terms:
+                match = ' OR '.join('"' + token.replace('"','""') + '"' for token in query_terms)
+                lexical_hits = [tuple(row) for row in connection.execute(f'''SELECT ch.chunk_id, bm25(chunks_fts)
+                    {_CHUNK_SOURCE} JOIN chunks_fts ON ch.chunk_id=chunks_fts.rowid
+                    WHERE chunks_fts MATCH ? AND {_READY_DOCUMENT} {scope}
+                    ORDER BY bm25(chunks_fts), ch.chunk_id LIMIT ?''', (match, *params, MAX_SEARCH_CANDIDATES))]
+                lexical_hits = _include_legacy_language_hits(connection, lexical_hits, scope, params, literal_policy)
+            hits_by_branch['lexical'] = lexical_hits
+        if mode != 'lexical':
+            hits_by_branch['dense'] = _dense_hits(connection, ids, params, scope, index_info['embedding'],
+                                                  encoder, query_vector)
+        chunks_by_id = _candidate_evidence(connection, hits_by_branch)
     config = retrieval_spec(store.chunking, mode=mode, selection=store.selection,
                             lexical=index_info['lexical'], active_chunking=index_info['chunking'])
-    literal_policy = _literal_policy(question, query_terms, index_info['lexical']) if mode == 'lexical' else None
+    if any(score is None for _, score in lexical_hits):
+        config['ordering'] = config['literal_policy']['legacy_completion_order']
+        config['branches']['lexical'] = {
+            'algorithm': 'sqlite_fts5_bm25_with_legacy_literal_completion',
+            'ordering': config['ordering'],
+        }
     if trace is not None:
         trace.update(config=config, config_sha256=fingerprint(config), index_id=index_info['index_id'],
                      snapshot_scope='single_active_index_sql_read_transaction', lexical_mode=index_info['lexical'],
-                     query_terms=query_terms, query_input_tokens=query_token_counts, ready_document_count=len({r['document_id'] for r in source_chunks}),
+                     query_terms=query_terms, query_input_tokens=query_token_counts, ready_document_count=ready_count,
                      literal_policy=literal_policy)
     if mode == 'lexical' and not query_terms:
         return result([], clarification=True)
 
-    # 3. 先限制向量候选范围再排序，然后为两路候选补齐经过核验的来源信息。
-    chunks_by_id = {row['chunk_id']: row for row in source_chunks}
-    dense_hits = []
-    if document_vectors is not None:
-        allowed_positions = []
-        for position, row in enumerate(source_chunks):
-            if row['document_id'] in allowed_document_ids:
-                allowed_positions.append(position)
-        # 向量矩阵与 source_chunks 逐行对应；保留这个位置映射，不能把局部序号当块 ID。
-        scores = document_vectors[allowed_positions] @ query_vector[0]
-        scored_chunks = []
-        for score_position, row_position in enumerate(allowed_positions):
-            chunk_id = source_chunks[row_position]['chunk_id']
-            scored_chunks.append((chunk_id, float(scores[score_position])))
-        scored_chunks.sort(key=lambda hit: (-hit[1], hit[0]))
-        dense_hits = scored_chunks[:MAX_SEARCH_CANDIDATES]
-    hits_by_branch = {}
-    if mode != 'dense':
-        hits_by_branch['lexical'] = lexical_hits
-    if mode != 'lexical':
-        hits_by_branch['dense'] = dense_hits
-
+    # 3. 为两路候选验证同一快照内的来源信息。
     document_profiles = {}
     branches = {}
     for branch_name, hits in hits_by_branch.items():
@@ -209,6 +291,8 @@ def _search(store, question, ids, mode, encoder, trace, snapshot=None, priority_
             candidate_input = dict(row)
             candidate_input['rank'] = score if branch_name == 'lexical' else None
             candidate_observation = candidate_record(candidate_input, rank, document_profiles[ident])
+            if branch_name == 'lexical' and score is None:
+                candidate_observation['candidate_source'] = 'unindexed_exact_literal'
             identity = candidate_observation['identity']
             if identity['identity_status'] == 'invalid':
                 raise ServiceError(409, 'SOURCE_IDENTITY_INVALID', '来源身份或页内位置不匹配，未返回引文。')
@@ -216,7 +300,7 @@ def _search(store, question, ids, mode, encoder, trace, snapshot=None, priority_
             candidate = dict(row)
             candidate.update(
                 index_id=index_info['index_id'], revision_id=identity['revision_id'],
-                raw_score=float(score),
+                raw_score=float(score) if score is not None else None,
                 score_direction='lower' if branch_name == 'lexical' else 'higher',
                 branch=branch_name, branch_rank=rank, observed=candidate_observation,
             )
@@ -229,7 +313,7 @@ def _search(store, question, ids, mode, encoder, trace, snapshot=None, priority_
                                                         literal_policy=literal_policy)
     else:
         ranked_candidates = rrf(branches)
-        page_texts = {(r['document_id'],r['page_number']):r['page_text'] for r in source_chunks}
+        page_texts = {(r['document_id'],r['page_number']):r['page_text'] for r in chunks_by_id.values()}
         selected_evidence, selection_decisions, evidence_tokens = select_spans(ranked_candidates, page_texts, encoder.token_count)
         decisions_by_chunk = {item['chunk_id']: item for item in selection_decisions}
         observations = []

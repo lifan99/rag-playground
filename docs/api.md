@@ -165,7 +165,7 @@ Word 正文段落的 `locator` 含 `part`、`body_block`、`paragraph`。表行�
 
 ## POST /documents/{document_id}/index：单独索引
 
-Content-Type 为 application/json，请求体为 `{}`。只有 parsed 且未删除的文档可索引；每次重建指定文档，包括 ready 文档。默认 900 字符/120 重叠、不跨来源单元，TF 保留词频。其他已索引文档的块保留；最终快照重新计算词项并清空全部向量，向量查询需显式重新准备。
+Content-Type 为 application/json，请求体为 `{}`。只有 parsed 且未删除的文档可索引。指定文档按活动索引的词法模式重新分词，包括 ready 文档。首次建库默认 TF。默认切块为 900 字符、120 重叠，不跨来源单元。其他已索引文档保留原有的块和词项。本次提交仍清空全部向量，向量查询需显式重新准备。
 
 块、FTS、配置、ready 和已有身份档案的切分配置在一个 SQLite 事务提交，不提前写 indexing。成功返回最新文档对象（不带 text）。失败保留上次提交的索引与文档状态；存储失败为 503 `INDEX_BUILD_FAILED`，忙为 409 `DOCUMENT_BUSY`，来源变化为 409 `SOURCE_CHANGED`。修复原因后可显式重试，不需要重启来解除中间索引状态。不存在/未解析/已删除分别为 404/409/410。
 
@@ -183,9 +183,9 @@ Content-Type 为 application/json，请求体为 `{}`。只有 parsed 且未删�
 {"request_id":"8b7bcd09-4d01-416e-a960-56b55d5ecaa1"}
 ```
 
-UUID 规范化后就是持久 `job_id`，回执写入 `jobs.sqlite3`。新请求检查文档已解析且未删除；固定单文档、TF、900/120 切块、`max_attempts=3`、`origin=http`。同一 UUID 和相同参数返回原任务的当前记录，不新建、不重新执行；同一 UUID 配不同文档或参数返回 409 `JOB_CONFLICT`。不同 UUID 不做文档级去重。已有回执可在文档后来被删除或 worker 失败后重放；202 表示取得该任务记录，不保证它此刻仍 queued 或索引已就绪。
+UUID 规范化后就是持久 `job_id`，回执写入 `jobs.sqlite3`。新请求检查文档已解析且未删除。任务固定单文档、900/120 切块、`max_attempts=3`、`origin=http`，执行时继承活动词法模式。同一 UUID 和相同参数返回原任务的当前记录，不新建、不重新执行；同一 UUID 配不同文档或参数返回 409 `JOB_CONFLICT`。不同 UUID 不做文档级去重。已有回执可在文档后来被删除或 worker 失败后重放；202 表示取得该任务记录，不保证它此刻仍 queued 或索引已就绪。
 
-任务对象包含 `job_id / origin / state / payload / attempts / max_attempts / created_at / updated_at / error_code / result / elapsed_s / peak_rss_kib`。`payload` 包含 version、operation、document_ids、lexical；内部领取 token 不返回。无法解码或为 null 的持久参数显示 `payload=null`，并附 `payload_error=JOB_PAYLOAD_INVALID`；无法解码或不是对象的持久结果显示 `result=null`，并附 `result_error=JOB_RESULT_INVALID`。可解码但语义非法的参数在执行时失败。资源字段及索引影响见[离线队列](indexing-jobs.md#离线-cli)。
+任务对象包含 `job_id / origin / state / payload / attempts / max_attempts / created_at / updated_at / error_code / result / elapsed_s / peak_rss_kib`。`payload` 包含 version、operation、document_ids、lexical；内部领取 token 不返回。新 HTTP 任务使用整数 `version=2` 和 `lexical="active"`。旧 HTTP 回执保留整数 `version=1` 和 `lexical="tf"`，升级后尚待执行的旧 HTTP 任务同样沿用运行时的活动模式。无法解码或为 null 的持久参数显示 `payload=null`，并附 `payload_error=JOB_PAYLOAD_INVALID`；无法解码或不是对象的持久结果显示 `result=null`，并附 `result_error=JOB_RESULT_INVALID`。可解码但语义非法的参数在执行时失败。资源字段及索引影响见[离线队列](indexing-jobs.md#离线-cli)。
 
 ### 查询、取消与重试
 
@@ -350,7 +350,7 @@ Tools/Agent 只能在服务端固定范围内检索和读取已发现文档的�
 
 ## POST /compare：双 PDF 证据对比
 
-请求为 application/json，`question` 与 `retrieval_mode` 采用上述校验；`document_ids` 必填，必须恰好两个不同且可检索的文档 UUID，顺序对应 A/B：
+请求为 application/json，`question` 与 `retrieval_mode` 采用上述校验。`document_ids` 必须包含两份不同且可检索的 PDF 的 UUID，顺序对应 A/B。选中 DOCX 时，接口在检索和调用模型前返回 `422 COMPARISON_REQUIRES_PDF`。
 
 ```json
 {"question":"比较两篇文档的索引方式和适用条件","document_ids":["PDF A 的 UUID","PDF B 的 UUID"],"retrieval_mode":"lexical"}

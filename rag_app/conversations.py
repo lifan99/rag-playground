@@ -25,6 +25,7 @@ COOKIE = 'rag_conversation_owner'
 MAX_TURNS = 40
 MAX_CONVERSATIONS = 50
 MAX_HISTORY_BYTES = 6000
+DEFERRED_SOURCE_ERRORS = {'DOCUMENT_BUSY', 'DOCUMENT_NOT_PARSED', 'SOURCE_UNIT_UNAVAILABLE'}
 AGENT_FIELDS = ('mode', 'framework', 'model_rounds', 'tool_calls', 'max_model_rounds', 'max_tool_calls', 'actions', 'stop_reason')
 
 
@@ -63,6 +64,7 @@ class Conversations:
         self.store = store
         self.saver = None
         self.busy = set()
+        self.deferred_verification = set()
 
     @asynccontextmanager
     async def open(self):
@@ -76,10 +78,19 @@ class Conversations:
                 # Startup may have completed a previously accepted document
                 # deletion. Reconcile saved history before accepting requests.
                 updates = []
+                self.deferred_verification.clear()
                 async for item in self.saver.alist(None):
                     record = deepcopy(item.checkpoint['channel_values']['conversation'])
-                    if await to_thread.run_sync(self.invalidate_sources, record):
-                        updates.append((item.config['configurable']['thread_id'].split(':')[0], record))
+                    owner = item.config['configurable']['thread_id'].split(':')[0]
+                    try:
+                        changed = await to_thread.run_sync(self.invalidate_sources, record)
+                    except ServiceError as exc:
+                        if exc.code not in DEFERRED_SOURCE_ERRORS:
+                            raise
+                        self.deferred_verification.add((owner, record['id']))
+                        continue
+                    if changed:
+                        updates.append((owner, record))
                 for owner, record in updates:
                     await self.save(owner, record)
                 yield self
@@ -101,12 +112,15 @@ class Conversations:
         await self.saver.aput(self.config(owner, record['id']), checkpoint, {'source': 'update', 'step': 0, 'parents': {}}, {'conversation': 1})
 
     async def list(self, owner):
-        prefix = ident(owner) + ':'
+        owner = ident(owner)
+        prefix = owner + ':'
         records = []
         async for item in self.saver.alist(None):
             if item.config['configurable']['thread_id'].startswith(prefix):
                 record = item.checkpoint['channel_values']['conversation']
-                records.append({'id': record['id'], 'title': record['title'], 'updated': record['updated'], 'turn_count': len(record['turns'])})
+                # A title can quote a source. Recheck its content when the owner opens the chat.
+                title = '来源待核验' if (owner, record['id']) in self.deferred_verification else record['title']
+                records.append({'id': record['id'], 'title': title, 'updated': record['updated'], 'turn_count': len(record['turns'])})
         return sorted(records, key=lambda item: item['updated'], reverse=True)
 
     async def create(self, owner, settings):
@@ -123,27 +137,12 @@ class Conversations:
             result = turn.get('result')
             if not result:
                 continue
-            valid = True
-            for proof in turn.get('sources', []):
-                try:
-                    valid = self.source_identity(proof['document_id'], proof['page_number']) == proof
-                except ServiceError:
-                    valid = False
-                if not valid:
-                    break
-            for citation in result.get('citations', []):
-                if not valid:
-                    break
-                try:
-                    page = self.store.page(citation['document_id'], citation['page_number'])
-                    proof = self.source_identity(citation['document_id'], citation['page_number'], page['text'])
-                    valid = (citation['quote'] in page['text'] and
-                             citation['document_version'] == page['document']['provenance']['document_version'] and
-                             proof in turn.get('sources', []))
-                except ServiceError:
-                    valid = False
-                if not valid:
-                    break
+            try:
+                valid = self._sources_match(turn)
+            except ServiceError as exc:
+                if exc.code not in ('DOCUMENT_NOT_FOUND', 'DOCUMENT_DELETED', 'PAGE_NOT_FOUND'):
+                    raise
+                valid = False
             if not valid:
                 turn.pop('source_anchor', None)
                 turn.update(status='source_invalid', question='（关联来源已失效，历史内容已清理）', result=None, sources=[])
@@ -151,6 +150,20 @@ class Conversations:
         if changed:
             record['title'] = '来源已失效的对话'
         return changed
+
+    def _sources_match(self, turn):
+        sources = turn.get('sources', [])
+        for proof in sources:
+            if self.source_identity(proof['document_id'], proof['page_number']) != proof:
+                return False
+        for citation in turn['result'].get('citations', []):
+            page = self.store.page(citation['document_id'], citation['page_number'])
+            proof = self.source_identity(citation['document_id'], citation['page_number'], page['text'])
+            if (citation['quote'] not in page['text'] or
+                    citation['document_version'] != page['document']['provenance']['document_version'] or
+                    proof not in sources):
+                return False
+        return True
 
     @staticmethod
     def find_citation(record, turn_id, citation_id):
@@ -178,13 +191,24 @@ class Conversations:
         finally:
             self.busy.discard(key)
 
-    async def _get(self, owner, conversation_id):
+    async def _checkpoint(self, owner, conversation_id):
         item = await self.saver.aget_tuple(self.config(owner, conversation_id))
         if item is None:
             raise ServiceError(404, 'CONVERSATION_NOT_FOUND', '对话不存在或不属于当前浏览器。')
+        return item
+
+    async def _get(self, owner, conversation_id):
+        item = await self._checkpoint(owner, conversation_id)
         record = deepcopy(item.checkpoint['channel_values']['conversation'])
-        if await to_thread.run_sync(self.invalidate_sources, record):
+        try:
+            changed = await to_thread.run_sync(self.invalidate_sources, record)
+        except ServiceError as exc:
+            if exc.code in DEFERRED_SOURCE_ERRORS:
+                self.deferred_verification.add((ident(owner), record['id']))
+            raise
+        if changed:
             await self.save(owner, record)
+        self.deferred_verification.discard((ident(owner), record['id']))
         return record
 
     async def get(self, owner, conversation_id):
@@ -230,8 +254,9 @@ class Conversations:
 
     async def delete(self, owner, conversation_id):
         async with self.claim(owner, conversation_id):
-            await self._get(owner, conversation_id)
+            await self._checkpoint(owner, conversation_id)
             await self.saver.adelete_thread(self.config(owner, conversation_id)['configurable']['thread_id'])
+            self.deferred_verification.discard((ident(owner), ident(conversation_id)))
 
     async def purge_document(self, document_id):
         updates = []

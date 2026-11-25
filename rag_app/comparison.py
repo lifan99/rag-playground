@@ -6,11 +6,14 @@ import re
 import time
 from itertools import zip_longest
 
+from anyio import to_thread
+
 from .answering import _retrieve_before_deadline
 from .errors import ServiceError
 from .retrieval.context import prepare_context
 from .retrieval.generation import InvalidGroundedResponse
 from .retrieval.model_call import cancellable_call
+from .retrieval.search import validate_search_scope
 from .tracing import QueryTrace
 
 
@@ -97,6 +100,9 @@ async def compare_documents(question, document_ids, *, mode, store, encoder, tra
                             is_disconnected=None):
     started = time.monotonic()
     deadline = started + min(60, sessions.request_timeout(session_id))
+    formats = await to_thread.run_sync(validate_search_scope, store, document_ids)
+    if any(source_format != 'pdf' for source_format in formats.values()):
+        raise ServiceError(422, 'COMPARISON_REQUIRES_PDF', '请选择两份已就绪的 PDF 进行对比。')
     side_results, side_traces = [], []
     # Separate exact scopes prevent one document from crowding the other out.
     for side, ident in zip(('a', 'b'), document_ids):

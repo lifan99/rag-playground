@@ -248,14 +248,35 @@ class JobTests(unittest.TestCase):
         self.assertTrue(search(store, "ZX782", [kept])["citations"])
         self.assertFalse((store.originals / (deleted + ".pdf")).exists())
 
-    def test_subset_keeps_other_documents_and_uses_requested_lexical_mode(self):
+    def test_new_scope_cannot_change_global_mode_but_an_explicit_full_rebuild_can(self):
         store, first = self.ready()
         second = store.ingest(pdf_bytes(["ZX883 separate retained procedure"]), "second.pdf")["document_id"]
         rebuild(store)
         self.queue.enqueue([first], lexical="tf_technical")
-        work(self.queue)
+        before = status(store)
+        self.assertEqual(work(self.queue)['jobs'][0]['error_code'], 'LEXICAL_MODE_REQUIRES_FULL_REBUILD')
+        self.assertEqual(status(store), before)
+        self.queue.enqueue(lexical="tf_technical")
+        self.assertEqual(work(self.queue)['jobs'][0]['state'], 'succeeded')
         self.assertEqual(status(store)["lexical"], "tf_technical")
         self.assertTrue(search(store, "ZX883", [second])["citations"])
+
+    def test_unspecified_offline_scope_uses_execution_time_mode(self):
+        store, first = self.ready('The command accepts --x.')
+        self.queue.enqueue([first])
+        rebuild(store, lexical='tf_technical')
+        self.assertEqual(work(self.queue)['jobs'][0]['state'], 'succeeded')
+        self.assertEqual(status(store)['lexical'], 'tf_technical')
+        self.assertTrue(search(store, '--x', [first])['citations'])
+
+    def test_existing_explicit_offline_v1_scope_keeps_its_promised_mode(self):
+        store, document = self.ready()
+        job = self.queue.enqueue([document])
+        old = {'version': 1, 'operation': 'rebuild', 'document_ids': [document], 'lexical': 'tf_technical'}
+        with sqlite3.connect(self.queue.db) as conn:
+            conn.execute('UPDATE jobs SET payload_json=? WHERE job_id=?', (json.dumps(old), job['job_id']))
+        self.assertEqual(work(self.queue)['jobs'][0]['state'], 'succeeded')
+        self.assertEqual(status(store)['lexical'], 'tf_technical')
 
     def test_failure_records_only_safe_code_and_worker_continues(self):
         self.ready()

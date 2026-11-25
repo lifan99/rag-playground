@@ -78,6 +78,7 @@
 !/rag_app/errors.py
 !/rag_app/job_worker.py
 !/rag_app/jobs.py
+!/rag_app/job_payload.py
 !/rag_app/lifecycle.py
 !/rag_app/milvus_adapter.py
 !/rag_app/model_session.py
@@ -167,6 +168,7 @@
 !/tests/test_redis_cache_experiment.py
 !/tests/test_redis_probe_guard.py
 !/tests/test_retrieval_api.py
+!/tests/test_retrieval_reads.py
 !/tests/test_review_fixes.py
 !/tests/test_schemas.py
 !/tests/test_service_jobs_crash.py

@@ -192,6 +192,26 @@ class RetrievalAPITests(unittest.TestCase):
 
 
 class OfflineCLITests(unittest.TestCase):
+    def test_scoped_cli_inherits_mode_and_rejects_requested_global_change(self):
+        from rag_app.cli import main
+        from rag_app.documents.records import Store
+        from rag_app.retrieval.index import status
+        with tempfile.TemporaryDirectory() as folder:
+            store = Store(Path(folder))
+            store.initialize()
+            document = store.ingest(pdf_bytes(), 'source.pdf')['document_id']
+            public = ['--root', folder, 'rebuild']
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(main(public + ['--lexical', 'tf_technical']), 0)
+                self.assertEqual(main(public + ['--document', document]), 0)
+            before = status(store)
+            self.assertEqual(before['lexical'], 'tf_technical')
+            output = io.StringIO()
+            with redirect_stdout(output):
+                self.assertEqual(main(public + ['--document', document, '--lexical', 'tf']), 1)
+            self.assertEqual(json.loads(output.getvalue())['error_code'], 'LEXICAL_MODE_REQUIRES_FULL_REBUILD')
+            self.assertEqual(status(store), before)
+
     def test_default_rebuild_is_lexical_and_status_reports_it(self):
         from rag_app.cli import main
         from rag_app.documents.records import Store

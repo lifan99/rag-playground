@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 from uuid import uuid4
 
 import httpx
@@ -14,6 +15,7 @@ from rag_app.model_session import ModelConfig
 from rag_app.retrieval.context import prepare_context
 from tests.fixtures import pdf_bytes
 from tests.model_fixture import configure_model, model_reply
+from tests.test_multiformat_ingestion import DOCX_MIME, report_docx
 
 
 class ComparisonTests(unittest.TestCase):
@@ -119,6 +121,21 @@ class ComparisonTests(unittest.TestCase):
         for fields in ({'document_ids': None}, {'document_ids': 'all'}, {'scope': 'all'},
                        {'generation_strategy': 'agent'}, {'conversation_id': str(uuid4())}):
             self.assertEqual(self.compare(**fields).status_code, 422)
+        self.assertEqual(self.calls, [])
+
+    def test_word_on_either_side_is_rejected_before_retrieval(self):
+        response = self.client.post('/documents', files={'file': ('report.docx', report_docx(), DOCX_MIME)})
+        self.assertEqual(response.status_code, 201, response.text)
+        word = response.json()['document_id']
+        self.assertEqual(self.client.post(f'/documents/{word}/index', json={}).status_code, 200)
+        from rag_app.comparison import _retrieve_before_deadline
+        with patch('rag_app.comparison._retrieve_before_deadline', wraps=_retrieve_before_deadline) as fetch:
+            for pair in ([self.a, word], [word, self.b]):
+                with self.subTest(pair=pair):
+                    rejected = self.compare(pair)
+                    self.assertEqual(rejected.status_code, 422, rejected.text)
+                    self.assertEqual(rejected.json()['error']['code'], 'COMPARISON_REQUIRES_PDF')
+            fetch.assert_not_awaited()
         self.assertEqual(self.calls, [])
 
     def test_side_swap_unknown_boolean_and_unrelated_row_references_rejected(self):

@@ -13,6 +13,7 @@ from uuid import UUID, uuid4, uuid5, NAMESPACE_URL
 
 from .documents.records import document_id, now
 from .errors import ServiceError
+from .job_payload import matches_http_job
 from .jobs import JobConflict, _decode_payload
 from .lifecycle import DocumentBusy
 
@@ -66,6 +67,8 @@ def index_job_id(ident):
 
 
 def fingerprint(content, filename, source_url, version):
+    # Keep this v1 identity stable for retries of persisted upload receipts.
+    # The queue payload records how its lexical mode is resolved at execution.
     value = {'version': 1, 'source_sha256': hashlib.sha256(content).hexdigest(), 'byte_size': len(content),
              'filename': filename, 'source_url': source_url, 'document_version': version,
              'operation': 'rebuild', 'lexical': 'tf', 'max_attempts': 3}
@@ -294,8 +297,7 @@ class UploadIntents:
             job = dict(raw)
             job.pop('claim_token')
             payload = _decode_payload(job.pop('payload_json'))
-            expected = {'version': 1, 'operation': 'rebuild', 'document_ids': [row['document_id']], 'lexical': 'tf'}
-            if payload != expected or job['origin'] != 'http' or job['max_attempts'] != 3:
+            if not matches_http_job(payload, job['origin'], job['max_attempts'], row['document_id']):
                 return None, 'conflict'
             job['payload'] = payload
             encoded = job.pop('result_json')

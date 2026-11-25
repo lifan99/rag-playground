@@ -97,6 +97,19 @@ class UploadIntentAuditTests(unittest.TestCase):
             connection.execute(sql, values)
         connection.close()
 
+    def test_snapshot_accepts_both_http_job_policy_versions(self):
+        receipt = self.receipt()
+        for version, lexical in ((1, 'tf'), (2, 'active')):
+            with self.subTest(version=version):
+                roots = self.fixture.snapshot()
+                payload = {'version': version, 'operation': 'rebuild', 'document_ids': [receipt['document_id']],
+                           'lexical': lexical}
+                self.fixture.mutate(roots[0] / 'jobs.sqlite3', 'UPDATE jobs SET payload_json=? WHERE job_id=?',
+                                    (json.dumps(payload), receipt['job_id']))
+                report = self.inspect(roots)
+                self.assertIn('UPLOAD_INTENT_JOB_PRESENT', self.codes(report))
+                self.assertNotIn('JOB_RECORD_INVALID', self.codes(report))
+
     def test_absent_optional_table_is_valid_legacy_and_never_initialized(self):
         roots = self.fixture.snapshot()
         before = self.fixture.manifest(*roots)

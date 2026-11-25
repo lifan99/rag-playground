@@ -13,6 +13,7 @@ from rag_app.retrieval.index import rebuild
 from rag_app.retrieval.search import _contains_literal, _literal_policy, search
 from rag_app.tracing import QueryTrace, validated_references
 from tests.fixtures import pdf_bytes
+from tests.test_multiformat_ingestion import report_docx
 from tests.test_retrieval_api import FakeEncoder
 
 
@@ -58,10 +59,11 @@ class LiteralBoundaryTests(unittest.TestCase):
                     self.assertEqual(value['literal'], query)
 
     def test_indexability_respects_existing_tokens_stop_words_and_query_limit(self):
-        for literal in ('C++', 'C#', 'is*', 'a*', '_*'):
+        for literal in ('is*', 'a*', '_*'):
             with self.subTest(literal=literal):
                 self.assertEqual(policy(literal)['state'], 'unindexable')
         for literal in ('C++', 'C#'):
+            self.assertEqual(policy(literal)['state'], 'active')
             self.assertEqual(policy(literal, 'tf_technical')['state'], 'active')
         self.assertEqual(policy('is*', 'tf_technical')['state'], 'unindexable')
         query = ' '.join('token%d' % n for n in range(MAX_QUERY_TERMS)) + ' except*'
@@ -156,20 +158,16 @@ class LiteralSearchTests(unittest.TestCase):
                 self.assertEqual(trace['candidates'], old_trace['candidates'])
                 self.assertEqual(trace['candidate_snapshot_sha256'], old_trace['candidate_snapshot_sha256'])
 
-    def test_cpp_csharp_stop_base_and_capped_query_never_invent_fts_candidates(self):
+    def test_cpp_csharp_have_distinct_fts_hits_and_respect_query_limit(self):
         for mode in ('tf', 'tf_technical'):
             store, ident = self.ready(['C++ source details.', 'C# source details.', 'is* stop-word base.',
                                        'except* exact source.'], mode, mode)
             for literal, page in (('C++', 1), ('C#', 2)):
-                answer, trace = self.traced(store, literal, ids=[ident])
-                if mode == 'tf':
-                    self.assertEqual(answer['outcome'], 'needs_clarification')
-                    self.assertEqual(trace['query_terms'], [])
-                    self.assertEqual(trace['candidates'], [])
-                    self.assertEqual(trace['literal_policy']['state'], 'unindexable')
-                else:
+                for query in (literal, literal + '怎么用？', literal + ' 怎么用？'):
+                    answer, trace = self.traced(store, query, ids=[ident])
                     self.assertEqual([c['page_number'] for c in answer['citations']], [page])
                     self.assertEqual(trace['literal_policy']['state'], 'active')
+                    self.assertIsInstance(trace['candidates'][0]['bm25_score'], float)
             answer, trace = self.traced(store, 'is*', ids=[ident])
             self.assertEqual(answer['outcome'], 'needs_clarification')
             query = ' '.join('token%d' % n for n in range(MAX_QUERY_TERMS)) + ' except*'
@@ -177,6 +175,43 @@ class LiteralSearchTests(unittest.TestCase):
             self.assertEqual(len(trace['query_terms']), MAX_QUERY_TERMS)
             self.assertEqual(trace['literal_policy']['state'], 'unindexable')
             self.assertEqual(trace['candidates'], [])
+
+    def test_unindexed_language_names_keep_scope_exactness_and_candidate_limit(self):
+        for mode in ('tf', 'tf_technical'):
+            store = Store(self.root / mode, lexical=mode)
+            store.initialize()
+            ident = store.ingest(pdf_bytes(['common'] * 32 + ['C++ new.', 'C++ old.', 'C# old.']),
+                                 'manual.pdf')['document_id']
+            store.ingest(pdf_bytes(['C++ old outside.']), 'outside.pdf')
+
+            def mixed_index_tokens(text, mode):
+                tokens = lexical_tokens(text, mode)
+                return [t for t in tokens if not t.startswith('techx')] if 'old' in text else tokens
+
+            with patch('rag_app.retrieval.index.lexical_tokens', side_effect=mixed_index_tokens):
+                rebuild(store)
+            before = self.snapshot(store)
+            for query in ('C++', 'C++怎么用？', 'C++ common'):
+                answer, trace = self.traced(store, query, ids=[ident])
+                self.assertEqual([c['quote'] for c in answer['citations']], ['C++ new.', 'C++ old.'])
+                self.assertEqual({c['document_id'] for c in trace['candidates']}, {ident})
+                self.assertLessEqual(len(trace['candidates']), 30)
+                old = next(c for c in trace['candidates'] if c['chunk_text'] == 'C++ old.')
+                self.assertIsNone(old['bm25_score'])
+                self.assertEqual(old['candidate_source'], 'unindexed_exact_literal')
+            self.assertEqual(self.snapshot(store), before)
+
+    def test_chinese_adjacent_language_name_is_indexed_as_a_whole(self):
+        for mode in ('tf', 'tf_technical'):
+            store = Store(self.root / mode, lexical=mode)
+            store.initialize()
+            text = '支持C++语言，另见myC#、C##、C#.member。'
+            ident = store.ingest(report_docx(opening=text), 'manual.docx')['document_id']
+            rebuild(store)
+            answer, trace = self.traced(store, 'C++怎么用？', ids=[ident])
+            self.assertEqual([c['quote'] for c in answer['citations']], [text])
+            self.assertIsInstance(trace['candidates'][0]['bm25_score'], float)
+            self.assertEqual(search(store, 'C#', [ident])['citations'], [])
 
     def test_existing_index_candidate_order_limits_fingerprint_and_quotes_do_not_change(self):
         pages = ['The except* handler has synthetic detail number %d.' % n for n in range(35)]
@@ -198,8 +233,8 @@ class LiteralSearchTests(unittest.TestCase):
                          [(c['chunk_id'], c['candidate_rank'], c['bm25_score']) for c in old_trace['candidates']])
         self.assertTrue(all(c['quote'] in pages for c in answer['citations']))
         self.assertEqual(before, self.snapshot(store))
-        self.assertEqual(trace['config']['retrieval_contract_version'], 6)
-        self.assertEqual(trace['config']['literal_policy']['version'], 'symbolic-identifier/1')
+        self.assertEqual(trace['config']['retrieval_contract_version'], 7)
+        self.assertEqual(trace['config']['literal_policy']['version'], 'symbolic-identifier/2')
         self.assertTrue(all(c['decision'] == 'not_evaluated_after_limit' for c in trace['candidates'][5:]))
 
     def test_source_validation_still_precedes_literal_rescue(self):
