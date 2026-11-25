@@ -31,10 +31,11 @@ class AnsweringLifecycleTests(unittest.IsolatedAsyncioTestCase):
             model_client=self.model, generation_enabled=True,
         )
 
-    async def test_priority_only_changes_fixed_lexical_selection_not_dense_input_or_agent(self):
+    async def test_followup_prioritizes_current_lexical_terms_and_preserves_dense_input(self):
         from langchain_core.messages import HumanMessage
         for strategy,mode,priority in [('fixed','lexical','new topic'),('fixed_retry','hybrid','new topic'),
-            ('fixed','dense',None),('fixed_retry','dense',None),('agent','lexical',None),('tools','lexical',None)]:
+            ('fixed','dense',None),('fixed_retry','dense',None),('agent','lexical','new topic'),
+            ('agent','hybrid','new topic'),('agent','dense',None),('tools','lexical',None)]:
             captured=[]
             def read(store,question,ids,**kwargs):
                 captured.append((question,kwargs.get('priority_question')))

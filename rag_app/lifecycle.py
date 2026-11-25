@@ -73,7 +73,7 @@ class DocumentOperationsMiddleware:
 
     async def __call__(self, scope, receive, send):
         path = scope.get('path', '')
-        tracked = (path == '/documents' or path.startswith('/documents/')
+        tracked = (path in ('/documents', '/library') or path.startswith(('/documents/', '/library/'))
                    or path in ('/search', '/ask', '/compare', '/retrieval/status', '/retrieval/index', '/conversations')
                    or path.startswith('/conversations/') or path.startswith('/query-traces/'))
         method = scope.get('method')

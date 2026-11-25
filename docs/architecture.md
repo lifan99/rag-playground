@@ -143,7 +143,7 @@ questions.runQuestion：冻结本次问题、范围、检索/生成模式
 
 若向量按编码契约归一化，点积可对应余弦相似度。RRF 对候选的分数形如 `Σ 1/(60 + rank)`，rank 从 1 开始。它融合排名，不把 BM25 原值和向量点积分数直接相加。排序分数高低不能证明回答所需事实已经齐全。
 
-固定策略多轮首查把当前问题词项优先放入 64 词预算，历史只补余量；向量编码仍保留原历史加当前问题输入。该优先参数不改变 `/search` 和 Agent 的默认检索入口。所有模式都不会因未准备好而暗自改成另一种模式。
+多轮首查时，`fixed`、`fixed_retry` 和 `agent` 在 lexical/hybrid 的词法分支先为当前问句保留词项，再用历史补足 64 词预算。dense/hybrid 的向量编码仍接收历史与当前问句。`tools` 和独立的 `/search` 沿用各自的检索入口。所有模式都不会因未准备好而暗自改成另一种模式。
 
 ### 6.2 生成策略的边界
 
@@ -152,7 +152,7 @@ questions.runQuestion：冻结本次问题、范围、检索/生成模式
 | fixed，默认 | 1 | 首查一次，无动态工具 | 项目 `answer_question` |
 | fixed_retry | 2 | 初查及至多一次补查 | 项目 `generate_with_retry` |
 | tools | 2 | 首查后最多 1 个只读工具调用 | LangChain `create_agent` |
-| agent | 3 | 首查后最多 3 个只读工具调用 | LangChain `create_agent` |
+| agent | 3 | 首检原文足够时可直接短答，必要时最多调用 3 次只读工具 | LangChain `create_agent` |
 
 无首轮证据时这些模式都不发送模型请求。Tools/Agent 开放 `search_documents` 和 `read_page`，不开放任意网络、文件写入或执行命令；未显式给文档列表时，其工具范围按当前实现限定为首次命中文档。不能把它与 `fixed_retry` 冻结全部可检索 ID 的语义混为一谈。
 

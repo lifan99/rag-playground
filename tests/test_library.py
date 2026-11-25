@@ -1,3 +1,4 @@
+import asyncio
 import tempfile
 import unittest
 from io import BytesIO
@@ -5,9 +6,43 @@ from pathlib import Path
 
 from fastapi.testclient import TestClient
 from pypdf import PdfWriter
+from starlette.responses import Response
 
 from rag_app.api import create_app
+from rag_app.lifecycle import DocumentBusy, DocumentOperationsMiddleware, LifecycleGate
 from tests.fixtures import pdf_bytes
+
+
+class LibraryResponseGateTests(unittest.IsolatedAsyncioTestCase):
+    async def test_exclusive_operations_are_blocked_until_library_response_finishes(self):
+        gate = LifecycleGate()
+
+        async def app(scope, receive, send):
+            await Response(b"fixture")(scope, receive, send)
+
+        middleware = DocumentOperationsMiddleware(app, gate)
+        for path in ("/library", "/library/manual", "/library/manual/find"):
+            for cancelled in (False, True):
+                with self.subTest(path=path, cancelled=cancelled):
+                    messages = []
+
+                    async def send(message):
+                        messages.append(message["type"])
+                        if message["type"] == "http.response.body":
+                            with self.assertRaises(DocumentBusy), gate.exclusive():
+                                pass
+                            if cancelled:
+                                raise asyncio.CancelledError
+
+                    scope = {"type": "http", "path": path, "method": "GET"}
+                    if cancelled:
+                        with self.assertRaises(asyncio.CancelledError):
+                            await middleware(scope, None, send)
+                    else:
+                        await middleware(scope, None, send)
+                    self.assertIn("http.response.body", messages)
+                    with gate.exclusive():
+                        pass
 
 
 class VisitorLibraryTests(unittest.TestCase):

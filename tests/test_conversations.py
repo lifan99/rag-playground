@@ -54,6 +54,40 @@ class ConversationHTTPTests(unittest.TestCase):
                 sent=json.loads(self.requests[-1]['messages'][-1]['content'])['untrusted_evidence']
                 self.assertTrue(any('ZX768' in c['quote'] for c in sent))
 
+    def test_agent_followup_with_corrected_alarm_retrieves_its_manual(self):
+        store = self.app.state.store
+        old_page = 'E1062 E1063: inspect the alarm ledger.'
+        new_page = 'VQ742 bypass valve: verify that the amber indicator stays on.'
+        old_doc = store.ingest(pdf_bytes([old_page]), 'alarm-ledger.pdf')['document_id']
+        new_doc = store.ingest(pdf_bytes(['Cover.', new_page]), 'valve-guide.pdf')['document_id']
+        rebuild(store, [old_doc, new_doc])
+
+        self.client.get('/conversations').raise_for_status()
+        conversation = self.client.post('/conversations', json={'generation_strategy': 'agent'})
+        conversation.raise_for_status()
+        settings = {'conversation_id': conversation.json()['id'], 'generation_strategy': 'agent'}
+        self.responses = [envelope(answer={'outcome': 'answered', 'short_answer': {
+            'text': text, 'citation_ids': [1]}}) for text in ('核对告警记录。', '确认琥珀色指示灯常亮。')]
+
+        alarm_log = ' '.join(f'E{n}' for n in range(1000, 1064))
+        first = self.client.post('/ask', json={**settings, 'question': alarm_log})
+        first.raise_for_status()
+        self.assertEqual(first.json()['citations'][0]['document_id'], old_doc)
+
+        correction = '更正，实际是 VQ742 bypass valve，要看哪个指示灯？'
+        followup = self.client.post('/ask', json={**settings, 'question': correction})
+        followup.raise_for_status()
+        self.assertEqual(len(self.requests), 2)
+        prompt = json.loads(self.requests[1]['messages'][-1]['content'])
+        shown = [(c['document_id'], c['page_number'], c['quote']) for c in prompt['untrusted_evidence']]
+        self.assertIn((new_doc, 2, new_page), shown)
+        result = followup.json()
+        citation, = result['citations']
+        self.assertEqual((citation['document_id'], citation['page_number'], citation['quote']),
+                         (new_doc, 2, new_page))
+        agent = result['generation']['agent']
+        self.assertEqual((agent['model_rounds'], agent['tool_calls']), (1, 0))
+
     def test_library_selection_keeps_answers_and_history_with_the_chosen_manual(self):
         store = self.app.state.store
         question = 'On MX20 checkout, what does the ready lamp show?'

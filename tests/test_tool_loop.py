@@ -71,6 +71,61 @@ class ToolLoopHTTPTests(unittest.TestCase):
     def trace(self, response):
         return self.client.get('/query-traces/' + response.headers['X-Trace-ID']).json()
 
+    def test_agent_answers_import_receipt_question_from_first_request(self):
+        quote = ('A durable import receipt confirms a verifiable record exists. '
+                 'A parsed receipt does not mean the index is ready for search. '
+                 'Check the index job, document queryable status, and retrieval status.')
+        store = self.app.state.store
+        extra = 'Keep the import receipt for reference.'
+        doc = store.ingest(pdf_bytes(['Cover page.', quote, extra]), 'import-guide.pdf')['document_id']
+        rebuild(store, [doc])
+        question = 'I received a parsed durable import receipt. Can I search now?'
+        text = '不能仅凭解析成功回执判断可检索。请核对索引任务、文档 queryable 和检索状态。'
+
+        for citation_id in (1, 999):
+            with self.subTest(citation_id=citation_id):
+                self.requests.clear()
+                self.responses = [envelope(answer={'outcome': 'answered',
+                    'short_answer': {'text': text, 'citation_ids': [citation_id]}})]
+                self.client.get('/conversations').raise_for_status()
+                conversation = self.client.post('/conversations', json={
+                    'document_ids': [doc], 'generation_strategy': 'agent'})
+                self.assertEqual(conversation.status_code, 200, conversation.text)
+                conversation_url = '/conversations/' + conversation.json()['id']
+                response = self.ask(question=question, document_ids=[doc], conversation_id=conversation.json()['id'])
+                self.assertEqual(len(self.requests), 1)
+                request = self.requests[0]
+                self.assertEqual(request['tool_choice'], 'auto')
+                prompt = json.loads(request['messages'][-1]['content'])
+                shown, uncited = prompt['untrusted_evidence']
+                self.assertEqual((shown['citation_id'], shown['document_id'], shown['page_number'], shown['quote']),
+                                 (1, doc, 2, quote))
+                self.assertEqual((uncited['citation_id'], uncited['document_id'], uncited['page_number'], uncited['quote']),
+                                 (2, doc, 3, extra))
+                body = response.json()
+                if citation_id == 1:
+                    self.assertEqual(response.status_code, 200, response.text)
+                    self.assertEqual(body['answer'], text + ' [1]')
+                    self.assertEqual(body['citations'], [shown])
+                    agent = body['generation']['agent']
+                    self.assertEqual((agent['model_rounds'], agent['tool_calls'], agent['actions']), (1, 0, []))
+                    self.assertEqual(self.trace(response)['generation']['sent_evidence'],
+                                     [{'citation_id': 1, 'document_id': doc, 'page_number': 2},
+                                      {'citation_id': 2, 'document_id': doc, 'page_number': 3}])
+                    saved = self.client.get(conversation_url)
+                    self.assertEqual(saved.status_code, 200, saved.text)
+                    turn, = saved.json()['turns']
+                    self.assertEqual(turn['status'], 'completed')
+                    self.assertEqual(turn['result']['citations'], [shown])
+                    self.assertEqual([(c['document_id'], c['page_number']) for c in turn['sources']],
+                                     [(doc, 2), (doc, 3)])
+                else:
+                    self.assertEqual(response.status_code, 502, response.text)
+                    self.assertEqual(body['error']['code'], 'GENERATION_INVALID_OUTPUT')
+                    self.assertEqual(body['agent']['tool_calls'], 0)
+                    self.assertEqual(self.trace(response)['generation']['validation_reason'],
+                                     'short_answer.citation_ids_invalid')
+
     def test_native_tool_result_roundtrip_scope_usage_and_no_reasoning(self):
         with patch.dict(os.environ, {'LANGCHAIN_TRACING_V2': 'true', 'LANGSMITH_TRACING': 'true'}):
             response = self.ask('tools')
@@ -139,7 +194,7 @@ class ToolLoopHTTPTests(unittest.TestCase):
         state = response.json()['generation']['agent']
         self.assertEqual((state['model_rounds'], state['tool_calls']), (3, 3))
         self.assertEqual(len(state['actions']), 3)
-        self.assertEqual([r['tool_choice'] for r in self.requests], ['required', 'auto', 'none'])
+        self.assertEqual([r['tool_choice'] for r in self.requests], ['auto', 'auto', 'none'])
         self.assertEqual(self.requests[-1]['response_format'], {'type': 'json_object'})
         for index, remaining in enumerate((3, 1, 0)):
             system = next(m['content'] for m in self.requests[index]['messages'] if m['role'] == 'system')
@@ -241,11 +296,11 @@ class ToolLoopHTTPTests(unittest.TestCase):
 
     def test_invalid_second_call_rejects_entire_batch_before_first_read(self):
         self.responses = [envelope(tool(), tool('read_page', {'document_id': self.other, 'page_number': 1}, 'call_2'))]
-        with patch.object(ReadTools, 'pack') as pack:
+        with patch('rag_app.retrieval.tool_loop.read_before_deadline') as tool_read:
             response = self.ask()
         self.assertEqual(response.json()['error']['code'], 'AGENT_SCOPE_REJECTED')
         self.assertEqual(response.json()['agent']['tool_calls'], 0)
-        pack.assert_not_called()
+        tool_read.assert_not_awaited()
 
     def test_first_tool_failure_stops_queued_sibling_before_read_and_trace_stays_final(self):
         import rag_app.retrieval.tool_loop as loop

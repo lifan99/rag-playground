@@ -25,6 +25,12 @@ def estimated_tokens(messages):
     return sum(len(m['content'].encode('utf-8')) + len(m['role']) + 32 for m in messages) + 32
 
 
+def estimated_tool_input(messages, tools, tool_choice):
+    return len(json.dumps(
+        {'messages': messages, 'tools': tools, 'tool_choice': tool_choice}, ensure_ascii=False
+    ).encode('utf-8')) + 64
+
+
 def _token_count(value):
     return value if type(value) is int and value >= 0 else None
 
@@ -258,8 +264,8 @@ class ModelClient:
         if remaining_seconds <= 0:
             raise ServiceError(504, 'UPSTREAM_TIMEOUT', '请求总时限已到，未开始新的上游调用。')
         margin = max(256, config.context_window // 20)
-        input_estimate = estimated_tokens(messages) if tools is None else len(json.dumps(
-            {'messages': messages, 'tools': tools, 'tool_choice': tool_choice}, ensure_ascii=False).encode('utf-8')) + 64
+        input_estimate = (estimated_tokens(messages) if tools is None
+                          else estimated_tool_input(messages, tools, tool_choice))
         if input_estimate + config.max_output_tokens + margin > config.context_window:
             raise ServiceError(413, 'CONTEXT_BUDGET_EXCEEDED', '消息与输出预留超过已配置模型窗口。')
 

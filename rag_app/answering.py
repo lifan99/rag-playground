@@ -68,7 +68,7 @@ async def answer_question(
         }
     retrieval_question = '\n'.join([*prior_questions, question])
     # 只在词法选词时优先保留本轮问题，向量检索仍使用完整的追问上下文。
-    priority = question if prior_questions and generation_strategy in ('fixed', 'fixed_retry') and mode != 'dense' else None
+    priority = question if prior_questions and generation_strategy in ('fixed', 'fixed_retry', 'agent') and mode != 'dense' else None
     snapshot = {} if generation_strategy == 'fixed_retry' else None
     evidence = await _retrieve_before_deadline(
         retrieval_question, document_ids, mode=mode, store=store, encoder=encoder,

@@ -83,6 +83,21 @@ class GroundedResponseTests(unittest.TestCase):
                     grounded_response(item, evidence())
                 self.assertEqual((failure.exception.http_status, failure.exception.code), (502, 'GENERATION_INVALID_OUTPUT'))
 
+class FocusedEvidenceTests(unittest.TestCase):
+
+    def test_supplement_cannot_replace_selected_source_at_budget_limit(self):
+        focused, supplement = evidence()[:2]
+        focused['quote'] = 'A' * 900
+        config = ModelConfig('openai_compatible_a', 'openai', 'synthetic-model', 'https://model.invalid/v1', None)
+        args = ('What does this mean?', [focused, supplement], config)
+        _, sent, _ = prepare_context(*args, evidence_budget=400)
+        self.assertEqual(sent, [supplement])
+
+        with self.assertRaises(ServiceError) as failure:
+            prepare_context(*args, evidence_budget=400, required_citation_id=focused['citation_id'])
+        self.assertEqual((failure.exception.http_status, failure.exception.code), (413, 'CONTEXT_BUDGET_EXCEEDED'))
+
+
 class OpenAIAdapterTests(unittest.IsolatedAsyncioTestCase):
 
     async def call_model(self, handler):
