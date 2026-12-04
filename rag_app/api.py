@@ -27,7 +27,7 @@ from starlette.formparsers import MultiPartException
 
 from .documents.records import Store, document_id, log_failure
 from .errors import ServiceError
-from .safe_paths import ORIGINAL_MEDIA_TYPES, original_suffix
+from .documents.formats import ORIGINAL_MEDIA_TYPES, SUPPORTED_FORMATS_MESSAGE, original_suffix
 from .model_session import COOKIE, PROVIDERS, ModelSettings, ModelSessionStore
 from .retrieval.model_call import ModelClient, cancellable_call
 from .answering import answer_question, retrieve_evidence
@@ -36,10 +36,13 @@ from .config import MAX_FILE_BYTES, validate_model_proxy
 from .retrieval.index import rebuild, status as index_status
 from .tracing import QueryTrace, TraceArchive, SAVE_TIMEOUT_SECONDS, log_trace_failure
 from .lifecycle import DocumentOperationsMiddleware
-from .jobs import JobConflict
+from .index_job_api import register_index_job_routes, require_job_queue
+from .jobs import JobConflict as JobConflict  # Preserve the rag_app.api import path.
 from .job_worker import ServiceJobWorker
 from .upload_intents import UploadIntents
 from .schemas import (
+    EmptyBody,
+    EnqueueIndex as EnqueueIndex,  # Preserve the rag_app.api import path.
     DocumentDetailResponse,
     DocumentListResponse,
     DocumentResponse,
@@ -188,23 +191,9 @@ class ConversationSettings(BaseModel):
         return Question.check_ids(values)
 
 
-class EmptyBody(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-
 class PrepareRetrieval(BaseModel):
     model_config = ConfigDict(extra="forbid")
     chunking: Literal["fixed900", "token256"] = "fixed900"
-
-
-class EnqueueIndex(BaseModel):
-    model_config = ConfigDict(extra='forbid')
-    request_id: StrictStr
-
-    @field_validator('request_id')
-    @classmethod
-    def check_request_id(cls, value):
-        return UUID(value).hex
 
 
 class DispatchUpload(BaseModel):
@@ -226,10 +215,34 @@ def _leased_call(lease, function, arguments):
         lease.close()
 
 
+async def _finish_deletions(deletion_tasks):
+    # Native writes cannot be killed safely. Keep their event loop and
+    # conversation saver alive until completion, even if shutdown is cancelled.
+    # This wait has no hard timeout; forced process exit uses pending recovery.
+    if not deletion_tasks:
+        return
+    pending = asyncio.gather(*deletion_tasks, return_exceptions=True)
+    interrupted = None
+    with CancelScope(shield=True):
+        while not pending.done():
+            try:
+                await asyncio.shield(pending)
+            except asyncio.CancelledError as error:
+                interrupted = error
+    if interrupted is not None:
+        raise interrupted
+
+
+async def _expire_sessions(sessions):
+    while True:
+        await asyncio.sleep(30)
+        sessions.purge()
+
+
 def create_app(data_dir=None, frontend=None, max_file_bytes=MAX_FILE_BYTES, *, trace_dir=None,
                embedding_model_dir=None, embedding_encoder=None, generation_enabled=None,
                model_transport=None, model_sessions=None, model_proxy=None, background_jobs=False,
-               durable_imports=False, write_lease_factory=None) -> FastAPI:
+               durable_imports=False, write_lease_factory=None, workspace_registry=None) -> FastAPI:
     model_proxy = validate_model_proxy(model_proxy)
     if model_proxy is not None and model_transport is not None:
         raise ValueError('Model proxy and custom model transport cannot be used together.')
@@ -247,25 +260,6 @@ def create_app(data_dir=None, frontend=None, max_file_bytes=MAX_FILE_BYTES, *, t
     sessions = model_sessions or ModelSessionStore()
     from .conversations import Conversations, COOKIE as CONVERSATION_COOKIE, context_messages
     conversations = Conversations(store.root, store)
-    deletion_tasks = set()
-    closing = False
-
-    async def finish_deletions():
-        # Native writes cannot be killed safely. Keep their event loop and
-        # conversation saver alive until completion, even if shutdown is cancelled.
-        # This wait has no hard timeout; forced process exit uses pending recovery.
-        if not deletion_tasks:
-            return
-        pending = asyncio.gather(*deletion_tasks, return_exceptions=True)
-        interrupted = None
-        with CancelScope(shield=True):
-            while not pending.done():
-                try:
-                    await asyncio.shield(pending)
-                except asyncio.CancelledError as error:
-                    interrupted = error
-        if interrupted is not None:
-            raise interrupted
     traces = TraceArchive(Path(trace_dir) if trace_dir is not None else store.root / "traces",
                           blocked_documents=store.has_deleted_documents)
     if embedding_model_dir is not None and embedding_encoder is not None:
@@ -300,52 +294,8 @@ def create_app(data_dir=None, frontend=None, max_file_bytes=MAX_FILE_BYTES, *, t
             code = "EMBEDDING_NOT_CONFIGURED" if model_state["state"] == "not_configured" else "EMBEDDING_UNAVAILABLE"
             raise ServiceError(503, code, "本地向量模型未配置或加载失败；请检查启动配置。词法检索仍可用。")
 
-    @asynccontextmanager
-    async def lifespan(app):
-        nonlocal closing
-        closing = False
-        # Optional job mode takes ownership before Store.initialize can recover
-        # received uploads. The synchronous exit joins the actual worker thread.
-        with worker if worker is not None else nullcontext():
-            if worker is not None:
-                # Startup serves no requests. Keep these steps synchronous so
-                # cancelling an async wrapper cannot abandon a live initializer
-                # and release its process ownership prematurely.
-                store.initialize()
-                recover_deletions()
-                load_embedding()
-                # Deliver cancellation queued during initialization before SQLite opens its thread.
-                await asyncio.sleep(0)
-            else:
-                await run_owned(store.initialize)
-                # No main write transaction is held while acquiring the archive gate.
-                # At most 100 accepted pending deletions, paged, one attempt each.
-                await run_owned(recover_deletions)
-                await run_owned(load_embedding)
-            async def expire_sessions():
-                while True:
-                    await asyncio.sleep(30)
-                    sessions.purge()
-            async with conversations.open(), httpx.AsyncClient(transport=model_transport, proxy=model_proxy, verify=True,
-                                         trust_env=False, follow_redirects=False) as client:
-                # Check saved history before the index worker can acquire the document gate.
-                if worker is not None:
-                    worker.start()
-                app.state.model_client = ModelClient(client)
-                expiry = asyncio.create_task(expire_sessions())
-                try:
-                    yield
-                finally:
-                    closing = True
-                    try:
-                        await finish_deletions()
-                    finally:
-                        sessions.close()
-                        expiry.cancel()
-                        with suppress(asyncio.CancelledError):
-                            await expiry
-
     def recover_deletions():
+        # 先取待删 ID，再逐份清理，避免持有主库事务等待归档锁。
         after, attempted = "", 0
         while attempted < 100:
             pending = store.pending_deletions(after, min(20, 100 - attempted))
@@ -358,6 +308,49 @@ def create_app(data_dir=None, frontend=None, max_file_bytes=MAX_FILE_BYTES, *, t
                     store.delete(ident, traces.purge_document)
                 except ServiceError as exc:
                     log_failure("delete_recovery", ident, exc)
+
+    deletion_tasks = set()
+    closing = False
+
+    @asynccontextmanager
+    async def lifespan(app):
+        nonlocal closing
+        closing = False
+        # 进入 worker 上下文先取得进程锁，最后退出时才等待线程并释放锁。
+        with worker if worker is not None else nullcontext():
+            for prepare in (store.initialize, recover_deletions, load_embedding):
+                if worker is None:
+                    # 默认模式逐步提交线程池，启动器给每一步的写租约随实际调用结束而释放。
+                    await run_owned(prepare)
+                else:
+                    # worker 持锁同步恢复，避免取消异步等待时初始化仍在后台继续。
+                    prepare()
+            if worker is not None:
+                # 先响应初始化期间排队的取消，再打开带后台线程的 SQLite 会话存储。
+                await asyncio.sleep(0)
+
+            async with (
+                conversations.open(),
+                httpx.AsyncClient(transport=model_transport, proxy=model_proxy, verify=True,
+                                  trust_env=False, follow_redirects=False) as client,
+            ):
+                # 历史来源已经复核，可以启动争用文档门禁的索引线程。
+                if worker is not None:
+                    worker.start()
+                app.state.model_client = ModelClient(client)
+                expiry = asyncio.create_task(_expire_sessions(sessions))
+                try:
+                    yield
+                finally:
+                    closing = True
+                    try:
+                        # 已接受的删除可能还要清理会话历史，等它们结束再关闭会话库。
+                        await _finish_deletions(deletion_tasks)
+                    finally:
+                        sessions.close()
+                        expiry.cancel()
+                        with suppress(asyncio.CancelledError):
+                            await expiry
 
     app = FastAPI(title="知援本地文档证据服务", lifespan=lifespan)
     app.state.store = store
@@ -471,6 +464,16 @@ def create_app(data_dir=None, frontend=None, max_file_bytes=MAX_FILE_BYTES, *, t
             raise ServiceError(503, "FRONTEND_UNAVAILABLE", "未找到前端页面，请按本地启动说明检查安装。")
         return FileResponse(frontend, media_type="text/html")
 
+    if workspace_registry is not None:
+        @app.get("/workspaces/{workspace_id}")
+        def enter_workspace(workspace_id: str, request: Request):
+            # Only a server-side identity adapter may bind this ASGI request state.
+            subject = getattr(request.state, "workspace_subject", None)
+            if not isinstance(subject, str) or not subject.strip():
+                raise ServiceError(401, "WORKSPACE_IDENTITY_REQUIRED", "进入工作区需要服务端确认的身份。")
+            return JSONResponse(workspace_registry.enter(subject, workspace_id),
+                                headers={"Cache-Control": "no-store"})
+
     @app.get("/health")
     def health():
         with store.connection() as c:
@@ -483,59 +486,19 @@ def create_app(data_dir=None, frontend=None, max_file_bytes=MAX_FILE_BYTES, *, t
                 "generation": {"configured": False, "enabled": app.state.generation_enabled},
                 "deletion": {"supported": True, "pending": pending_deletions},
                 "max_file_bytes": max_file_bytes,
+                "formats": list(ORIGINAL_MEDIA_TYPES),
                 "jobs": {"enabled": worker is not None, "durable_imports": bool(durable_imports),
                          "upload_receipts_available": upload_intents.available(),
                          **(worker.status() if worker is not None else {})}}
 
-    def require_jobs():
-        if worker is None:
-            raise ServiceError(503, 'JOBS_DISABLED', '持久后台索引未启用；当前可使用同步索引。')
-        return worker.queue
-
-    def http_job(ident):
-        queue = require_jobs()
-        try:
-            ident = UUID(ident).hex
-        except (ValueError, TypeError, AttributeError):
-            raise ServiceError(422, 'INVALID_REQUEST', '任务 ID 必须是 UUID。') from None
-        try:
-            job = queue.get(ident)
-        except JobConflict:
-            raise ServiceError(404, 'JOB_NOT_FOUND', '未找到该后台索引任务。') from None
-        if job['origin'] != 'http':
-            raise ServiceError(404, 'JOB_NOT_FOUND', '未找到该后台索引任务。')
-        return job
+    register_index_job_routes(app, store=store, worker=worker, run_owned=run_owned)
 
     @app.get('/jobs')
     def list_jobs(request: Request, limit: int = Query(20, ge=1, le=100), offset: int = Query(0, ge=0), newest_first: bool = False):
         if set(request.query_params) - {'limit', 'offset', 'newest_first'}:
             raise ServiceError(422, 'INVALID_REQUEST', '包含不支持的任务列表参数。')
-        queue = require_jobs()
+        queue = require_job_queue(worker)
         return {'items': queue.list(limit=limit, offset=offset, origin='http', newest_first=newest_first), 'worker': worker.status()}
-
-    @app.get('/jobs/{ident}')
-    def get_job(ident: str):
-        return http_job(ident)
-
-    @app.post('/jobs/{ident}/cancel')
-    async def cancel_job(ident: str, body: EmptyBody):
-        job = await run_in_threadpool(http_job, ident)
-        try:
-            return await run_owned(worker.queue.cancel, job['job_id'])
-        except JobConflict:
-            raise ServiceError(409, 'JOB_CONFLICT', '仅可取消尚未领取的任务。原件将保留。') from None
-
-    @app.post('/jobs/{ident}/retry')
-    async def retry_job(ident: str, body: EmptyBody):
-        job = await run_in_threadpool(http_job, ident)
-        if worker.status()['state'] == 'failed':
-            raise ServiceError(503, 'JOB_WORKER_UNAVAILABLE', '后台处理已停止，请重启本地服务后核对任务。')
-        try:
-            result = await run_owned(worker.queue.retry, job['job_id'])
-        except JobConflict:
-            raise ServiceError(409, 'JOB_CONFLICT', '仅可重试未耗尽次数的失败或中断任务。') from None
-        worker.notify()
-        return result
 
     @app.get("/retrieval/status")
     def retrieval_status():
@@ -585,7 +548,7 @@ def create_app(data_dir=None, frontend=None, max_file_bytes=MAX_FILE_BYTES, *, t
                 raise ServiceError(422, "INVALID_REQUEST", "文件名为空或过长。")
             # Office 客户端也可能上报通用 MIME。用白名单扩展名选择解析器，由解析器核实实际内容。
             if original_suffix(filename) is None:
-                raise ServiceError(415, "UNSUPPORTED_FILE", "支持上传 PDF 和 DOCX 文件。")
+                raise ServiceError(415, "UNSUPPORTED_FILE", SUPPORTED_FORMATS_MESSAGE)
             provenance = {}
             for name, limit in (("source_url", 2048), ("document_version", 100)):
                 value = form.get(name, "")
@@ -746,35 +709,8 @@ def create_app(data_dir=None, frontend=None, max_file_bytes=MAX_FILE_BYTES, *, t
         return await run_owned(build_index_now, ident)
 
     def build_index_now(ident):
-        rebuild(store, [ident])
+        rebuild(store, [ident], preserve_vectors=True)
         return store.get(ident, include_text=False)
-
-    @app.post('/documents/{ident}/index-jobs', status_code=202)
-    async def enqueue_index(ident: str, body: EnqueueIndex):
-        queue = require_jobs()
-        ident = document_id(ident)
-        # A repeated request must recover its original outcome even if its
-        # source was subsequently deleted. New requests validate the source.
-        try:
-            previous = await run_in_threadpool(queue.replay_http, ident, body.request_id)
-        except JobConflict:
-            raise ServiceError(409, 'JOB_CONFLICT', '此请求 ID 已用于其他任务参数。', ident) from None
-        if previous is not None:
-            return previous
-        if worker.status()['state'] == 'failed':
-            raise ServiceError(503, 'JOB_WORKER_UNAVAILABLE', '后台处理已停止，请重启本地服务后核对任务。')
-        return await run_owned(enqueue_index_now, ident, body.request_id)
-
-    def enqueue_index_now(ident, request_id):
-        document = store.get(ident, include_text=False)
-        if document['status'] != 'parsed':
-            raise ServiceError(409, 'DOCUMENT_NOT_PARSED', '请先完成文档解析。', ident)
-        try:
-            job = worker.queue.enqueue([ident], request_id=request_id)
-        except JobConflict:
-            raise ServiceError(409, 'JOB_CONFLICT', '此请求 ID 已用于其他任务参数。', ident) from None
-        worker.notify()
-        return job
 
     def require_generation():
         if not app.state.generation_enabled:
@@ -824,13 +760,20 @@ def create_app(data_dir=None, frontend=None, max_file_bytes=MAX_FILE_BYTES, *, t
             sessions.release(sid, config, verified=verified)
         return {**sessions.get(sid), "probe": result.metadata}
 
-    def bind_query(body: Question, request: Request):
-        # HTTP 层负责已验证输入、可用模式和 trace 关联；用例不读取 Request。
+    def new_ask_mode(body: AskQuestion | ConversationSettings):
+        if body.generation_strategy == 'agent' and 'retrieval_mode' not in body.model_fields_set and encoder is not None:
+            return 'hybrid'
+        return body.retrieval_mode
+
+    def select_retrieval_mode(trace: QueryTrace, mode):
+        trace.record["retrieval"]["requested_mode"] = mode
+        if mode != "lexical":
+            require_encoder()
+
+    def bind_query(body: Question, request: Request, *, mode=None):
         trace = request.state.query_trace
         trace.bind(body.question, body.document_ids)
-        trace.record["retrieval"]["requested_mode"] = body.retrieval_mode
-        if body.retrieval_mode != "lexical":
-            require_encoder()
+        select_retrieval_mode(trace, body.retrieval_mode if mode is None else mode)
         return trace
 
     @app.post("/search", response_model=SearchResponse)
@@ -840,50 +783,54 @@ def create_app(data_dir=None, frontend=None, max_file_bytes=MAX_FILE_BYTES, *, t
             store=store, encoder=encoder, trace=bind_query(body, request),
         )
 
+    async def resolve_source_anchor(anchor, record):
+        if anchor is None:
+            return None
+        if isinstance(anchor, ManualMatchAnchor):
+            return await run_in_threadpool(store.citation_for_match, str(anchor.document_id),
+                                           anchor.page_number, anchor.start_offset, anchor.match)
+        # 会话锁内复核过来源，只从已保存的轮次读取引文。
+        citation = conversations.find_citation(record, str(anchor.turn_id), anchor.citation_id)
+        if citation is None:
+            raise ServiceError(409, 'SOURCE_ANCHOR_UNAVAILABLE', '所选原文已失效或不在当前对话中，请重新选择。')
+        return citation
+
     @app.post("/ask", response_model=AskResponse)
     async def ask(body: AskQuestion, request: Request):
-        if body.conversation_id and sessions.contains_credential(body.question):
+        if (body.conversation_id or body.generation_strategy == 'agent') and sessions.contains_credential(body.question):
             raise ServiceError(422, 'CREDENTIAL_IN_QUESTION', '问题中含有当前模型凭据，请移除后再提交。')
-        trace = bind_query(body, request)
-        async def answer(history=None, anchor_citation=None):
-            return await answer_question(
-                body.question, body.document_ids, mode=body.retrieval_mode,
-                store=store, encoder=encoder, trace=trace,
-                sessions=sessions, session_id=request.cookies.get(COOKIE),
-                expected_revision=request.headers.get("X-Model-Revision"),
-                model_client=app.state.model_client,
-                generation_enabled=app.state.generation_enabled,
-                generation_strategy=body.generation_strategy,
-                conversation_messages=history, anchor_citation=anchor_citation,
-                is_disconnected=request.is_disconnected,
-            )
-        if body.conversation_id is None:
-            return await answer()
-        owner = conversation_owner(request)
-        settings = {key: getattr(body, key) for key in ('document_ids', 'retrieval_mode', 'generation_strategy')}
-        # 从读取历史到追加结果始终占用同一会话，防止并发请求各自基于旧历史生成分叉。
-        async with conversations.turn(owner, body.conversation_id, settings) as record:
-            anchor = body.source_anchor
-            citation = None
-            if isinstance(anchor, ManualMatchAnchor):
-                citation = await run_in_threadpool(store.citation_for_match, str(anchor.document_id),
-                                                   anchor.page_number, anchor.start_offset, anchor.match)
-            elif anchor is not None:
-                # turn() 已在同一会话锁内复核来源；只从该轮恢复引文，不接受浏览器传来的原文。
-                citation = conversations.find_citation(record, str(anchor.turn_id), anchor.citation_id)
-                if citation is None:
-                    raise ServiceError(409, 'SOURCE_ANCHOR_UNAVAILABLE', '所选原文已失效或不在当前对话中，请重新选择。')
-            try:
-                result = await answer(context_messages(record['turns']), citation)
-            except ServiceError as error:
-                await conversations.append(owner, record, body.question, error_code=error.code, agent=getattr(error, 'agent_state', None))
-                raise
-            except Exception:
-                await conversations.append(owner, record, body.question, error_code='INTERNAL_ERROR')
-                raise
-            await conversations.append(owner, record, body.question, result=result,
-                                       source_refs=trace.record['generation'].get('sent_evidence', []),
-                                       source_anchor=anchor.model_dump(mode='json') if anchor else None)
+        requested_mode = new_ask_mode(body) if body.conversation_id is None else body.retrieval_mode
+        trace = bind_query(body, request, mode=requested_mode)
+
+        owner = None
+        turn = nullcontext(None)
+        if body.conversation_id is not None:
+            owner = conversation_owner(request)
+            settings = body.model_dump(include={'document_ids', 'retrieval_mode', 'generation_strategy'})
+            inherit_mode = body.generation_strategy == 'agent' and 'retrieval_mode' not in body.model_fields_set
+            turn = conversations.turn(owner, body.conversation_id, settings, inherit_mode=inherit_mode)
+
+        # 历史会话从读取到保存一直持锁；单次问答共用同一条生成路径。
+        async with turn as record:
+            mode = record['settings']['retrieval_mode'] if record is not None else requested_mode
+            if mode != requested_mode:
+                select_retrieval_mode(trace, mode)
+            citation = await resolve_source_anchor(body.source_anchor, record)
+            async with conversations.record_failure(owner, record, body.question):
+                result = await answer_question(
+                    body.question, body.document_ids, mode=mode,
+                    store=store, encoder=encoder, trace=trace,
+                    sessions=sessions, session_id=request.cookies.get(COOKIE),
+                    expected_revision=request.headers.get("X-Model-Revision"),
+                    model_client=app.state.model_client, generation_enabled=app.state.generation_enabled,
+                    generation_strategy=body.generation_strategy, anchor_citation=citation,
+                    conversation_messages=context_messages(record['turns']) if record is not None else None,
+                    is_disconnected=request.is_disconnected,
+                )
+            if record is not None:
+                await conversations.append(owner, record, body.question, result=result,
+                                           source_refs=trace.record['generation'].get('sent_evidence', []),
+                                           source_anchor=body.source_anchor.model_dump(mode='json') if body.source_anchor else None)
             return result
 
     @app.post('/compare', response_model=CompareResponse)
@@ -918,7 +865,9 @@ def create_app(data_dir=None, frontend=None, max_file_bytes=MAX_FILE_BYTES, *, t
 
     @app.post('/conversations')
     async def create_conversation(body: ConversationSettings, request: Request):
-        return await conversations.create(conversation_owner(request), body.model_dump())
+        settings = body.model_dump()
+        settings['retrieval_mode'] = new_ask_mode(body)
+        return await conversations.create(conversation_owner(request), settings)
 
     @app.get('/conversations/{conversation_id}')
     async def get_conversation(conversation_id: str, request: Request):

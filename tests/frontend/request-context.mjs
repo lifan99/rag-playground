@@ -255,6 +255,29 @@ function chatServer(){
     throw new Error('Unexpected chat request '+url);
   };return records;
 }
+for (const sourceValid of [true,false]) {
+  await check('only a confirmed, source-valid turn keeps the live agent query after refresh: '+sourceValid,async()=>{
+    const {questions}=await setup('Scope',true);await settle();
+    const records=chatServer(), ordinary=fetchHandler;
+    element('#answerMode').value='ask';element('#generationStrategy').value='agent';
+    const query='Pump-99 acceptance test';
+    fetchHandler=async(url,options)=>{
+      const response=await ordinary(url,options);
+      if(url!=='/ask')return response;
+      const live=await response.json();
+      live.generation.agent.queries=['E15',query];live.generation.agent.max_queries=3;
+      const record=records.get(JSON.parse(options.body).conversation_id), turn=record.turns.at(-1);
+      turn.sources=[{document_id:DOC,page_number:1}];
+      if(!sourceValid)Object.assign(turn,{status:'source_invalid',result:null,sources:[]});
+      return reply(live);
+    };
+    await questions.runQuestion();await settle();
+    assert.equal(visibleQuestion().includes(query),sourceValid);
+    assert.ok(![...storage.values(),...tabStorage.values()].some(value=>value.includes(query)));
+    await click(renderedButton('#historyPanel',button=>button.dataset.conversation===[...records.keys()][0]));
+    assert.ok(!visibleQuestion().includes(query),'history should contain only the persisted summary');
+  });
+}
 await check('two chat turns keep independent citation 1 links and expandable tool histories',async()=>{
   const {questions}=await setup('Scope',true);await settle();chatServer();
   element('#answerMode').value='ask';element('#generationStrategy').value='agent';

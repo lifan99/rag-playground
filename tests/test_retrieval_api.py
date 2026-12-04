@@ -41,6 +41,24 @@ class FakeEncoder:
         return result, counts
 
 
+def assert_vector_page(test, client, encoder, document, generation):
+    state = client.get('/retrieval/status').json()
+    test.assertEqual((state['index_id'], state['vector']['state']), (generation, 'ready'))
+    for mode in ('dense', 'hybrid'):
+        with patch.object(encoder, 'encode', wraps=encoder.encode) as encode:
+            r = client.post('/search', json={'question': 'ZX768', 'document_ids': [document], 'retrieval_mode': mode})
+        test.assertEqual(r.status_code, 200, r.text)
+        encode.assert_called_once_with(['ZX768'], 'query')
+        citation = r.json()['citations'][0]
+        test.assertEqual((citation['document_id'], citation['page_number']), (document, 1))
+        page = client.get(f'/documents/{document}/pages/1').json()
+        test.assertIn(citation['quote'], page['text'])
+        trace = client.get('/query-traces/' + r.headers['X-Trace-ID']).json()['retrieval']
+        test.assertTrue(trace['branch_candidates']['dense'])
+        if mode == 'hybrid':
+            test.assertTrue(trace['branch_candidates']['lexical'])
+
+
 @unittest.skipUnless(importlib.util.find_spec("numpy"), "Vector tests require the existing NumPy environment")
 class RetrievalAPITests(unittest.TestCase):
     def setUp(self):
@@ -124,16 +142,21 @@ class RetrievalAPITests(unittest.TestCase):
         self.assertEqual(self.client.post("/search", json={"question": "ZX768"}).status_code, 200)
         self.assertEqual(self.client.post("/retrieval/index", json={}).status_code, 200)
 
-    def test_document_index_keeps_other_documents_and_requires_new_vectors(self):
+    def test_ordinary_index_preserves_active_vectors_and_parsed_upload(self):
         first = self.ready_document()
-        self.assertEqual(self.client.post("/retrieval/index", json={}).status_code, 200)
-        second = self.ready_document("beta repair instructions for another document.")
-        for ident, question in ((first, "ZX768"), (second, "beta")):
-            response = self.client.post("/search", json={"question": question, "document_ids": [ident]})
-            self.assertEqual(response.status_code, 200, response.text)
-            self.assertEqual(response.json()["outcome"], "evidence_found")
-        self.assertEqual(self.client.get("/retrieval/status").json()["vector"]["state"], "index_missing")
-        self.assertEqual(self.client.post("/search", json={"question": "ZX768", "retrieval_mode": "dense"}).status_code, 409)
+        generation = self.client.post('/retrieval/index', json={}).json()['index_id']
+        raw = pdf_bytes(['beta repair instructions for another document.'])
+        second = self.client.post('/documents', files={'file': ('beta.pdf', raw)}).json()['document_id']
+        for _ in range(2):
+            result = self.client.post(f'/documents/{second}/index', json={})
+            self.assertEqual((result.status_code, (result.json().get('error') or {}).get('code')),
+                             (409, 'VECTOR_INDEX_PRESERVED'), result.text)
+            doc = self.client.get(f'/documents/{second}').json()
+            self.assertEqual((doc['status'], doc['index_status'], doc['queryable']), ('parsed', 'not_indexed', False))
+            self.assertEqual(self.client.get(f'/documents/{second}/file').content, raw)
+            assert_vector_page(self, self.client, self.encoder, first, generation)
+        self.assertEqual(self.client.post('/retrieval/index', json={}).status_code, 200)
+        self.assertTrue(self.client.get(f'/documents/{second}').json()['queryable'])
 
     def test_request_boundaries_and_safe_trace_headers(self):
         ident = self.ready_document()

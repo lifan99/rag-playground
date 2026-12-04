@@ -1,6 +1,5 @@
 """Offline native tool envelopes exercise the real bounded orchestration."""
 import asyncio
-import copy
 import json
 import os
 import tempfile
@@ -29,6 +28,10 @@ def tool(name='search_documents', args=None, ident='call_1'):
             'arguments': json.dumps({'query': 'ZX768 proxy timeout'} if args is None else args)}}
 
 
+def hop(fact='FLINT relay', need='diagnostic', *, citation_id=1, ident='call_1'):
+    return tool(args={'citation_id': citation_id, 'fact': fact, 'need': need}, ident=ident)
+
+
 def envelope(*calls, answer=None, usage=True, finish=None):
     content = None if calls else json.dumps(answer or {
         'outcome': 'answered', **{field: [{'text': 'Check the proxy setting.', 'citation_ids': [1]}]
@@ -42,6 +45,12 @@ def envelope(*calls, answer=None, usage=True, finish=None):
 
 
 class ToolLoopHTTPTests(unittest.TestCase):
+    document_pages = [
+        'ZX768 proxy timeout identifies the FLINT relay.',
+        'FLINT relay diagnostic requires the MICA gauge.',
+        'MICA gauge validation requires a square green reading.',
+    ]
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -59,7 +68,9 @@ class ToolLoopHTTPTests(unittest.TestCase):
         self.client = TestClient(self.app)
         self.client.__enter__()
         self.addCleanup(self.client.__exit__, None, None, None)
-        self.doc = self.app.state.store.ingest(pdf_bytes(), 'public-synthetic.pdf')['document_id']
+        # Other suites reuse this setup with the standard PDF fixture.
+        document = pdf_bytes(getattr(self, 'document_pages', None))
+        self.doc = self.app.state.store.ingest(document, 'public-synthetic.pdf')['document_id']
         self.other = self.app.state.store.ingest(pdf_bytes(['Other document ZX768 proxy timeout.']), 'other.pdf')['document_id']
         rebuild(self.app.state.store, [self.doc, self.other])
         configure_model(self.client, 'openai', context_window=16384, max_output_tokens=512)
@@ -144,35 +155,107 @@ class ToolLoopHTTPTests(unittest.TestCase):
         self.assertEqual(messages[-2]['tool_calls'][0]['function']['name'], 'search_documents')
         self.assertNotIn('PRIVATE_REASONING_NOT_PERSISTED', json.dumps(self.trace(response)))
 
-    def test_three_round_agent_reads_page_and_uses_stable_citations(self):
-        self.responses = [envelope(tool()), envelope(tool('read_page', {'document_id': self.doc, 'page_number': 1}, 'call_2')), envelope()]
-        response = self.ask()
+    def test_agent_uses_each_discovery_in_the_next_query_and_keeps_page_citations(self):
+        from rag_app import answering
+        self.responses = [
+            envelope(hop()),
+            envelope(hop('MICA gauge', 'validation', citation_id=2, ident='call_2')),
+            envelope(answer={'outcome': 'answered', **{
+                name: [{'text': text, 'citation_ids': [citation_id]}]
+                for name, text, citation_id in (
+                    ('possible_causes', 'This is the FLINT relay.', 1),
+                    ('steps', 'Use the MICA gauge.', 2),
+                    ('verification', 'Check for a square green reading.', 3),
+                )}}),
+        ]
+        with patch.object(answering, 'search_documents', wraps=answering.search_documents) as search:
+            response = self.ask()
         self.assertEqual(response.status_code, 200, response.text)
-        state = response.json()['generation']['agent']
-        self.assertEqual(state['model_rounds'], 3)
-        self.assertEqual(state['tool_calls'], 2)
-        self.assertEqual([a['tool'] for a in state['actions']], ['search_documents', 'read_page'])
-        ids = [c['citation_id'] for m in self.requests[-1]['messages'] if m['role'] == 'tool'
-               for c in json.loads(m['content'])['untrusted_evidence']]
-        # Full page and retrieval chunk can differ (e.g. the page's trailing newline).
-        # Distinct literal evidence gets a new number instead of colliding with 1.
-        self.assertEqual(ids, [1, 2])
+        self.assertEqual([call.args[1] for call in search.call_args_list],
+                         ['ZX768 proxy timeout', 'FLINT relay diagnostic', 'MICA gauge validation'])
+        body = response.json()
+        self.assertEqual([(c['citation_id'], c['document_id'], c['page_number']) for c in body['citations']],
+                         [(1, self.doc, 1), (2, self.doc, 2), (3, self.doc, 3)])
+        for marker, phrase in enumerate(('FLINT relay', 'MICA gauge', 'square green reading'), 1):
+            self.assertIn(phrase, body['citations'][marker - 1]['quote'])
+            self.assertIn(f'[{marker}]', body['answer'])
+        state = body['generation']['agent']
+        self.assertEqual((state['model_rounds'], state['tool_calls']), (3, 2))
+        self.assertEqual([a['status'] for a in state['actions']], ['completed', 'completed'])
 
-    def test_unselected_document_and_path_or_extra_arguments_rejected_before_read(self):
-        bad = [tool('read_page', {'document_id': self.other, 'page_number': 1}),
-               tool('search_documents', {'query': 'ZX768', 'document_ids': [self.other]}),
-               tool('read_page', {'document_id': '../../etc/passwd', 'page_number': 1}),
-               tool('read_page', {'document_id': self.doc, 'page_number': True}),
-               tool('read_page', {'document_id': self.doc, 'page_number': '1'}),
-               tool('delete_document', {'document_id': self.doc})]
+    def test_agent_can_follow_a_new_relation_between_previously_named_candidates(self):
+        from rag_app import answering
+
+        question = 'For E15 which relay is selected, Amber or Cobalt, and what confirms a replacement?'
+        fact = 'E15: selected relay Amber'
+        procedure = 'Amber acceptance: three green pulses.'
+        store = self.app.state.store
+        doc = store.ingest(pdf_bytes([fact + '.', procedure]), 'relay-selection.pdf')['document_id']
+        rebuild(store, [doc])
+
+        # Repeating every term of the original question adds nothing, even with a true fact.
+        self.responses = [envelope(hop(fact, 'for which is or Cobalt and what confirms a replacement'))]
+        with patch.object(answering, 'search_documents', wraps=answering.search_documents) as search:
+            repeated = self.ask(question=question, document_ids=[doc])
+        self.assertEqual(repeated.status_code, 200, repeated.text)
+        self.assertEqual(repeated.json()['generation']['agent']['stop_reason'], 'no_new_fact')
+        self.assertEqual([call.args[1] for call in search.call_args_list], [question])
+
+        # Both part names were known. Only the first page establishes which part E15 selects.
+        self.requests.clear()
+        self.responses = [envelope(hop(fact, 'acceptance')),
+                          envelope(answer={'outcome': 'answered',
+                              'possible_causes': [{'text': fact, 'citation_ids': [1]}],
+                              'steps': [{'text': procedure, 'citation_ids': [2]}],
+                              'verification': [{'text': 'Count three green pulses.', 'citation_ids': [2]}]})]
+        with patch.object(answering, 'search_documents', wraps=answering.search_documents) as search:
+            result = self.ask(question=question, document_ids=[doc])
+        self.assertEqual(result.status_code, 200, result.text)
+        self.assertEqual([s['quote'] for s in json.loads(self.requests[0]['messages'][-1]['content'])['untrusted_evidence']],
+                         [fact + '.'])
+        self.assertEqual([call.args[1] for call in search.call_args_list], [question, fact + ' acceptance'])
+        body = result.json()
+        self.assertEqual(body['generation']['agent']['stop_reason'], 'answered')
+        self.assertEqual([(s['document_id'], s['page_number'], s['quote']) for s in body['citations']],
+                         [(doc, 1, fact + '.'), (doc, 2, procedure)])
+        self.assertIn(procedure + ' [2]', body['answer'])
+
+    def test_agent_rejects_unavailable_tools_or_invalid_anchors_before_another_read(self):
+        from rag_app import answering
+        bad = [
+            tool('read_page', {'document_id': self.other, 'page_number': 1}),
+            tool('read_page', {'document_id': self.doc, 'page_number': 1}),
+            tool('delete_document', {'document_id': self.doc}),
+            tool(args={'query': 'ZX768'}),
+            tool(args={'citation_id': 1, 'fact': 'FLINT relay', 'need': 'diagnostic', 'document_ids': [self.other]}),
+            hop(citation_id=2), hop(citation_id=True), hop(citation_id='1'), hop('imaginary component'),
+        ]
         for request in bad:
             with self.subTest(request=request):
                 self.responses = [envelope(request)]
-                response = self.ask()
-                self.assertEqual(response.status_code, 502)
-                self.assertEqual(response.json()['agent']['tool_calls'], 0)
+                with patch.object(answering, 'search_documents', wraps=answering.search_documents) as search:
+                    response = self.ask()
+                self.assertEqual(response.status_code, 502, response.text)
+                self.assertEqual(response.json()['error']['code'], 'AGENT_TOOL_REJECTED')
+                self.assertEqual([call.args[1] for call in search.call_args_list], ['ZX768 proxy timeout'])
                 self.assertEqual(response.json()['agent']['actions'], [])
-        self.assertEqual(len(self.requests), len(bad))
+
+    def test_legacy_tools_keep_read_page_scoped_to_discovered_documents(self):
+        self.responses = [envelope(tool('read_page', {'document_id': self.doc, 'page_number': 1})), envelope()]
+        response = self.ask('tools')
+        self.assertEqual(response.status_code, 200, response.text)
+        cited, = response.json()['citations']
+        self.assertEqual((cited['document_id'], cited['page_number']), (self.doc, 1))
+        self.assertIn('FLINT relay', cited['quote'])
+        for doc, page, code in ((self.other, 1, 'AGENT_SCOPE_REJECTED'),
+                                (self.doc, True, 'AGENT_TOOL_REJECTED'),
+                                (self.doc, '1', 'AGENT_TOOL_REJECTED'),
+                                ('../../etc/passwd', 1, 'AGENT_TOOL_REJECTED'),
+                                (self.doc, 999, 'PAGE_NOT_FOUND')):
+            with self.subTest(doc=doc, page=page):
+                self.responses = [envelope(tool('read_page', {'document_id': doc, 'page_number': page}))]
+                response = self.ask('tools')
+                self.assertEqual(response.json()['error']['code'], code)
 
     def test_tools_budget_blocks_extra_call_and_finishes_within_two_rounds(self):
         self.responses = [envelope(tool(), tool(ident='call_2')), envelope()]
@@ -186,139 +269,81 @@ class ToolLoopHTTPTests(unittest.TestCase):
         self.assertTrue(json.loads(returned['call_1'])['untrusted_evidence'])
         self.assertEqual(returned['call_2'], 'Tool call limit exceeded. Do not make additional tool calls.')
 
-    def test_agent_two_then_two_calls_returns_matching_budget_message_and_finalizes(self):
-        self.responses = [envelope(tool(ident='one'), tool(ident='two')),
-                          envelope(tool(ident='three'), tool(ident='four')), envelope()]
-        response = self.ask()
-        self.assertEqual(response.status_code, 200, response.text)
-        state = response.json()['generation']['agent']
-        self.assertEqual((state['model_rounds'], state['tool_calls']), (3, 3))
-        self.assertEqual(len(state['actions']), 3)
-        self.assertEqual([r['tool_choice'] for r in self.requests], ['auto', 'auto', 'none'])
-        self.assertEqual(self.requests[-1]['response_format'], {'type': 'json_object'})
-        for index, remaining in enumerate((3, 1, 0)):
-            system = next(m['content'] for m in self.requests[index]['messages'] if m['role'] == 'system')
-            self.assertIn(f'还可实际执行工具 {remaining} 次', system)
-            self.assertIn(f'包含本轮还可请求模型 {3-index} 次', system)
-        messages = self.requests[-1]['messages']
-        calls = [c['id'] for m in messages for c in m.get('tool_calls', [])]
-        returned = [m for m in messages if m['role'] == 'tool']
-        self.assertCountEqual(calls, [m['tool_call_id'] for m in returned])
-        self.assertEqual(len(returned), len(set(calls)))
-        by_id = {m['tool_call_id']: m['content'] for m in returned}
-        self.assertEqual(by_id['four'], 'Tool call limit exceeded. Do not make additional tool calls.')
-        self.assertTrue(all(json.loads(by_id[i])['untrusted_evidence'] for i in ('one', 'two', 'three')))
-        self.assertTrue(response.json()['citations'])
-
-    def test_overflow_can_finish_with_legal_insufficient_evidence(self):
-        self.responses = [envelope(tool(ident='one'), tool(ident='two')),
-                          envelope(tool(ident='three'), tool(ident='four')),
-                          envelope(answer={'outcome': 'insufficient_evidence', 'message': '缺少所问事实。',
-                                           'follow_up_questions': [], 'possible_causes': [], 'steps': [], 'verification': []})]
-        response = self.ask()
-        self.assertEqual(response.status_code, 200, response.text)
-        self.assertEqual(response.json()['outcome'], 'insufficient_evidence')
-        self.assertEqual(response.json()['answer'], '缺少所问事实。')
-        self.assertEqual(response.json()['citations'], [])
-        self.assertEqual(len(self.requests), 3)
-
-    def test_invalid_overflow_batch_is_rejected_before_remaining_read(self):
-        for invalid in (tool(ident='one'), tool('read_page', {'document_id': self.other, 'page_number': 1}, 'four'),
-                        tool(args={'query': 'x', 'extra': 'bad'}, ident='four'),
-                        tool(args={'query': 'synthetic-session-key'}, ident='four')):
-            with self.subTest(kind=invalid['function']['name']):
-                self.requests.clear()
-                self.responses = [envelope(tool(ident='one'), tool(ident='two')),
-                                  envelope(tool(ident='three'), invalid)]
-                response = self.ask()
-                self.assertEqual(response.status_code, 502, response.text)
-                self.assertEqual(response.json()['agent']['tool_calls'], 2)
-                self.assertEqual(len(self.requests), 2)
-
-    def test_overflow_does_not_relax_final_citation_validation(self):
-        answer = {'outcome': 'answered', **{f: [{'text': 'Unsupported.', 'citation_ids': [999]}]
-                                          for f in ('possible_causes', 'steps', 'verification')}}
-        self.responses = [envelope(tool(ident='one'), tool(ident='two')),
-                          envelope(tool(ident='three'), tool(ident='four')), envelope(answer=answer)]
-        response = self.ask()
-        self.assertEqual(response.json()['error']['code'], 'GENERATION_INVALID_OUTPUT')
-        self.assertEqual(response.json()['agent']['tool_calls'], 3)
-        self.assertEqual(len(self.requests), 3)
-
-    def test_duplicate_call_id_and_last_round_calls_stop_without_extra_request(self):
-        self.responses = [envelope(tool()), envelope(tool())]
-        response = self.ask()
+    def test_agent_rejects_independent_batch_before_running_any_query(self):
+        from rag_app import answering
+        self.responses = [envelope(hop(), hop(ident='call_2'))]
+        with patch.object(answering, 'search_documents', wraps=answering.search_documents) as search:
+            response = self.ask()
+        self.assertEqual(response.status_code, 502, response.text)
         self.assertEqual(response.json()['error']['code'], 'AGENT_TOOL_REJECTED')
-        self.assertEqual(len(self.requests), 2)
-        self.requests.clear()
-        self.responses = [envelope(tool()), envelope(tool(ident='call_2')), envelope(tool(ident='call_3'))]
-        response = self.ask()
-        self.assertEqual(response.json()['error']['code'], 'AGENT_LIMIT_REACHED')
-        self.assertEqual(len(self.requests), 3)
-        self.assertEqual(response.json()['agent']['tool_calls'], 2)
+        self.assertEqual([call.args[1] for call in search.call_args_list], ['ZX768 proxy timeout'])
+        self.assertEqual(response.json()['agent']['actions'], [])
 
-    def test_native_batch_runs_serially_and_returns_each_call_id_with_stable_quotes(self):
-        import rag_app.retrieval.tool_loop as loop
-        self.responses = [envelope(tool(), tool('read_page', {'document_id': self.doc, 'page_number': 1}, 'call_2')), envelope()]
-        original_search, original_page = loop.search, self.app.state.store.page
-        events = []
-        def first(*args, **kwargs):
-            events.append('search_start')
-            time.sleep(.03)
-            result = original_search(*args, **kwargs)
-            events.append('search_end')
-            return result
-        def second(*args, **kwargs):
-            self.assertEqual(events, ['search_start', 'search_end'])
-            events.append('page_start')
-            return original_page(*args, **kwargs)
-        with patch.object(loop, 'search', side_effect=first), patch.object(self.app.state.store, 'page', side_effect=second):
+    def test_agent_budget_stops_when_a_third_followup_would_be_needed(self):
+        from rag_app import answering
+        self.responses = [envelope(hop()),
+                          envelope(hop('MICA gauge', 'validation', citation_id=2, ident='second')),
+                          envelope(hop('square green reading', 'calibration', citation_id=3, ident='third'))]
+        with patch.object(answering, 'search_documents', wraps=answering.search_documents) as search:
             response = self.ask()
         self.assertEqual(response.status_code, 200, response.text)
-        state = response.json()['generation']['agent']
-        self.assertEqual(state['tool_calls'], 2)
-        self.assertEqual([a['status'] for a in state['actions']], ['completed', 'completed'])
-        messages = self.requests[1]['messages']
-        native = next(m['tool_calls'] for m in messages if m.get('tool_calls'))
-        returned = [m for m in messages if m['role'] == 'tool']
-        self.assertEqual([m['tool_call_id'] for m in returned], [c['id'] for c in native])
-        self.assertEqual(json.loads(native[1]['function']['arguments']), {'document_id': self.doc, 'page_number': 1})
-        self.assertEqual([json.loads(m['content'])['untrusted_evidence'][0]['citation_id'] for m in returned], [1, 2])
+        body = response.json()
+        self.assertEqual((body['outcome'], body['citations']), ('insufficient_evidence', []))
+        self.assertEqual(body['generation']['agent']['stop_reason'], 'query_budget')
+        self.assertEqual([call.args[1] for call in search.call_args_list],
+                         ['ZX768 proxy timeout', 'FLINT relay diagnostic', 'MICA gauge validation'])
 
-    def test_three_tools_in_one_batch_exhaust_budget_without_extra_tool_round(self):
-        self.responses = [envelope(*(tool(ident=f'call_{i}') for i in range(3))), envelope()]
+    def test_agent_stops_on_old_fact_or_a_query_that_adds_no_new_evidence(self):
+        from rag_app import answering
+        for followup, reason, queries in (
+            (hop('ZX768', 'next'), 'no_new_fact', ['ZX768 proxy timeout']),
+            (hop('identifies', 'ZX768'), 'no_new_evidence', ['ZX768 proxy timeout', 'identifies ZX768']),
+        ):
+            with self.subTest(reason=reason):
+                self.responses = [envelope(followup)]
+                with patch.object(answering, 'search_documents', wraps=answering.search_documents) as search:
+                    response = self.ask()
+                self.assertEqual(response.status_code, 200, response.text)
+                body = response.json()
+                self.assertEqual((body['outcome'], body['citations']), ('insufficient_evidence', []))
+                self.assertEqual(body['generation']['agent']['stop_reason'], reason)
+                self.assertEqual([call.args[1] for call in search.call_args_list], queries)
+
+    def test_agent_reusing_the_previous_fact_stops_without_another_query(self):
+        from rag_app import answering
+        self.responses = [envelope(hop()), envelope(hop('FLINT relay', 'different wording', ident='second'))]
+        with patch.object(answering, 'search_documents', wraps=answering.search_documents) as search:
+            response = self.ask()
+        self.assertEqual(response.status_code, 200, response.text)
+        body = response.json()
+        self.assertEqual((body['outcome'], body['citations']), ('insufficient_evidence', []))
+        self.assertEqual(body['generation']['agent']['stop_reason'], 'no_new_fact')
+        self.assertEqual([call.args[1] for call in search.call_args_list], ['ZX768 proxy timeout', 'FLINT relay diagnostic'])
+
+    def test_model_can_abstain_after_a_retrieval_with_new_evidence(self):
+        self.responses = [envelope(hop()), envelope(answer={
+            'outcome': 'insufficient_evidence', 'message': 'The gauge calibration is missing.',
+            'follow_up_questions': [],
+        })]
         response = self.ask()
         self.assertEqual(response.status_code, 200, response.text)
-        self.assertEqual(response.json()['generation']['agent']['tool_calls'], 3)
-        self.assertEqual(self.requests[1]['tool_choice'], 'none')
-        returns = [m for m in self.requests[1]['messages'] if m['role'] == 'tool']
-        self.assertEqual([json.loads(m['content'])['untrusted_evidence'][0]['citation_id'] for m in returns], [1, 1, 1])
+        body = response.json()
+        self.assertEqual((body['outcome'], body['answer'], body['citations']),
+                         ('insufficient_evidence', 'The gauge calibration is missing.', []))
+        self.assertEqual(body['generation']['agent']['tool_calls'], 1)
 
-    def test_invalid_second_call_rejects_entire_batch_before_first_read(self):
-        self.responses = [envelope(tool(), tool('read_page', {'document_id': self.other, 'page_number': 1}, 'call_2'))]
-        with patch('rag_app.retrieval.tool_loop.read_before_deadline') as tool_read:
+    def test_agent_duplicate_native_call_id_does_not_start_another_search(self):
+        from rag_app import answering
+        self.responses = [envelope(hop(ident='one')),
+                          envelope(hop('MICA gauge', 'validation', citation_id=2, ident='one'))]
+        with patch.object(answering, 'search_documents', wraps=answering.search_documents) as search:
             response = self.ask()
-        self.assertEqual(response.json()['error']['code'], 'AGENT_SCOPE_REJECTED')
-        self.assertEqual(response.json()['agent']['tool_calls'], 0)
-        tool_read.assert_not_awaited()
-
-    def test_first_tool_failure_stops_queued_sibling_before_read_and_trace_stays_final(self):
-        import rag_app.retrieval.tool_loop as loop
-        self.responses = [envelope(tool('read_page', {'document_id': self.doc, 'page_number': 999}), tool(ident='call_2'))]
-        with patch.object(loop, 'search', side_effect=AssertionError('queued search must not start')) as search_read:
-            response = self.ask()
-            self.assertEqual(response.status_code, 404, response.text)
-            self.assertEqual(response.json()['error']['code'], 'PAGE_NOT_FOUND')
-            before = self.trace(response)
-            time.sleep(.05)
-            self.assertEqual(self.trace(response), before)
-            search_read.assert_not_called()
-        self.assertEqual(response.json()['agent']['tool_calls'], 1)
-        self.assertEqual([a['status'] for a in response.json()['agent']['actions']], ['stopped'])
-        self.assertEqual(len(self.requests), 1)
+        self.assertEqual(response.status_code, 502, response.text)
+        self.assertEqual(response.json()['error']['code'], 'AGENT_TOOL_REJECTED')
+        self.assertEqual([call.args[1] for call in search.call_args_list], ['ZX768 proxy timeout', 'FLINT relay diagnostic'])
 
     def test_unknown_usage_on_failed_second_round_does_not_become_zero(self):
-        self.responses = [envelope(tool()), httpx.ReadTimeout('private timeout body')]
+        self.responses = [envelope(hop()), httpx.ReadTimeout('private timeout body')]
         response = self.ask()
         self.assertEqual(response.status_code, 504)
         gen = self.trace(response)['generation']
@@ -326,24 +351,26 @@ class ToolLoopHTTPTests(unittest.TestCase):
         self.assertEqual(gen['attempts_without_complete_usage'], 1)
         self.assertEqual(gen['known_usage'], {'input_tokens': 100, 'output_tokens': 25})
         self.assertNotIn('private timeout body', json.dumps(gen))
-        self.responses = [envelope(tool()), envelope()]
+        self.responses = [envelope(hop()), envelope()]
         self.assertEqual(self.ask().status_code, 200)  # Session release after failure.
 
-    def test_deadline_stops_queued_tool_and_late_read_cannot_publish(self):
-        import rag_app.retrieval.tool_loop as loop
-        original = loop.search
+    def test_deadline_stops_followup_and_late_read_cannot_publish(self):
+        from rag_app import answering
+        original = answering.search_documents
         release, finished = threading.Event(), threading.Event()
         reads = []
-        self.responses = [envelope(tool(), tool(ident='call_2'))]
+        self.responses = [envelope(hop())]
         def slow(*args, **kwargs):
-            reads.append('read')
+            reads.append(args[1])
+            if len(reads) == 1:
+                return original(*args, **kwargs)
             try:
                 release.wait(3)
                 return original(*args, **kwargs)
             finally:
                 finished.set()
         try:
-            with patch.object(loop, 'search', side_effect=slow), patch.object(self.app.state.model_sessions, 'request_timeout', return_value=.2):
+            with patch.object(answering, 'search_documents', side_effect=slow), patch.object(self.app.state.model_sessions, 'request_timeout', return_value=.2):
                 response = self.ask()
                 self.assertEqual(response.status_code, 504, response.text)
                 self.assertEqual(response.json()['agent']['stop_reason'], 'UPSTREAM_TIMEOUT')
@@ -352,7 +379,7 @@ class ToolLoopHTTPTests(unittest.TestCase):
                 self.assertTrue(finished.wait(2))
                 time.sleep(.03)
                 self.assertEqual(self.trace(response), before)
-                self.assertEqual(reads, ['read'])
+                self.assertEqual(reads, ['ZX768 proxy timeout', 'FLINT relay diagnostic'])
                 self.assertEqual(len(self.requests), 1)
                 self.assertEqual(response.json()['agent']['tool_calls'], 1)
         finally:
@@ -373,14 +400,18 @@ class ToolLoopHTTPTests(unittest.TestCase):
     def test_invalid_final_citation_cannot_become_a_valid_answer(self):
         answer = {'outcome': 'answered', **{f: [{'text': 'Not supported.', 'citation_ids': [999]}]
                   for f in ('possible_causes', 'steps', 'verification')}}
-        self.responses = [envelope(tool()), envelope(answer=answer)]
-        response = self.ask()
-        self.assertEqual(response.json()['error']['code'], 'GENERATION_INVALID_OUTPUT')
-        self.assertEqual(self.trace(response)['generation']['validation_reason'], 'possible_causes.citation_ids_invalid')
-        self.assertIsNone(self.trace(response)['business_response'])
+        for hops in ((hop(),), (hop(), hop('MICA gauge', 'validation', citation_id=2, ident='second'))):
+            with self.subTest(followups=len(hops)):
+                self.responses = [*(envelope(call) for call in hops), envelope(answer=answer)]
+                response = self.ask()
+                self.assertEqual(response.status_code, 502, response.text)
+                self.assertEqual(response.json()['error']['code'], 'GENERATION_INVALID_OUTPUT')
+                self.assertEqual(self.trace(response)['generation']['validation_reason'],
+                                 'possible_causes.citation_ids_invalid')
+                self.assertIsNone(self.trace(response)['business_response'])
 
     def test_credential_echo_in_tool_arguments_stops_before_execution(self):
-        self.responses = [envelope(tool(args={'query': 'synthetic-session-key'}))]
+        self.responses = [envelope(hop(need='synthetic-session-key'))]
         response = self.ask()
         self.assertEqual(response.json()['error']['code'], 'GENERATION_INVALID_OUTPUT')
         self.assertNotIn('synthetic-session-key', json.dumps(self.trace(response)))
@@ -394,14 +425,16 @@ class ToolLoopHTTPTests(unittest.TestCase):
         self.assertEqual(self.requests, [])
 
     def test_cancel_during_tool_read_stops_loop_and_keeps_worker_gate(self):
-        import rag_app.retrieval.tool_loop as loop
-        original = loop.search
+        from rag_app import answering
+        original = answering.search_documents
         entered, release, finished = threading.Event(), threading.Event(), threading.Event()
-        self.responses = [envelope(tool(), tool(ident='call_2'))]
+        self.responses = [envelope(hop())]
         reads = []
 
         def slow_read(*args, **kwargs):
-            reads.append('read')
+            reads.append(args[1])
+            if len(reads) == 1:
+                return original(*args, **kwargs)
             entered.set()
             try:
                 release.wait(5)
@@ -410,7 +443,7 @@ class ToolLoopHTTPTests(unittest.TestCase):
                 finished.set()
 
         try:
-            with patch.object(loop, 'search', side_effect=slow_read), ThreadPoolExecutor(max_workers=1) as pool:
+            with patch.object(answering, 'search_documents', side_effect=slow_read), ThreadPoolExecutor(max_workers=1) as pool:
                 pending = pool.submit(self.ask)
                 self.assertTrue(entered.wait(3))
                 self.assertEqual(self.client.request('DELETE', '/model-session', json={}).status_code, 200)
@@ -424,15 +457,8 @@ class ToolLoopHTTPTests(unittest.TestCase):
                 release.set()
                 self.assertTrue(finished.wait(3))
             self.assertEqual(self.trace(response), before)
-            self.assertEqual(reads, ['read'])
+            self.assertEqual(reads, ['ZX768 proxy timeout', 'FLINT relay diagnostic'])
             self.assertEqual(response.json()['agent']['tool_calls'], 1)
-            async def graph_tasks():
-                await asyncio.sleep(.02)
-                return [str(task.get_coro()) for task in asyncio.all_tasks()
-                        if task is not asyncio.current_task() and not task.done()
-                        and any(token in str(task.get_coro()) for token in
-                                ('arun_with_retry', 'gated', 'guarded_tool', 'ReadTools.', 'Pregel'))]
-            self.assertEqual(self.client.portal.call(graph_tasks), [])
             with self.app.state.store.gate.exclusive():
                 pass
         finally:
@@ -444,7 +470,9 @@ class ToolLoopHTTPTests(unittest.TestCase):
         self.assertEqual(response.json()['error']['code'], 'AGENT_TOOL_REJECTED')
         self.assertEqual(response.json()['agent']['tool_calls'], 0)
         exposed = [item['function']['name'] for item in self.requests[0]['tools']]
-        self.assertEqual(exposed, ['search_documents', 'read_page'])
+        self.assertEqual(exposed, ['search_documents'])
+        fields = self.requests[0]['tools'][0]['function']['parameters']
+        self.assertEqual(set(fields['required']), {'citation_id', 'fact', 'need'})
         for schema in self.requests[0]['tools']:
             self.assertFalse(schema['function']['parameters']['additionalProperties'])
 

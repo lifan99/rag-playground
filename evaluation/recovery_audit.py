@@ -428,8 +428,9 @@ class _Audit:
     def knowledge(self, connection):
         documents, tombstones, evidence, counts = {}, {}, {}, {}
         for row in self.rows(connection, "SELECT substr(document_id,1,129) AS id,substr(status,1,32) AS status,"
-                             "substr(original_filename,-5) AS filename_tail, byte_size,"
-                             "substr(index_status,1,32) AS index_status FROM documents ORDER BY document_id"):
+                             "substr(original_filename,?) AS filename_tail, byte_size,"
+                             "substr(index_status,1,32) AS index_status FROM documents ORDER BY document_id",
+                             (-max(map(len, ORIGINAL_MEDIA_TYPES)),)):
             if not isinstance(row["id"], str) or not _UUID.fullmatch(row["id"]):
                 self.incomplete("DOCUMENT_ID_INVALID", "knowledge", row["id"])
                 continue

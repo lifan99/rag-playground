@@ -4,15 +4,7 @@ from pathlib import Path
 import stat
 
 
-ORIGINAL_MEDIA_TYPES = {
-    ".pdf": "application/pdf",
-    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-}
-
-
-def original_suffix(filename: str) -> str | None:
-    name = filename.lower()
-    return next((suffix for suffix in ORIGINAL_MEDIA_TYPES if name.endswith(suffix)), None)
+from .documents.formats import ORIGINAL_MEDIA_TYPES, original_suffix as original_suffix
 
 
 def absolute_path(path):

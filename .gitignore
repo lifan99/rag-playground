@@ -27,6 +27,7 @@
 !/docs/local-conversations.md
 !/docs/local-run.md
 !/docs/offline-evaluation.md
+!/docs/chunking-and-retrieval-baseline.md
 !/docs/pdf-comparison.md
 !/docs/provider-preparation.md
 !/docs/query-tracing.md
@@ -64,6 +65,7 @@
 !/rag_app/__init__.py
 !/rag_app/answering.py
 !/rag_app/api.py
+!/rag_app/workspaces.py
 !/rag_app/cli.py
 !/rag_app/comparison.py
 !/rag_app/config.py
@@ -86,6 +88,7 @@
 !/rag_app/retrieval/agent_model.py
 !/rag_app/retrieval/context.py
 !/rag_app/retrieval/embedding.py
+!/rag_app/retrieval/evidence_agent.py
 !/rag_app/retrieval/fusion.py
 !/rag_app/retrieval/generation.py
 !/rag_app/retrieval/index.py
@@ -108,6 +111,7 @@
 !/tests/evaluation_fixture.py
 !/tests/frontend/citation-location.mjs
 !/tests/frontend/durable-imports.mjs
+!/tests/frontend/evidence-agent.mjs
 !/tests/frontend/indexing-jobs.mjs
 !/tests/frontend/interleavings.mjs
 !/tests/frontend/provider-presets.mjs
@@ -121,6 +125,7 @@
 !/tests/snapshot_verify_probe.py
 !/tests/sqlite_isolation.py
 !/tests/test_answer_contract.py
+!/tests/test_agent_retrieval_mode.py
 !/tests/test_answering_lifecycle.py
 !/tests/test_boundaries.py
 !/tests/test_comparison.py
@@ -134,6 +139,7 @@
 !/tests/test_durable_import_api.py
 !/tests/test_evaluation.py
 !/tests/test_evidence.py
+!/tests/test_evidence_agent.py
 !/tests/test_frontend_assets.py
 !/tests/test_fusion.py
 !/tests/test_grounded_diagnostics.py
@@ -168,6 +174,7 @@
 !/tests/test_redis_cache_experiment.py
 !/tests/test_redis_probe_guard.py
 !/tests/test_retrieval_api.py
+!/tests/test_workspace_entry.py
 !/tests/test_retrieval_reads.py
 !/tests/test_review_fixes.py
 !/tests/test_schemas.py
@@ -207,3 +214,34 @@
 !/tests/test_fixed_retry.py
 !/tests/frontend/fixed-retry.mjs
 !/docs/fixed-retry.md
+
+# 多格式读取、验收和实施计划（不放行原件或缓存）。
+!/rag_app/documents/readers/
+!/docs/superpowers/
+!/docs/superpowers/plans/
+!/docs/superpowers/plans/2026-11-30-multiformat-ingestion.md
+!/rag_app/documents/formats.py
+!/rag_app/documents/readers/__init__.py
+!/rag_app/documents/readers/containers.py
+!/rag_app/documents/readers/document.py
+!/rag_app/documents/readers/epub.py
+!/rag_app/documents/readers/epub_styles.py
+!/rag_app/documents/readers/image.py
+!/rag_app/documents/readers/plain.py
+!/rag_app/documents/readers/pptx.py
+!/rag_app/documents/readers/tabular.py
+!/rag_app/documents/structured.py
+!/tests/test_format_registry_api.py
+
+# Upload/parser candidate source and scoped acceptance (no materials or output logs).
+!/rag_app/documents/pdf_quality.py
+!/tests/test_pdf_table_import.py
+!/evaluation/pdf_table_probe.py
+!/docs/superpowers/specs/
+!/docs/superpowers/specs/2026-12-02-upload-parser-design.md
+!/docs/superpowers/plans/2026-12-02-upload-parser.md
+!/docs/upload-parser-acceptance.md
+!/evaluation/pdf_table_geometry.py
+!/evaluation/bea_geometry_probe.py
+!/tests/test_pdf_table_geometry.py
+!/docs/pdf-table-geometry.md

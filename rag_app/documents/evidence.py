@@ -33,7 +33,7 @@ def text_sha256(text):
 
 def make_parser_spec():
     return {"library": "pypdf", "version": version("pypdf"), "extract_text": "default_plain",
-            "page_text": "(extract_text() or '').strip()", "document_text": "'\\n\\n'.join(pages).strip()"}
+            "projection": "pdf-page/2", "page_text": "stripped_plain_or_empty_for_review_only", "document_text": "'\\n\\n'.join(pages).strip()"}
 
 
 def parser_spec_id(spec):

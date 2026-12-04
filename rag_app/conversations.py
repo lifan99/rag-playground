@@ -216,23 +216,42 @@ class Conversations:
             return await self._get(owner, conversation_id)
 
     @asynccontextmanager
-    async def turn(self, owner, conversation_id, settings):
+    async def turn(self, owner, conversation_id, settings, *, inherit_mode=False):
         async with self.claim(owner, conversation_id):
             record = await self._get(owner, conversation_id)
             # 历史只在固定范围和模式下续接，切换设置必须新建会话，不能沿用旧问答背景。
+            if inherit_mode:
+                settings = {**settings, 'retrieval_mode': record['settings']['retrieval_mode']}
             if record['settings'] != settings:
                 raise ServiceError(409, 'CONVERSATION_SCOPE_CHANGED', '文档范围或模式已变化，请新建对话。')
             if len(record['turns']) >= MAX_TURNS:
                 raise ServiceError(413, 'CONVERSATION_LIMIT', '本对话已达 40 轮，请新建对话。')
             yield record
 
+    @asynccontextmanager
+    async def record_failure(self, owner, record, question):
+        """只记录已开始作答的历史轮次；校验锚点和保存成功结果在此边界之外。"""
+        if record is None:
+            yield
+            return
+        try:
+            yield
+        except ServiceError as error:
+            await self.append(owner, record, question, error_code=error.code, agent=getattr(error, 'agent_state', None))
+            raise
+        except Exception:
+            await self.append(owner, record, question, error_code='INTERNAL_ERROR')
+            raise
+
     async def append(self, owner, record, question, result=None, error_code=None, agent=None, source_refs=(), source_anchor=None):
         safe_result = None
         if result is not None:
             safe_result = {key: deepcopy(result[key]) for key in ('outcome', 'answer', 'citations', 'follow_up_questions') if key in result}
             agent = result.get('generation', {}).get('agent')
-            if agent:
-                safe_result['generation'] = {'agent': {key: deepcopy(agent[key]) for key in AGENT_FIELDS if key in agent}}
+        # 新响应和旧历史字段使用同一份允许保存的摘要；实际查询串只在本次响应里。
+        agent_summary = {key: deepcopy(agent[key]) for key in AGENT_FIELDS if key in agent} if agent else None
+        if safe_result is not None and agent_summary is not None:
+            safe_result['generation'] = {'agent': agent_summary}
         if safe_result is not None and result.get('generation', {}).get('retry'):
             safe_result.setdefault('generation', {})['retry'] = {key: deepcopy(result['generation']['retry'][key])
                 for key in ('performed', 'model_requests', 'stop_reason') if key in result['generation']['retry']}
@@ -243,7 +262,7 @@ class Conversations:
             sources.append(await to_thread.run_sync(self.source_identity, document, page))
         turn = {'id': str(uuid4()), 'question': question, 'status': 'completed' if result else 'failed',
                 'result': safe_result, 'error_code': error_code, 'created': time.time(), 'sources': sources,
-                'agent': {key: deepcopy(agent[key]) for key in AGENT_FIELDS if key in agent} if agent else None}
+                'agent': agent_summary}
         if source_anchor is not None:
             turn['source_anchor'] = source_anchor
         record['turns'].append(turn)

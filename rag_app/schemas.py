@@ -1,13 +1,34 @@
-"""HTTP success contracts; storage dictionaries remain independent of Pydantic.
+"""HTTP request and response contracts; storage dictionaries remain independent of Pydantic.
 
 Use a distinct detail model so summary responses omit ``text`` while detail
 responses always include it, including JSON null for unparsed documents.
 """
-from typing import Literal
+import re
+from typing import Annotated, Literal
+from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field, StrictStr, field_validator
 
 from .contracts import Outcome
+from .documents.formats import FORMATS
+
+
+_SOURCE_FORMAT_PATTERN = r'^(?:' + '|'.join(re.escape(suffix[1:]) for suffix in FORMATS) + r')$'
+SourceFormat = Annotated[str, Field(pattern=_SOURCE_FORMAT_PATTERN)]
+
+
+class EmptyBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class EnqueueIndex(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    request_id: StrictStr
+
+    @field_validator('request_id')
+    @classmethod
+    def check_request_id(cls, value):
+        return UUID(value).hex
 
 
 class DocumentSummary(BaseModel):
@@ -18,7 +39,7 @@ class DocumentSummary(BaseModel):
 
 
 class DocumentMetadata(BaseModel):
-    source_format: Literal["pdf", "docx"] = "pdf"
+    source_format: SourceFormat = "pdf"
     quality_counts: dict[str, int]
     source_path: str
     total_pages: int
@@ -65,7 +86,7 @@ class DocumentListResponse(BaseModel):
 
 
 class LibraryDocument(BaseModel):
-    source_format: Literal["pdf", "docx"]
+    source_format: SourceFormat
     document_id: str
     title: str
     original_filename: str

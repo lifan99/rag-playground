@@ -4,69 +4,9 @@ from pathlib import Path
 import re
 
 from pypdf import PdfReader
-from pypdf.errors import PyPdfError
-from pypdf.generic import ContentStream
 from ..config import CHUNK_SIZE, CHUNK_OVERLAP, STOP, ChunkingSpec
+from .pdf_quality import page_projection
 from .evidence import ParsedDocument as ParsedPDF, make_parser_spec
-
-
-_PATH_SEGMENTS = {b'l', b'c', b'v', b'y', b're'}
-_PATH_PAINT = {b'S', b's', b'f', b'F', b'f*', b'B', b'B*', b'b', b'b*'}
-
-
-def _drawing_kind(page, reader: PdfReader) -> str:
-    """Inspect painting instructions, including invoked forms, without rendering pixels."""
-    contents = page.get_contents()
-    if contents is None:
-        return 'none'
-    pending = [(contents, page.get_inherited('/Resources'))]
-    visited = set()
-    has_vector = False
-    while pending:
-        stream, resources = pending.pop()
-        key = (id(stream), id(resources))
-        if key in visited:
-            continue
-        visited.add(key)
-        content = stream if isinstance(stream, ContentStream) else ContentStream(stream, reader)
-        path_has_segments = False
-        for operands, operator in content.operations:
-            if operator == b'INLINE IMAGE':
-                return 'raster'
-            if operator == b'Do':
-                target = resources['/XObject'][operands[0]]
-                subtype = target['/Subtype']
-                if subtype == '/Image':
-                    return 'raster'
-                if subtype == '/Form':
-                    local = target['/Resources'] if '/Resources' in target else resources
-                    pending.append((target, local))
-            elif operator in _PATH_SEGMENTS:
-                path_has_segments = True
-            elif operator in _PATH_PAINT:
-                has_vector = has_vector or path_has_segments
-                path_has_segments = False
-            elif operator == b'n':
-                # End a path without painting, including a completed clipping path.
-                path_has_segments = False
-            elif operator == b'sh':
-                has_vector = True
-    return 'vector' if has_vector else 'none'
-
-
-def _page_quality(page, reader: PdfReader, page_text: str) -> dict:
-    if '\ufffd' in page_text:
-        return {'quality': 'review', 'reason': 'replacement_character'}
-    try:
-        drawing = _drawing_kind(page, reader)
-    except (PyPdfError, AttributeError, KeyError, IndexError, TypeError, ValueError):
-        # A graphics inspection failure must not discard text that was extracted successfully.
-        return {'quality': 'review', 'reason': 'graphics_inspection_failed'}
-    if drawing == 'raster':
-        return {'quality': 'review' if page_text else 'needs_ocr'}
-    if drawing == 'vector' and not page_text:
-        return {'quality': 'review', 'reason': 'vector_only'}
-    return {'quality': 'ready' if page_text else 'no_text'}
 
 
 def parse_pdf(path: Path) -> ParsedPDF:
@@ -75,11 +15,11 @@ def parse_pdf(path: Path) -> ParsedPDF:
     pages = []
     units = []
     for number, page in enumerate(reader.pages, 1):
-        page_text = (page.extract_text() or "").strip()
+        page_text, quality = page_projection(page, reader)
         pages.append((number, page_text))
         units.append({
             'kind': 'page', 'label': f'第 {number} 页', 'locator': {'page': number},
-            **_page_quality(page, reader, page_text),
+            **quality,
         })
     text = "\n\n".join(page[1] for page in pages).strip()
     raw = reader.metadata

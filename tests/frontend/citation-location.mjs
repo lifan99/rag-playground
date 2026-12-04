@@ -391,6 +391,53 @@ await check('leaving comparison restores ordinary citations and deleted saved so
   questions.setComparisonMode(false);await click(ordinary);assert.equal(opened.length,1);assert.match(element('#answerPanel').innerHTML,/引用文档已删除/);
 });
 
+for (const [reason, guidance] of [
+  ['unbound_table_columns', /列头.*数值|数值.*列头/],
+  ['replacement_character', /字符/],
+]) {
+  await check(`PDF review preview explains ${reason} and opens its physical page`, async () => {
+    const documents = await setupDocuments();
+    const preview = '<原值> -2 -8 -6';
+    const unit = {kind:'page', quality:'review', reason, preview_text:preview};
+    fetchHandler = async () => response({document:metadata(), source_unit:unit, text:''});
+    await documents.openArticle(DOC, 2);
+    const html = element('#articleContent').innerHTML;
+    const status = html.match(/<p role="status">([^<]+)<\/p>/)?.[1] || '';
+    assert.match(status, guidance);
+    assert.match(status, /未纳入索引/);
+    assert.match(html, /&lt;原值&gt; -2 -8 -6/);
+    assert.ok(html.includes(`href="/documents/${DOC}/file#page=2"`));
+    assert.doesNotMatch(html, /<原值>|<mark/);
+  });
+}
+
+await check('previously indexed PDF review pages keep their readable citation and review status', async () => {
+  const documents = await setupDocuments();
+  const unit = {kind:'page', quality:'review', reason:'replacement_character'};
+  const text = 'A recorded amount is �19.';
+  fetchHandler = async () => response({document:metadata(), source_unit:unit, text});
+  await documents.openArticle(DOC, 2, citation('recorded amount', 1, 2));
+  const html = element('#articleContent').innerHTML;
+  assert.match(html, /提取结果需要复核/);
+  assert.doesNotMatch(html, /未纳入索引/);
+  assert.equal(mark().textContent, 'recorded amount');
+});
+
+await check('XLSX shows the native sheet range and never gives review text a highlighted citation',async()=>{
+  const documents = await setupDocuments();
+  const doc = {...metadata(),status:'needs_review',queryable:false};
+  doc.metadata.source_format = 'xlsx';
+  doc.summary.original_filename = 'readings.xlsx';
+  const unit = {kind:'table',label:'工作表「年度」 C2',quality:'review',preview_text:'待复核 <原始数值> 24'};
+  fetchHandler = async () => response({document:doc,source_unit:unit,text:''});
+  await documents.openArticle(DOC,1);
+  const html = element('#articleContent').innerHTML;
+  assert.match(html,/工作表.*C2/);
+  assert.match(html,/待复核 &lt;原始数值&gt; 24/);
+  assert.match(html,/下载原件/);
+  assert.doesNotMatch(html,/#page=|<mark/);
+});
+
 console.log(JSON.stringify({tests:results.length,passed:results.filter(item=>item.passed).length,
   failed:results.filter(item=>!item.passed).length,mode:'controlled_fetch_light_dom_real_modules_no_browser_layout',
   controlled_fetch_calls:controlledFetchCalls,results},null,2));

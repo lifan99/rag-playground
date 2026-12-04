@@ -289,17 +289,32 @@ class ConversationHTTPTests(unittest.TestCase):
         self.assertEqual(standalone.status_code, 200, standalone.text)
         self.assertEqual(len(self.requests), 4)
 
+    def create_relay_conversation(self):
+        pages = ['ZX768 proxy timeout identifies the FLINT relay.',
+                 'FLINT relay acceptance requires a steady green lamp.']
+        store = self.app.state.store
+        self.doc = store.ingest(pdf_bytes(pages), 'relay.pdf')['document_id']
+        rebuild(store, [self.doc])
+        return self.create()
+
+    @staticmethod
+    def relay_search():
+        return tool(args={'citation_id': 1, 'fact': 'FLINT relay', 'need': 'acceptance'})
+
     def test_agent_history_never_has_a_dangling_tool_exchange(self):
-        ident = self.create()
-        self.responses = [envelope(tool()), envelope(), envelope(tool(ident='call_new')), envelope()]
-        self.assertEqual(self.ask(ident).status_code, 200)
+        ident = self.create_relay_conversation()
+        self.responses = [envelope(self.relay_search()), envelope(), envelope()]
+        first = self.ask(ident)
+        self.assertEqual(first.status_code, 200, first.text)
+        self.assertEqual(first.json()['generation']['agent']['actions'][0]['status'], 'completed')
         second = self.ask(ident, '那如何验证？')
         self.assertEqual(second.status_code, 200, second.text)
         history = self.requests[2]['messages']
         self.assertEqual([m['role'] for m in history], ['system', 'user', 'assistant', 'user'])
         self.assertNotIn('tool_calls', json.dumps(history))
         saved = self.client.get('/conversations/' + ident).json()
-        self.assertEqual(saved['turns'][0]['result']['generation']['agent']['framework'], 'langchain.create_agent')
+        self.assertEqual(saved['turns'][0]['result']['generation']['agent']['framework'], 'native_tool_calls')
+        self.assertNotIn('queries', saved['turns'][0]['agent'])
 
     def test_clarification_keeps_topic_and_questions_without_reusing_old_evidence(self):
         ident = self.create('fixed')
@@ -340,10 +355,13 @@ class ConversationHTTPTests(unittest.TestCase):
         self.assertEqual(self.requests, [])
 
     def test_failure_then_success_does_not_persist_invalid_body(self):
-        ident = self.create()
-        self.responses = [envelope(tool()), envelope(answer={'secret': 'UNVALIDATED_SECRET_SENTINEL'}),
-                          envelope(tool(ident='fresh')), envelope()]
-        self.assertEqual(self.ask(ident).status_code, 502)
+        ident = self.create_relay_conversation()
+        self.responses = [envelope(self.relay_search()), envelope(answer={'secret': 'UNVALIDATED_SECRET_SENTINEL'}),
+                          envelope()]
+        failure = self.ask(ident)
+        self.assertEqual(failure.status_code, 502, failure.text)
+        failed_turn = self.client.get('/conversations/' + ident).json()['turns'][0]
+        self.assertNotIn('FLINT relay', json.dumps(failed_turn))
         success = self.ask(ident)
         self.assertEqual(success.status_code, 200, success.text)
         self.assertEqual(len(self.requests[2]['messages']), 2)
@@ -366,19 +384,22 @@ class ConversationHTTPTests(unittest.TestCase):
         self.assertEqual(self.requests, [])
 
     def test_concurrent_turn_cancel_and_late_tool_cannot_commit_or_restore_deleted_chat(self):
-        import rag_app.retrieval.tool_loop as loop
-        ident = self.create()
-        original = loop.search
+        import rag_app.answering as answering
+        ident = self.create_relay_conversation()
+        self.responses = [envelope(self.relay_search())]
+        original = answering.search_documents
         entered, release, finished = threading.Event(), threading.Event(), threading.Event()
-        def delayed(*args, **kwargs):
+        def delayed(store, query, *args, **kwargs):
+            if query != 'FLINT relay acceptance':
+                return original(store, query, *args, **kwargs)
             entered.set()
             try:
                 release.wait(5)
-                return original(*args, **kwargs)
+                return original(store, query, *args, **kwargs)
             finally:
                 finished.set()
         try:
-            with patch.object(loop, 'search', side_effect=delayed), ThreadPoolExecutor(max_workers=1) as pool:
+            with patch.object(answering, 'search_documents', side_effect=delayed), ThreadPoolExecutor(max_workers=1) as pool:
                 first = pool.submit(self.ask, ident)
                 self.assertTrue(entered.wait(3))
                 self.assertEqual(self.ask(ident).status_code, 409)

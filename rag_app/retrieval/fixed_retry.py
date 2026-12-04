@@ -1,13 +1,12 @@
 """Fixed RAG with one grounded follow-up search; no tool loop or implicit retries."""
-import json
 import time
 from copy import deepcopy
 
 from ..errors import ServiceError
 from ..tracing import QueryTrace
 from .context import prepare_context, messages_for
-from .generation import grounded_response, InvalidGroundedResponse
-from .model_call import cancellable_call
+from .generation import InvalidGroundedResponse, parse_grounded_answer
+from .model_call import aggregate_usage, cancellable_call
 
 SECTIONS = {'possible_causes': '原因 背景 cause background', 'steps': '检查 处理 check recovery', 'verification': '验证 verification'}
 RETRY_PROMPT = '''
@@ -72,17 +71,7 @@ def merge_evidence(first, second, anchors):
     return merged, new_ids
 
 
-def usage_summary(rounds):
-    attempted = [r for r in rounds if r.get('attempted')]
-    known = [r['usage'] for r in attempted if r.get('usage_status') == 'reported' and r.get('usage')]
-    totals = {key: sum(r[key] for r in known) for key in ('input_tokens', 'output_tokens')}
-    complete = bool(attempted) and len(known) == len(attempted)
-    return dict(usage=totals if complete else None, usage_status='reported' if complete else 'unknown',
-                known_usage=totals, attempts_without_complete_usage=len(attempted)-len(known),
-                cost=None, cost_status='unknown')
-
-
-async def generate_with_retry(question, citations, snapshot, *, retrieve, trace, store, mode, encoder,
+async def generate_with_retry(question, citations, snapshot, *, retrieve, trace,
                               config, cancel_event, model_client, generation_trace, started, deadline,
                               retrieval_ms, is_disconnected, conversation_messages=None):
     deadline = min(deadline, started + config.timeout_seconds)
@@ -120,20 +109,16 @@ async def generate_with_retry(question, citations, snapshot, *, retrieve, trace,
         try:
             response = await cancellable_call(model_client.call(messages, 'json', config, until, attempt=attempt), cancel_event, is_disconnected)
             attempt.update(response.metadata)
-            try:
-                payload = json.loads(response.content)
-            except (ValueError, TypeError):
-                raise InvalidGroundedResponse('response_not_json') from None
-            answer = grounded_response(payload, sent)
+            payload, answer = parse_grounded_answer(response.content, sent)
             return payload, answer, sent
         finally:
             state['model_requests'] = sum(bool(r.get('attempted')) for r in rounds)
-            generation_trace.update(usage_summary(rounds), attempted=bool(state['model_requests']),
+            generation_trace.update(aggregate_usage(rounds), attempted=bool(state['model_requests']),
                 execution_kind=attempt.get('execution_kind', 'not_called'))
 
     def finish(answer, reason):
         state['stop_reason'] = reason
-        metadata = {**usage_summary(rounds), 'retry': state, 'rounds': rounds, 'status': 'completed',
+        metadata = {**aggregate_usage(rounds), 'retry': state, 'rounds': rounds, 'status': 'completed',
                     'attempted': bool(state['model_requests']), 'execution_kind': rounds[-1].get('execution_kind', 'not_called'),
                     'retrieval_ms': round(retrieval_ms, 3), 'elapsed_ms': round((time.monotonic()-started)*1000, 3)}
         return {**answer, 'generation': metadata}
@@ -158,8 +143,9 @@ async def generate_with_retry(question, citations, snapshot, *, retrieve, trace,
         state['performed'] = True
         retrieval_started = time.monotonic()
         try:
-            extra = await cancellable_call(retrieve(query, snapshot['document_ids'], mode=mode, store=store,
-                encoder=encoder, trace=second_trace, deadline=min(stage_deadline, time.monotonic()+5), snapshot=second_snapshot), cancel_event, is_disconnected)
+            operation = retrieve(query, snapshot['document_ids'], trace=second_trace, snapshot=second_snapshot,
+                                 deadline=min(stage_deadline, time.monotonic() + 5))
+            extra = await cancellable_call(operation, cancel_event, is_disconnected)
         finally:
             second_trace.record['retrieval']['elapsed_ms'] = round((time.monotonic()-retrieval_started)*1000, 3)
             trace.record['retrieval']['rounds'].append(second_trace.record['retrieval'])

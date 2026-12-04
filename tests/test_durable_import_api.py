@@ -222,6 +222,30 @@ class DurableImportAPITests(unittest.TestCase):
             self.assertEqual(client.get('/upload-requests').json()['items'], [])
             self.assertFalse(client.get('/documents/' + document.json()['document_id']).json()['queryable'])
 
+    def test_durable_first_index_and_replay_preserve_active_vectors(self):
+        from tests.test_retrieval_api import FakeEncoder, assert_vector_page
+        encoder = FakeEncoder()
+        app = self.enabled_app(embedding_encoder=encoder)
+        with TestClient(app) as client:
+            initial = self.upload(client, str(uuid4())).json()
+            first = self.finished(client, initial['request_id'])['document_id']
+            generation = client.post('/retrieval/index', json={}).json()['index_id']
+            request = str(uuid4())
+            raw = pdf_bytes(['beta synthetic queue upload'])
+            accepted = self.upload(client, request, content=raw)
+            self.assertEqual(accepted.status_code, 202, accepted.text)
+            receipt = self.finished(client, request)
+            job = receipt['job']
+            self.assertEqual((job['state'], job['error_code']), ('failed', 'VECTOR_INDEX_PRESERVED'))
+            self.assertEqual(self.upload(client, request, content=raw).json(), receipt)
+            second = receipt['document_id']
+            replay = client.post(f'/documents/{second}/index-jobs', json={'request_id': job['job_id']})
+            self.assertEqual(replay.json()['job_id'], job['job_id'])
+            doc = client.get(f'/documents/{second}').json()
+            self.assertEqual((doc['status'], doc['index_status'], doc['queryable']), ('parsed', 'not_indexed', False))
+            self.assertEqual(client.get(f'/documents/{second}/file').content, raw)
+            assert_vector_page(self, client, encoder, first, generation)
+
     def test_combined_upload_receipt_and_source_metadata_are_separate(self):
         app = self.enabled_app()
         ident = str(uuid4())
@@ -301,7 +325,7 @@ class DurableImportAPITests(unittest.TestCase):
                 ([('file', ('valid.pdf', self.content))], 422),
                 ([('file', ('valid.pdf', self.content)), ('request_id', (None, str(uuid4()))), ('request_id', (None, str(uuid4())))], 422),
                 ([('file', ('valid.pdf', self.content)), ('request_id', (None, str(uuid4()))), ('unknown', (None, 'x'))], 422),
-                ([('file', ('valid.txt', self.content)), ('request_id', (None, str(uuid4())))], 415),
+                ([('file', ('valid.exe', self.content)), ('request_id', (None, str(uuid4())))], 415),
                 ([('file', ('valid.pdf', self.content)), ('file', ('again.pdf', self.content)), ('request_id', (None, str(uuid4())))], 422),
                 ([('file', ('valid.pdf', self.content)), ('request_id', (None, str(uuid4()))), ('source_url', (None, 'https://name:secret@example.org'))], 422),
                 ([('file', ('valid.pdf', self.content)), ('request_id', (None, str(uuid4()))), ('document_version', (None, 'x' * 101))], 422),

@@ -4,7 +4,7 @@ from io import BytesIO
 from pypdf import PdfWriter
 from pypdf.generic import DictionaryObject, NameObject, DecodedStreamObject
 
-def pdf_bytes(pages=None, password=None):
+def pdf_bytes(pages=None, password=None, *, title='Synthetic support fixture'):
     pages = pages if pages is not None else ['Authentication guide. HTTP 401 requires checking the Authorization header. Never share tokens.', 'ZX768 proxy timeout. Check the upstream proxy configuration. After correction retry the request and verify HTTP 200.', '']
     writer = PdfWriter()
     font = DictionaryObject({NameObject('/Type'): NameObject('/Font'), NameObject('/Subtype'): NameObject('/Type1'), NameObject('/BaseFont'): NameObject('/Helvetica')})
@@ -17,7 +17,7 @@ def pdf_bytes(pages=None, password=None):
             stream = DecodedStreamObject()
             stream.set_data(('BT /F1 11 Tf 40 740 Td (' + safe + ') Tj ET').encode('ascii'))
             page[NameObject('/Contents')] = writer._add_object(stream)
-    writer.add_metadata({'/Title': 'Synthetic support fixture'})
+    writer.add_metadata({'/Title': title})
     if password:
         writer.encrypt(password)
     output = BytesIO()

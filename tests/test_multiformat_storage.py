@@ -169,3 +169,14 @@ class MultiFormatStorageTests(unittest.TestCase):
         self.assertEqual(recovery_audit.exit_code(mismatch), 1)
         self.assertIn('ORIGINAL_HASH_MISMATCH', fixture.codes(mismatch))
         self.assertNotIn('ORIGINAL_SIZE_MISMATCH', fixture.codes(mismatch))
+
+    def test_recovery_audit_recognizes_long_markdown_suffix(self):
+        fixture = audit_fixtures.RecoveryAuditTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        raw = b'# Compliance\n\nUse the signed record.'
+        doc = fixture.store.ingest(raw, 'policy.MARKDOWN')
+        self.assertEqual(doc['status'], 'parsed')
+        clean = fixture.inspect(fixture.snapshot())
+        self.assertEqual(clean['inspection_status'], 'complete')
+        self.assertEqual(recovery_audit.exit_code(clean), 0, clean['findings'])

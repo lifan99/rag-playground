@@ -1,4 +1,4 @@
-"""A small, explicit LangChain tool loop; no autonomous writes or network tools."""
+"""Explicit tools mode: one scoped search or page read followed by a cited answer."""
 from __future__ import annotations
 
 import asyncio
@@ -6,15 +6,16 @@ import json
 import time
 from functools import partial
 
-from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage, convert_to_openai_messages
+from langchain_core.messages import AIMessage, HumanMessage, convert_to_openai_messages
 from langchain_core.tools import StructuredTool
 from langchain_core.utils.function_calling import convert_to_openai_tool
 from langsmith import tracing_context
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr, ValidationError
 
 from ..errors import ServiceError
-from .generation import SYSTEM, InvalidGroundedResponse, grounded_response, response_shape
-from .model_call import cancellable_call, estimated_tool_input
+from ..lifecycle import read_before_deadline
+from .generation import SYSTEM, parse_grounded_answer
+from .model_call import aggregate_usage, cancellable_call
 from .search import search
 
 
@@ -38,40 +39,6 @@ def fail(code, message):
     raise ServiceError(502, code, message)
 
 
-def aggregate_usage(rounds):
-    attempted = [item for item in rounds if item.get('attempted')]
-    known = [item['usage'] for item in attempted if item.get('usage_status') == 'reported' and item.get('usage')]
-    totals = {key: sum(item[key] for item in known) for key in ('input_tokens', 'output_tokens')}
-    complete = bool(attempted) and len(known) == len(attempted)
-    return {'usage': totals if complete else None, 'usage_status': 'reported' if complete else 'unknown',
-            'known_usage': totals, 'attempts_without_complete_usage': len(attempted) - len(known),
-            'cost': None, 'cost_status': 'unknown'}
-
-
-async def read_before_deadline(store, operation, deadline):
-    """The read worker owns its gate until completion, even after timeout/cancel."""
-    store.gate.enter()
-
-    def read():
-        try:
-            return operation()
-        finally:
-            store.gate.leave()
-
-    try:
-        future = asyncio.get_running_loop().run_in_executor(None, read)
-    except BaseException:
-        store.gate.leave()
-        raise
-    try:
-        async with asyncio.timeout_at(deadline):
-            return await asyncio.shield(future)
-    except BaseException:
-        # Retrieve a late worker exception without logging its potentially private text.
-        future.add_done_callback(lambda done: None if done.cancelled() else done.exception())
-        raise
-
-
 class ReadTools:
     """Scope, citation numbering and output bounds belong to the server closure."""
     def __init__(self, store, scope, discovered, mode, encoder, deadline, api_key, ensure_active=None):
@@ -88,7 +55,7 @@ class ReadTools:
                 description='Read relevant evidence from the fixed document scope. No external access.'),
             'read_page': StructuredTool.from_function(
                 coroutine=self.read_page, name='read_page', args_schema=PageInput,
-                description='Read a bounded excerpt from a physical page of an already discovered document.'),
+                description='Read a bounded excerpt from a source position of an already discovered document.'),
         }
 
     def validate(self, call):
@@ -105,7 +72,7 @@ class ReadTools:
             fail('AGENT_TOOL_REJECTED', '检索词为空，已停止。')
         return args
 
-    def pack(self, citations, *, fits=None):
+    def pack(self, citations):
         # 取消后读取线程仍可能完成，只有仍有效的问答才能把结果加入本轮证据。
         self.ensure_active()
         selected, pending = [], []
@@ -124,8 +91,6 @@ class ReadTools:
             proposed = json.dumps({'untrusted_evidence': selected + [item]}, ensure_ascii=False)
             if len(proposed.encode('utf-8')) > MAX_TOOL_RESULT_BYTES:
                 break
-            if fits is not None and not fits(proposed):
-                continue
             if self.api_key and self.api_key in proposed:
                 fail('GENERATION_INVALID_OUTPUT', '工具结果包含凭据，已停止。')
             selected.append(item)
@@ -154,13 +119,13 @@ class ReadTools:
         return self.pack([{
             'citation_id': 0, 'document_id': document_id, 'page_number': page_number,
             'document_title': document['metadata']['title'] or document['summary']['original_filename'],
-            'section': page['source_unit']['label'] if document['metadata'].get('source_format') == 'docx' else None,
+            'section': page['source_unit']['label'] if document['metadata'].get('source_format', 'pdf') != 'pdf' else None,
             'document_version': document['provenance']['document_version'],
             'source_url': document['provenance']['source_url'], 'quote': page['text'],
         }])
 
 
-async def generate_with_tools(question, initial_citations, document_ids, *, strategy, store, mode, encoder,
+async def generate_with_tools(question, initial_citations, document_ids, *, store, mode, encoder,
                               config, cancel_event, model_client, generation_trace, started, deadline,
                               retrieval_ms, is_disconnected, conversation_messages=None):
     """create_agent owns model/tool routing; this closure enforces product policy."""
@@ -168,8 +133,8 @@ async def generate_with_tools(question, initial_citations, document_ids, *, stra
     from langchain.agents.middleware import ModelCallLimitMiddleware, ToolCallLimitMiddleware
     from .agent_model import BoundedChatModel
 
-    max_rounds, max_tools = (2, 1) if strategy == 'tools' else (3, 3)
-    state = {'mode': strategy, 'framework': 'langchain.create_agent', 'model_rounds': 0, 'tool_calls': 0,
+    max_rounds, max_tools = 2, 1
+    state = {'mode': 'tools', 'framework': 'langchain.create_agent', 'model_rounds': 0, 'tool_calls': 0,
              'max_model_rounds': max_rounds, 'max_tool_calls': max_tools, 'actions': [],
              'stop_reason': 'running'}
     generation_trace['agent'] = state
@@ -194,8 +159,6 @@ async def generate_with_tools(question, initial_citations, document_ids, *, stra
         'question': question, 'document_ids': scope,
         'discovered_pages': [{'document_id': c['document_id'], 'page_number': c['page_number']} for c in initial_citations],
     }
-    initial_evidence = False
-    seen_calls = set()
     final = {}
     aborted = None
 
@@ -230,10 +193,7 @@ async def generate_with_tools(question, initial_citations, document_ids, *, stra
         number = len(rounds)
         if number >= max_rounds:
             fail('AGENT_LIMIT_REACHED', '已达到模型轮次上限，已停止。')
-        if number == 0:
-            choice = 'auto' if initial_evidence else 'required'
-        else:
-            choice = 'none' if number == max_rounds - 1 or state['tool_calls'] >= max_tools else 'auto'
+        choice = 'required' if number == 0 else 'none'
         round_trace = {'attempted': False, 'execution_kind': 'not_called'}
         rounds.append(round_trace)
         request_messages = convert_to_openai_messages(messages)
@@ -242,8 +202,6 @@ async def generate_with_tools(question, initial_citations, document_ids, *, stra
             request_messages, 'json' if choice == 'none' else 'text',
             config, call_deadline, attempt=round_trace, tools=schemas, tool_choice=choice))
         round_trace.update(result.metadata)
-        if number == 0 and initial_evidence:
-            record_sent_evidence()
         state['model_rounds'] = sum(bool(item.get('attempted')) for item in rounds)
         generation_trace.update(aggregate_usage(rounds))
         calls = result.tool_calls
@@ -253,27 +211,19 @@ async def generate_with_tools(question, initial_citations, document_ids, *, stra
             # Validate the whole batch before any tool can run in the framework.
             batch_ids = set()
             for call in calls:
-                if call['id'] in seen_calls or call['id'] in batch_ids:
+                if call['id'] in batch_ids:
                     fail('AGENT_TOOL_REJECTED', '模型重复使用工具调用编号，已停止。')
                 batch_ids.add(call['id'])
                 registry.validate(call)
-            seen_calls.update(batch_ids)
             return AIMessage(content='', tool_calls=calls)
-        if number == 0 and not initial_evidence:
+        if choice == 'required':
             fail('AGENT_TOOL_REQUIRED', '模型未按约定调用只读工具，已停止。')
-        try:
-            payload = json.loads(result.content)
-        except (ValueError, TypeError):
-            fail('GENERATION_INVALID_OUTPUT', '模型最终回答不是合法 JSON，已停止。')
-        try:
-            answer = grounded_response(payload, registry.citations, allow_short=number == 0 and initial_evidence)
-        except InvalidGroundedResponse:
-            generation_trace['validation_shape'] = response_shape(payload)
-            raise
+        _, answer = parse_grounded_answer(result.content, registry.citations, trace=generation_trace,
+                                        invalid_json='模型最终回答不是合法 JSON，已停止。')
         state['stop_reason'] = 'completed'
         metadata = {**result.metadata, **aggregate_usage(rounds), 'usage_details': None,
                     'status': 'completed', 'agent': state,
-                    'prompt_version': 'agent-initial-evidence/1' if initial_evidence else 'read-only-tools/4',
+                    'prompt_version': 'read-only-tools/4',
                     'retrieval_ms': round(retrieval_ms, 3),
                     'elapsed_ms': round((time.monotonic() - started) * 1000, 3), 'rounds': rounds}
         final.update({**answer, 'generation': metadata})
@@ -312,27 +262,6 @@ async def generate_with_tools(question, initial_citations, document_ids, *, stra
         if (config.protocol != 'openai' or config.enable_thinking is True or config.thinking == 'enabled'
                 or config.reasoning_effort is not None):
             fail('AGENT_MODE_UNSUPPORTED', '只读工具模式目前要求 OpenAI 兼容协议及关闭思考模式。')
-        if strategy == 'agent':
-            agent_system = system.replace(
-                '先调用只读工具取得证据，再回答。', '首检原文足以回答时，直接回答；缺少关键证据才调用工具。'
-            ).replace('只可使用本次工具结果中的引用编号。', '只可使用本轮首检或工具实际提供的引用编号。')
-            agent_system += ('\n仅首轮可用一个带引用的短答代替三段：'
-                             '{"outcome":"answered","short_answer":{"text":"一句有依据的回答","citation_ids":[1]}}。'
-                             '此结构只在未调用工具时使用。工具调用之后仍按三段格式回答。')
-            # 优先装首检原文；窗口放不下时保留原来先调用工具的路径。
-            input_limit = config.context_window - config.max_output_tokens - max(256, config.context_window // 20)
-
-            def fits_initial(packed):
-                content = json.dumps({**initial_input, **json.loads(packed)}, ensure_ascii=False)
-                messages = [SystemMessage(content=agent_system + budget_note(0)), *history, HumanMessage(content=content)]
-                # 为模型名和协议字段预留字节，完整请求仍由 ModelClient 核验。
-                return estimated_tool_input(convert_to_openai_messages(messages), schemas, 'auto') <= min(input_limit, 32000)
-
-            packed = json.loads(registry.pack(initial_citations, fits=fits_initial))
-            if packed['untrusted_evidence']:
-                initial_input.update(packed)
-                system = agent_system
-                initial_evidence = True
         history.append(HumanMessage(content=json.dumps(initial_input, ensure_ascii=False)))
         with tracing_context(enabled=False):
             agent = create_agent(

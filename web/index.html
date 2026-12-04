@@ -63,8 +63,8 @@
                       <option value="fixed">固定 RAG（基线，1 次模型请求）</option>
                       <option value="fixed_retry">固定 RAG · 缺证据时补查一次（最多 2 次模型请求，可能增加耗时与用量）</option>
                       <option value="tools">只读工具调用（最多 2 次模型请求 / 1 次工具）</option>
-                      <option value="agent">有限 Agent（最多 3 次模型请求 / 3 次工具）</option>
-                    </select><p class="field-help">工具只检索文档和读取原文页，总时限最多 60 秒。请选择支持原生工具调用的 OpenAI 兼容模型并关闭思考模式；不同服务的真实兼容性需分别验证。未指定单篇文档时，工具范围限定为首次检索命中的文档。</p>
+                      <option value="agent">有限 Agent（含首查最多 3 次检索 / 3 次模型请求）</option>
+                    </select><p class="field-help">Agent 从已找到的原文提取新线索，再查缺少的事实。选定手册时只在选定范围内查，选择全部资料时可跨本轮开始时已就绪的手册。只读工具和 Agent 需使用支持原生工具调用的 OpenAI 兼容模型并关闭思考模式。</p>
                   </details>
                   <div class="composer-footer">
                   <label class="mode-select workbench-only"><span class="sr-only">结果类型</span><select id="answerMode" aria-label="结果类型"><option value="search">原文证据</option><option value="ask" disabled>生成回答</option><option value="compare">PDF 对比</option></select></label>
@@ -164,8 +164,8 @@
     <p id="importRequestId" class="import-note" hidden></p><button type="button" class="text-button" id="importNewUpload" hidden>明确改为一次新上传</button>
     <label class="field-label" for="sourceUrl">来源地址（可选）</label><input class="field-select" id="sourceUrl" type="url" maxlength="2048" placeholder="https://…">
     <label class="field-label" for="documentVersion">文档版本（可选）</label><input class="field-select" id="documentVersion" maxlength="100" placeholder="未知可留空">
-    <label class="dropzone" id="dropzone"><span class="upload-circle" data-icon="upload"></span><strong>选择 PDF 或 DOCX</strong><span>也可拖到这里 · 每次一个 · 最大 10 MiB</span><input type="file" id="fileInput" accept=".pdf,.docx,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document" aria-label="选择 PDF 或 DOCX 上传"></label>
-    <div id="importFeedback" role="status"></div><p class="import-note">支持无需密码的 PDF 和 DOCX。扫描页会标记待 OCR，可打开本机原件核对。</p>
+    <label class="dropzone" id="dropzone"><span class="upload-circle" data-icon="upload"></span><strong>选择资料文件</strong><span>也可拖到这里 · 每次一个 · 最大 10 MiB</span><input type="file" id="fileInput" accept=".pdf,.docx,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document" aria-label="选择资料文件 上传"></label>
+    <div id="importFeedback" role="status"></div><p class="import-note">支持 PDF、Word、PowerPoint、Excel、CSV/TSV、TXT、Markdown、EPUB 和 PNG/JPEG。图片和扫描页标记待 OCR，可下载原件核对。</p>
     <div class="modal-actions"><button type="button" class="secondary-button" data-close="importDialog">关闭</button></div>
   </dialog>
   <dialog id="manualFindDialog" class="modal" aria-labelledby="manualFindTitle">

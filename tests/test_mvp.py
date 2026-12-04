@@ -134,7 +134,7 @@ class LocalMVPTests(unittest.TestCase):
             self.assertEqual(self.client.post(route, json=body).status_code, 422, (route, body))
         self.assertEqual(self.client.post('/ask', content='{', headers={'content-type': 'application/json'}).status_code, 422)
         self.assertEqual(self.client.post('/documents', json={'file': '/etc/passwd'}).status_code, 415)
-        self.assertEqual(self.upload(name='bad.txt').status_code, 415)
+        self.assertEqual(self.upload(name='bad.exe').status_code, 415)
         self.assertEqual(self.upload(source_url='file:///etc/passwd').status_code, 422)
         self.assertEqual(self.client.get('/documents?limit=0').status_code, 422)
         self.assertEqual(self.client.get('/documents?unknown=1').status_code, 422)

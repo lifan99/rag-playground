@@ -20,9 +20,10 @@ export function safeUrl(value) {
     return ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password ? url.href : '';
   } catch { return ''; }
 }
-export function isWordDocument(doc) {
-  return doc?.metadata?.source_format === 'docx' || doc?.source_format === 'docx'
-    || /\.docx$/i.test(doc?.summary?.original_filename || doc?.original_filename || '');
+export function isStructuredDocument(doc) {
+  const format = doc?.metadata?.source_format || doc?.source_format;
+  const filename = doc?.summary?.original_filename || doc?.original_filename || '';
+  return format ? format !== 'pdf' : Boolean(filename && !/\.pdf$/i.test(filename));
 }
 export function docTitle(doc) { return doc.metadata?.title || doc.summary.original_filename; }
 

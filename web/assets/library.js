@@ -1,4 +1,4 @@
-import {$, esc, isWordDocument} from './ui.js';
+import {$, esc, isStructuredDocument} from './ui.js';
 import {api} from './http.js';
 
 const pageSize = 10;
@@ -64,7 +64,7 @@ export function initLibrary({context, select, isUnavailable, updateReader}) {
       const selectedId = documentIds?.length === 1 ? documentIds[0] : null;
       results.innerHTML = books.map(book => {
         const meta = [book.original_filename !== book.title && book.original_filename,
-          book.document_version && '版本 ' + book.document_version, book.page_count + (isWordDocument(book) ? ' 个正文位置' : ' 页')].filter(Boolean).join(' · ');
+          book.document_version && '版本 ' + book.document_version, book.page_count + (isStructuredDocument(book) ? ' 个正文位置' : ' 页')].filter(Boolean).join(' · ');
         return `<li><button type="button" class="library-book" data-library-document="${esc(book.document_id)}">
           <span><strong>${esc(book.title)}</strong><small>${esc(meta)}</small></span>
           <span class="library-pick">${selectedId === book.document_id ? '已选' : '选择'}</span></button></li>`;

@@ -180,6 +180,18 @@ def _record_scope(connection, ids, index_id, snapshot, trace):
         return connection.execute(f'SELECT count(*) {ready}').fetchone()[0]
 
 
+def _bm25_hits(connection, query_terms, scope, params, literal_policy):
+    if not query_terms:
+        return []
+    match = ' OR '.join('"' + token.replace('"', '""') + '"' for token in query_terms)
+    rows = connection.execute(f"""SELECT ch.chunk_id, bm25(chunks_fts)
+        {_CHUNK_SOURCE} JOIN chunks_fts ON ch.chunk_id=chunks_fts.rowid
+        WHERE chunks_fts MATCH ? AND {_READY_DOCUMENT} {scope}
+        ORDER BY bm25(chunks_fts), ch.chunk_id LIMIT ?""", (match, *params, MAX_SEARCH_CANDIDATES))
+    hits = [tuple(row) for row in rows]
+    return _include_legacy_language_hits(connection, hits, scope, params, literal_policy)
+
+
 def _dense_hits(connection, ids, params, scope, embedding, encoder, query_vector):
     # Corruption anywhere in the ready index invalidates dense/hybrid search.
     # Validate outside vectors in bounded batches, without fetching source text.
@@ -206,14 +218,63 @@ def _candidate_evidence(connection, hits_by_branch):
         ch.end_offset, ch.text, d.original_filename, d.metadata_json, d.source_url, d.document_version,
         p.text AS page_text, e.document_id AS evidence_document_id, e.identity_version, e.source_sha256,
         e.parser_spec_json, e.page_manifest_json, e.revision_id,
-        e.chunking_spec_json AS evidence_chunking_spec_json,
-        CASE WHEN json_extract(d.metadata_json, '$.source_format')='docx'
+        e.chunking_spec_json,
+        CASE WHEN json_extract(d.metadata_json, '$.source_format') != 'pdf'
              THEN json_extract(u.unit_json, '$.label') END AS source_section
         {_CHUNK_SOURCE}
         LEFT JOIN source_units u ON u.document_id=ch.document_id AND u.page_number=ch.page_number
         LEFT JOIN document_evidence e ON e.document_id=ch.document_id
         WHERE ch.chunk_id IN (SELECT value FROM json_each(?))''', (json.dumps(ids),))
     return {row['chunk_id']: dict(row) for row in rows}
+
+
+def _verified_branches(hits_by_branch, chunks_by_id, index_id):
+    """A chunk can rank twice in a hybrid search. Verify its source once; keep both ranks."""
+    profiles = {}
+    verified = {}
+    branches = {}
+    for branch_name, hits in hits_by_branch.items():
+        lexical = branch_name == 'lexical'
+        candidates = []
+        for rank, (chunk_id, score) in enumerate(hits, 1):
+            row = chunks_by_id[chunk_id]
+            bm25_score = score if lexical else None
+            if chunk_id not in verified:
+                doc = row['document_id']
+                if doc not in profiles:
+                    profiles[doc] = decode_profile(row)
+                source = candidate_record({**row, 'rank': bm25_score}, rank, profiles[doc])
+                if source['identity']['identity_status'] == 'invalid':
+                    raise ServiceError(409, 'SOURCE_IDENTITY_INVALID', '来源身份或页内位置不匹配，未返回引文。')
+                verified[chunk_id] = source
+
+            observation = {**verified[chunk_id], 'candidate_rank': rank, 'bm25_score': bm25_score}
+            if lexical and score is None:
+                observation['candidate_source'] = 'unindexed_exact_literal'
+            candidates.append({
+                **row, 'index_id': index_id, 'revision_id': observation['identity']['revision_id'],
+                'branch': branch_name, 'branch_rank': rank, 'raw_score': score,
+                'score_direction': 'lower' if lexical else 'higher', 'observed': observation,
+            })
+        branches[branch_name] = candidates
+    return branches
+
+
+def _select_fused(branches, chunks_by_id, token_count, trace):
+    ranked = rrf(branches)
+    pages = {(row['document_id'], row['page_number']): row['page_text'] for row in chunks_by_id.values()}
+    selected, decisions, evidence_tokens = select_spans(ranked, pages, token_count)
+    if trace is None:
+        return selected, []
+    trace['evidence_tokens'] = evidence_tokens
+    trace['branch_candidates'] = {
+        name: [{'chunk_id': c['chunk_id'], 'rank': c['branch_rank'], 'raw_score': c['raw_score']} for c in candidates]
+        for name, candidates in branches.items()
+    }
+    # select_spans produces one decision for each candidate in rank order.
+    observations = [{**row['observed'], **decision, 'fused_score': row['fused_score']}
+                    for row, decision in zip(ranked, decisions, strict=True)]
+    return selected, observations
 
 
 def _search(store, question, ids, mode, encoder, trace, snapshot=None, priority_question=None):
@@ -244,29 +305,21 @@ def _search(store, question, ids, mode, encoder, trace, snapshot=None, priority_
         query_terms = query_terms[:MAX_QUERY_TERMS]
         literal_policy = _literal_policy(question, query_terms, index_info['lexical']) if mode == 'lexical' else None
         hits_by_branch = {}
-        lexical_hits = []
         if mode != 'dense':
-            if query_terms:
-                match = ' OR '.join('"' + token.replace('"','""') + '"' for token in query_terms)
-                lexical_hits = [tuple(row) for row in connection.execute(f'''SELECT ch.chunk_id, bm25(chunks_fts)
-                    {_CHUNK_SOURCE} JOIN chunks_fts ON ch.chunk_id=chunks_fts.rowid
-                    WHERE chunks_fts MATCH ? AND {_READY_DOCUMENT} {scope}
-                    ORDER BY bm25(chunks_fts), ch.chunk_id LIMIT ?''', (match, *params, MAX_SEARCH_CANDIDATES))]
-                lexical_hits = _include_legacy_language_hits(connection, lexical_hits, scope, params, literal_policy)
-            hits_by_branch['lexical'] = lexical_hits
+            hits_by_branch['lexical'] = _bm25_hits(connection, query_terms, scope, params, literal_policy)
         if mode != 'lexical':
             hits_by_branch['dense'] = _dense_hits(connection, ids, params, scope, index_info['embedding'],
                                                   encoder, query_vector)
         chunks_by_id = _candidate_evidence(connection, hits_by_branch)
-    config = retrieval_spec(store.chunking, mode=mode, selection=store.selection,
-                            lexical=index_info['lexical'], active_chunking=index_info['chunking'])
-    if any(score is None for _, score in lexical_hits):
-        config['ordering'] = config['literal_policy']['legacy_completion_order']
-        config['branches']['lexical'] = {
-            'algorithm': 'sqlite_fts5_bm25_with_legacy_literal_completion',
-            'ordering': config['ordering'],
-        }
     if trace is not None:
+        config = retrieval_spec(store.chunking, mode=mode, selection=store.selection,
+                                lexical=index_info['lexical'], active_chunking=index_info['chunking'])
+        if any(score is None for _, score in hits_by_branch.get('lexical', ())):
+            config['ordering'] = config['literal_policy']['legacy_completion_order']
+            config['branches']['lexical'] = {
+                'algorithm': 'sqlite_fts5_bm25_with_legacy_literal_completion',
+                'ordering': config['ordering'],
+            }
         trace.update(config=config, config_sha256=fingerprint(config), index_id=index_info['index_id'],
                      snapshot_scope='single_active_index_sql_read_transaction', lexical_mode=index_info['lexical'],
                      query_terms=query_terms, query_input_tokens=query_token_counts, ready_document_count=ready_count,
@@ -274,78 +327,23 @@ def _search(store, question, ids, mode, encoder, trace, snapshot=None, priority_
     if mode == 'lexical' and not query_terms:
         return result([], clarification=True)
 
-    # 3. 为两路候选验证同一快照内的来源信息。
-    document_profiles = {}
-    branches = {}
-    for branch_name, hits in hits_by_branch.items():
-        verified_candidates = []
-        for rank, (chunk_id, score) in enumerate(hits, 1):
-            row = chunks_by_id[chunk_id]
-            ident = row['document_id']
-            if ident not in document_profiles:
-                profile_input = dict(row)
-                profile_input['chunking_spec_json'] = row['evidence_chunking_spec_json']
-                document_profiles[ident] = decode_profile(profile_input)
-
-            # 两路候选可能引用同一块：在副本上补字段，不修改共享的快照行。
-            candidate_input = dict(row)
-            candidate_input['rank'] = score if branch_name == 'lexical' else None
-            candidate_observation = candidate_record(candidate_input, rank, document_profiles[ident])
-            if branch_name == 'lexical' and score is None:
-                candidate_observation['candidate_source'] = 'unindexed_exact_literal'
-            identity = candidate_observation['identity']
-            if identity['identity_status'] == 'invalid':
-                raise ServiceError(409, 'SOURCE_IDENTITY_INVALID', '来源身份或页内位置不匹配，未返回引文。')
-
-            candidate = dict(row)
-            candidate.update(
-                index_id=index_info['index_id'], revision_id=identity['revision_id'],
-                raw_score=float(score) if score is not None else None,
-                score_direction='lower' if branch_name == 'lexical' else 'higher',
-                branch=branch_name, branch_rank=rank, observed=candidate_observation,
-            )
-            verified_candidates.append(candidate)
-        branches[branch_name] = verified_candidates
-
-    # 4. 词法模式按重叠词与互补规则选证据；向量/混合模式融合排名后按区间和预算选择。
+    # 3. 核验来源后按分支策略选原文。混合检索中同一块共享身份，保留各自的排名和分数。
+    branches = _verified_branches(hits_by_branch, chunks_by_id, index_info['index_id'])
     if mode == 'lexical':
-        selected_evidence, observations = select_lexical(branches['lexical'], query_terms, index_info['lexical'], store.selection,
-                                                        literal_policy=literal_policy)
+        selected_evidence, observations = select_lexical(
+            branches['lexical'], query_terms, index_info['lexical'], store.selection, literal_policy=literal_policy)
     else:
-        ranked_candidates = rrf(branches)
-        page_texts = {(r['document_id'],r['page_number']):r['page_text'] for r in chunks_by_id.values()}
-        selected_evidence, selection_decisions, evidence_tokens = select_spans(ranked_candidates, page_texts, encoder.token_count)
-        decisions_by_chunk = {item['chunk_id']: item for item in selection_decisions}
-        observations = []
-        for row in ranked_candidates:
-            decision = decisions_by_chunk[row['chunk_id']]
-            observation = dict(row['observed'])
-            observation.update(decision)
-            observation['fused_score'] = row['fused_score']
-            observations.append(observation)
-        if trace is not None:
-            branch_traces = {}
-            for branch_name, candidates in branches.items():
-                branch_traces[branch_name] = []
-                for candidate in candidates:
-                    branch_traces[branch_name].append({
-                        'chunk_id': candidate['chunk_id'],
-                        'rank': candidate['branch_rank'],
-                        'raw_score': candidate['raw_score'],
-                    })
-            trace.update(evidence_tokens=evidence_tokens, branch_candidates=branch_traces)
+        selected_evidence, observations = _select_fused(branches, chunks_by_id, encoder.token_count, trace)
 
-    # 5. 返回前复查删除状态；trace 只记录本次选择，引文仍来自已选原文块。
+    # 4. 返回前复查删除状态；trace 只记录本次选择，引文仍来自已选原文块。
     if store.has_deleted_documents({row['document_id'] for row in selected_evidence}):
         raise ServiceError(409, 'SOURCE_REVOKED', '来源已删除，请重新查询。')
     if trace is not None:
         trace['candidates'] = observations
-        snapshot = []
         selection_fields = {'decision', 'citation_id', 'overlap_terms', 'effective_overlap_terms', 'literal_match'}
-        for observation in observations:
-            snapshot.append({key: value for key, value in observation.items()
-                             if key not in selection_fields})
-        trace['candidate_snapshot_sha256'] = fingerprint(snapshot)
+        candidate_snapshot = [{key: value for key, value in observation.items() if key not in selection_fields}
+                              for observation in observations]
+        trace['candidate_snapshot_sha256'] = fingerprint(candidate_snapshot)
     return result(selected_evidence)
 
 

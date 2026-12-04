@@ -1,4 +1,4 @@
-import {$, esc, safeUrl, docTitle, isWordDocument, toast, rememberQuestion, history, clearHistory} from './ui.js';
+import {$, esc, safeUrl, docTitle, isStructuredDocument, toast, rememberQuestion, history, clearHistory} from './ui.js';
 import {api, jsonPost} from './http.js';
 import {strategyNames, toolActions, retryActions} from './tool-actions.js';
 
@@ -71,7 +71,7 @@ export function updateScope(records = scopeRecords) {
     $('#askScope').add(option);
   }
   if ([...$('#askScope').options].some(option => option.value === previous)) $('#askScope').value = previous;
-  const pdfs = ready.filter(doc => !isWordDocument(doc));
+  const pdfs = ready.filter(doc => !isStructuredDocument(doc));
   for (const side of ['A', 'B']) {
     const select = $('#compare' + side);
     if (!select) continue;
@@ -188,7 +188,7 @@ function citationPosition(citation) {
   const record = scopeRecords.find(doc => doc.document_id === citation.document_id)
     || (visitorDocument?.document_id === citation.document_id ? visitorDocument : null);
   if (citation.start_offset !== undefined && !record) return '原文位置 ' + citation.page_number;
-  return isWordDocument(record) ? '正文位置 ' + citation.page_number : '第 ' + citation.page_number + ' 页';
+  return isStructuredDocument(record) ? '正文位置 ' + citation.page_number : '第 ' + citation.page_number + ' 页';
 }
 function anchorPage(citation) {
   return `《${citation.document_title}》${citationPosition(citation)}`;
@@ -496,7 +496,21 @@ export async function runQuestion() {
       }
       if (sequence !== questionSequence) return;
       // 历史刷新只替换同一请求、同一会话的已确认结果；刷新失败或归属不符时保留当前答案。
-      if (saved && saved.id === payload.conversation_id) { conversation = saved; renderQuestionView(); }
+      if (saved && saved.id === payload.conversation_id) {
+        const localTurn = conversation.turns.at(-1);
+        const savedTurn = saved.turns.at(-1);
+        const live = result.generation?.agent;
+        const summary = savedTurn?.result?.generation?.agent;
+        // 后端已校验本轮完整来源。只给同一轮次的内存展示补回查询，重开历史仍用服务端摘要。
+        if (Array.isArray(live?.queries) && summary?.mode === 'agent' && saved.turns.length === conversation.turns.length
+            && localTurn.status === 'completed' && localTurn.result === result
+            && savedTurn.status === 'completed' && savedTurn.question === question && savedTurn.result.answer === result.answer
+            && Array.isArray(savedTurn.sources) && !turnUsesDocument(savedTurn, hooks.isUnavailable)) {
+          summary.queries = live.queries;
+          summary.max_queries = live.max_queries;
+        }
+        conversation = saved; renderQuestionView();
+      }
       else if (saved) toast('回答已完成，但历史归属不匹配；当前答案和引用已保留。');
     } else showPanel({kind:'result', result, submission});
     if (!payload.conversation_id && mode !== 'compare') rememberQuestion(question);

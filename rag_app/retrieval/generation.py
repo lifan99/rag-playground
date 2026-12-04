@@ -1,6 +1,7 @@
 """产品排障 prompt 与证据引用校验；模型传输统一由 ModelClient 负责。"""
 from __future__ import annotations
 
+import json
 import re
 from typing import NoReturn
 
@@ -65,7 +66,30 @@ def response_shape(result: object) -> dict:
     return result_shape
 
 
-def grounded_response(result: object, evidence: list[CitationData], *, allow_short: bool = False) -> SearchResult:
+def parse_grounded_answer(
+    content: str, evidence: list[CitationData], *, trace: dict | None = None,
+    invalid_json: str | None = None, allow_short: bool = False, allow_claims: bool = False,
+) -> tuple[dict, SearchResult]:
+    """解析模型最终输出，校验各条引用；诊断只记录结构，不记录模型原文。"""
+    try:
+        payload = json.loads(content)
+    except (ValueError, TypeError):
+        if invalid_json is not None:
+            raise ServiceError(502, "GENERATION_INVALID_OUTPUT", invalid_json) from None
+        raise InvalidGroundedResponse("response_not_json") from None
+
+    try:
+        answer = grounded_response(payload, evidence, allow_short=allow_short, allow_claims=allow_claims)
+    except InvalidGroundedResponse:
+        if trace is not None:
+            trace["validation_shape"] = response_shape(payload)
+        raise
+    return payload, answer
+
+
+def grounded_response(
+    result: object, evidence: list[CitationData], *, allow_short: bool = False, allow_claims: bool = False,
+) -> SearchResult:
     """校验结构与引用编号，再用已发送的本地证据构造回答。
 
     结构合法不证明答案被证据语义支持；真实模型的回答质量仍需单独评测。
@@ -80,6 +104,8 @@ def grounded_response(result: object, evidence: list[CitationData], *, allow_sho
 
     # 追问/证据不足可以正常返回，但不能夹带一份未校验的排障答案。
     if outcome in ("needs_clarification", "insufficient_evidence"):
+        if allow_claims and ("claims" in result or "short_answer" in result):
+            invalid("non_answer_has_sections")
         for field in ("possible_causes", "steps", "verification"):
             if result.get(field, []) != []:
                 invalid("non_answer_has_sections")
@@ -103,7 +129,7 @@ def grounded_response(result: object, evidence: list[CitationData], *, allow_sho
     if outcome != "answered":
         invalid("outcome_invalid")
 
-    # 短答和三段答案共用引用验证与重编号，只允许引用实际提供的证据。
+    # 每种回答结构都只引用实际发送的本地证据，按首次使用顺序重编号。
     evidence_by_id = {item["citation_id"]: item for item in evidence}
     used_citation_ids = []
     validated_sections = []
@@ -113,6 +139,12 @@ def grounded_response(result: object, evidence: list[CitationData], *, allow_sho
         ("verification", "验证方式"),
     )
     short = allow_short and "short_answer" in result
+    if allow_claims:
+        has_legacy_sections = any(field in result for field, _ in sections)
+        if sum(("claims" in result, "short_answer" in result, has_legacy_sections)) > 1:
+            invalid("mixed_answer_formats")
+        if "claims" in result:
+            sections = (("claims", ""),)
     if short:
         sections = (("short_answer", ""),)
     for field, heading in sections:
@@ -157,8 +189,9 @@ def grounded_response(result: object, evidence: list[CitationData], *, allow_sho
             for source_id in citation_ids:
                 display_id = display_id_by_source_id[source_id]
                 citation_labels.append(f"[{display_id}]")
-            bullets.append(("- " if heading else "") + text + " " + "".join(citation_labels))
-        rendered_sections.append("## " + heading + "\n" + "\n".join(bullets) if heading else bullets[0])
+            bullets.append(("" if short else "- ") + text + " " + "".join(citation_labels))
+        body = "\n".join(bullets)
+        rendered_sections.append("## " + heading + "\n" + body if heading else body)
 
     # 标题、物理页和 quote 一律取本地证据；仅在新的输出对象中替换展示编号。
     citations = []

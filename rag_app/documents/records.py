@@ -18,8 +18,9 @@ from hashlib import sha256
 from ..config import ChunkingSpec
 from .processing import parse_pdf
 from .word import parse_docx
+from .formats import ORIGINAL_MEDIA_TYPES, SUPPORTED_FORMATS_MESSAGE, original_suffix
 from ..lifecycle import DocumentBusy, gate_for
-from ..safe_paths import ORIGINAL_MEDIA_TYPES, absolute_path, identity, open_directory, original_suffix, unlink_originals
+from ..safe_paths import absolute_path, identity, open_directory, unlink_originals
 
 from pypdf.errors import DependencyError, PdfReadError
 
@@ -59,6 +60,15 @@ def log_failure(operation: str, ident: str, exc: Exception) -> None:
 
 def now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
+
+
+def insert_received_document(connection, ident, filename, byte_size, source_url, version, timestamp):
+    """普通上传和持久导入在各自的接收事务中创建同一种文档记录。"""
+    connection.execute(
+        "INSERT INTO documents(document_id,original_filename,byte_size,status,"
+        "source_url,document_version,created_at,updated_at) VALUES(?,?,?,'received',?,?,?,?)",
+        (ident, filename, byte_size, source_url, version, timestamp, timestamp),
+    )
 
 
 def document_id(value: str) -> str:
@@ -241,68 +251,97 @@ class Store:
             log_failure("ingest_verify_commit", ident, exc)
         raise ServiceError(503, "UPLOAD_COMMIT_UNCERTAIN", "解析提交结果未确认，原件已保留，请按文档 ID 核对。", ident)
 
+    def _save_and_parse_original(self, content, ident, suffix):
+        partial_path = self.originals / (ident + ".part")
+        original_path = self.originals / (ident + suffix)
+        try:
+            with partial_path.open("xb") as stream:
+                stream.write(content)
+            # 独占创建和硬链接都拒绝覆盖已有原件。
+            os.link(partial_path, original_path)
+            partial_path.unlink()
+        except OSError as exc:
+            log_failure("ingest_save_original", ident, exc)
+            raise ServiceError(500, "SAVE_FAILED", "原文件保存失败。", ident) from None
+        try:
+            parser = {".pdf": parse_pdf, ".docx": parse_docx}.get(suffix)
+            if parser is None:
+                from .structured import parse_structured
+                parsed = parse_structured(original_path, suffix)
+            else:
+                parsed = parser(original_path)
+            quality_counts = Counter(unit["quality"] for unit in parsed.units)
+            metadata = {
+                "source_format": suffix[1:],
+                "source_path": f"data/originals/{ident}{suffix}",
+                "total_pages": len(parsed.pages),
+                "title": parsed.title,
+                "author": parsed.author,
+                "quality_counts": dict(quality_counts),
+            }
+        except (DependencyError, ImportError) as exc:
+            log_failure("ingest_parse", ident, exc)
+            raise ServiceError(500, "INTERNAL_ERROR", "解析环境缺少必要依赖。", ident) from None
+        except OSError as exc:
+            log_failure("ingest_parse", ident, exc)
+            raise ServiceError(500, "INTERNAL_ERROR", "已保存文件无法读取。", ident) from None
+        except (PdfReadError, ValueError, TypeError, KeyError, IndexError) as exc:
+            log_failure("ingest_parse", ident, exc)
+            raise ServiceError(422, "PARSE_FAILED", f"无法解析此 {suffix[1:].upper()}，请核对格式或加密状态。", ident) from None
+        if not parsed.text and suffix == ".pdf" and not (quality_counts["needs_ocr"] or quality_counts["review"]):
+            raise ServiceError(422, "NO_TEXT", "PDF 没有可提取的正文或已识别的图像。", ident)
+        return parsed, metadata
+
+    def _record_upload_failure(self, ident, exc, intent):
+        if not isinstance(exc, ServiceError):
+            log_failure("ingest", ident, exc)
+        # 已明确分类的业务错误原样保留；存储错误和意外错误分别给出可定位的失败原因。
+        if isinstance(exc, ServiceError):
+            error = exc
+        elif isinstance(exc, sqlite3.Error):
+            error = ServiceError(503, "PERSIST_FAILED", "正文持久化失败。", ident)
+        else:
+            error = ServiceError(500, "INTERNAL_ERROR", "文档处理失败。", ident)
+        error.message += self._cleanup_failed_upload(ident)
+        try:
+            with self.connection() as connection:
+                connection.execute("DELETE FROM pages WHERE document_id=?", (ident,))
+                connection.execute(
+                    "UPDATE documents SET status='failed',text=NULL,metadata_json=NULL,"
+                    "error_code=?,error_message=?,updated_at=? WHERE document_id=?",
+                    (error.code, error.message, now(), ident),
+                )
+                if intent is not None:
+                    intent.failed(connection, error.code)
+        except sqlite3.Error as exc:
+            log_failure("ingest_persist_failure", ident, exc)
+            error.message += " 失败状态暂时无法保存，请按 ID 查询确认；修复存储故障后停止服务并通过单进程启动器重启恢复。"
+        return error
+
     @document_operation
     def ingest(self, content: bytes, filename: str, source_url: str | None = None,
                version: str | None = None, *, _intent=None) -> dict[str, Any]:
-        # 先留下可查询的接收记录；后续失败也能用这个 ID 定位。
+        """留下接收记录，保存并解析原件，再一次提交页、来源和解析终态。"""
         suffix = original_suffix(filename)
         if suffix is None:
-            raise ServiceError(415, "UNSUPPORTED_FILE", "请选择 PDF 或 DOCX 文件。")
+            raise ServiceError(415, "UNSUPPORTED_FILE", SUPPORTED_FORMATS_MESSAGE)
         ident = _intent.document_id if _intent is not None else str(uuid4())
-        timestamp = now()
         if _intent is None:
             try:
                 with self.connection() as connection:
-                    connection.execute(
-                        "INSERT INTO documents(document_id, original_filename, byte_size, status, "
-                        "source_url, document_version, created_at, updated_at) VALUES(?,?,?,'received',?,?,?,?)",
-                        (ident, filename, len(content), source_url, version, timestamp, timestamp),
-                    )
+                    insert_received_document(connection, ident, filename, len(content), source_url, version, now())
             except sqlite3.Error as exc:
                 log_failure("ingest_create_record", ident, exc)
                 raise ServiceError(503, "PERSIST_FAILED", "无法创建文档记录，请稍后重试。", ident) from None
 
-        # 保存原件后再解析；文件与数据库不能共用事务，失败时在下方统一清理。
-        parse_commit_started = False
+        try:
+            parsed, metadata = self._save_and_parse_original(content, ident, suffix)
+        except Exception as exc:
+            raise self._record_upload_failure(ident, exc, _intent) from None
+
+        status = "parsed" if parsed.text else "needs_review"
         revision_id = None
         try:
-            partial_path = self.originals / (ident + ".part")
-            original_path = self.originals / (ident + suffix)
-            try:
-                with partial_path.open("xb") as stream:
-                    stream.write(content)
-                # 独占创建和硬链接都拒绝覆盖已有原件。
-                os.link(partial_path, original_path)
-                partial_path.unlink()
-            except OSError as exc:
-                log_failure("ingest_save_original", ident, exc)
-                raise ServiceError(500, "SAVE_FAILED", "原文件保存失败。", ident) from None
-            try:
-                parsed = parse_docx(original_path) if suffix == ".docx" else parse_pdf(original_path)
-                quality_counts = Counter(unit["quality"] for unit in parsed.units)
-                metadata = {
-                    "source_format": suffix[1:],
-                    "source_path": f"data/originals/{ident}{suffix}",
-                    "total_pages": len(parsed.pages),
-                    "title": parsed.title,
-                    "author": parsed.author,
-                    "quality_counts": dict(quality_counts),
-                }
-            except DependencyError as exc:
-                log_failure("ingest_parse", ident, exc)
-                raise ServiceError(500, "INTERNAL_ERROR", "解析环境缺少必要依赖。", ident) from None
-            except OSError as exc:
-                log_failure("ingest_parse", ident, exc)
-                raise ServiceError(500, "INTERNAL_ERROR", "已保存文件无法读取。", ident) from None
-            except (PdfReadError, ValueError, TypeError, KeyError, IndexError) as exc:
-                log_failure("ingest_parse", ident, exc)
-                raise ServiceError(422, "PARSE_FAILED", f"无法解析此 {suffix[1:].upper()}，请核对格式或加密状态。", ident) from None
-            status = "parsed" if parsed.text else "needs_review"
-            if not parsed.text and suffix == ".pdf" and not (quality_counts["needs_ocr"] or quality_counts["review"]):
-                raise ServiceError(422, "NO_TEXT", "PDF 没有可提取的正文或已识别的图像。", ident)
-
-            # 页文本、来源指纹和 parsed 状态一起提交，不能留下半份解析结果。
-            parse_commit_started = True
             with self.connection() as connection:
                 connection.executemany(
                     "INSERT INTO pages VALUES(?,?,?)",
@@ -327,43 +366,16 @@ class Store:
                 )
                 if _intent is not None:
                     # 解析结果与待投递回执共用本事务，任务入队由提交后的发布流程负责。
-                    if status == "needs_review":
-                        _intent.needs_review(connection, revision_id)
-                    else:
-                        _intent.parsed(connection, revision_id)
+                    _intent.store_parse_result(connection, status, revision_id)
         except Exception as exc:
-            if _intent is None and parse_commit_started:
+            # 数据库可能已提交；独立读取能够确认回滚后，才允许清理原件。
+            if _intent is None:
                 result = self._ordinary_parse_result_after_error(ident, status, revision_id, len(parsed.pages))
                 if result is not None:
                     return result
-            if _intent is not None and parse_commit_started and _intent.committed():
-                # 提交报错不等于回滚：必须重新读库确认解析和回执是否已一起提交。
-                # 已提交或无法确认时都保留原件，不能按普通上传失败清理。
+            elif _intent.committed():
                 return self.get(ident, include_text=False)
-            if not isinstance(exc, ServiceError):
-                log_failure("ingest", ident, exc)
-            # 已明确分类的业务错误原样保留；存储错误和意外错误分别给出可定位的失败原因。
-            if isinstance(exc, ServiceError):
-                error = exc
-            elif isinstance(exc, sqlite3.Error):
-                error = ServiceError(503, "PERSIST_FAILED", "正文持久化失败。", ident)
-            else:
-                error = ServiceError(500, "INTERNAL_ERROR", "文档处理失败。", ident)
-            error.message += self._cleanup_failed_upload(ident)
-            try:
-                with self.connection() as connection:
-                    connection.execute("DELETE FROM pages WHERE document_id=?", (ident,))
-                    connection.execute(
-                        "UPDATE documents SET status='failed',text=NULL,metadata_json=NULL,"
-                        "error_code=?,error_message=?,updated_at=? WHERE document_id=?",
-                        (error.code, error.message, now(), ident),
-                    )
-                    if _intent is not None:
-                        _intent.failed(connection, error.code)
-            except sqlite3.Error as exc:
-                log_failure("ingest_persist_failure", ident, exc)
-                error.message += " 失败状态暂时无法保存，请按 ID 查询确认；修复存储故障后停止服务并通过单进程启动器重启恢复。"
-            raise error from None
+            raise self._record_upload_failure(ident, exc, _intent) from None
 
         # 此时解析已提交；只读结果失败不应触发原件清理或把成功记录改为失败。
         try:
@@ -498,7 +510,7 @@ class Store:
                 'document_version': document['provenance']['document_version'],
                 'page_number': number, 'quote': text[max(0, offset - _FIND_CONTEXT_CHARS):end + _FIND_CONTEXT_CHARS],
                 'source_url': document['provenance']['source_url'],
-                'section': page['source_unit']['label'] if document['metadata']['source_format'] == 'docx' else None}
+                'section': page['source_unit']['label'] if document['metadata']['source_format'] != 'pdf' else None}
 
     @document_operation
     def page(self, ident: str, number: int) -> dict[str, Any]:
@@ -549,43 +561,47 @@ class Store:
             return [row[0] for row in c.execute("SELECT document_id FROM document_deletions WHERE state='pending' AND document_id>? ORDER BY document_id LIMIT ?", (after, limit))]
 
     def delete(self, ident: str, purge_traces) -> dict[str, Any]:
+        """首次删除、同 ID 重试和启动恢复都从这里取得同一把独占锁。"""
         ident = document_id(ident)
         try:
             with self.gate.exclusive():
-                return self._delete(ident, purge_traces)
+                already_deleted = self._quarantine_for_deletion(ident) == "complete"
+                if not already_deleted:
+                    self._finish_pending_deletion(ident, purge_traces)
         except DocumentBusy:
             raise ServiceError(409, "DOCUMENT_BUSY", "文档处理、查询或原件读取正在进行，请稍后重试删除。", ident) from None
+        return {"document_id": ident, "status": "deleted", "already_deleted": already_deleted}
 
-    def _delete(self, ident: str, purge_traces) -> dict[str, Any]:
-        # 先在一个事务里记下删除意图并撤下正文与索引，再清理数据库外的原件和 trace。
-        # pending 也表示不可查询；后续清理失败只能继续删除，不能恢复旧内容。
+    def _quarantine_for_deletion(self, ident: str) -> str:
+        """返回已提交的删除状态。pending 和原文、索引的撤下一起提交。"""
+        from ..upload_intents import tombstone
+
         try:
             with self.connection() as connection:
                 connection.execute("BEGIN IMMEDIATE")
-                deletion_intent = connection.execute(
+                intent = connection.execute(
                     "SELECT state FROM document_deletions WHERE document_id=?", (ident,)
                 ).fetchone()
-                if deletion_intent and deletion_intent[0] == "complete":
-                    from ..upload_intents import tombstone
-                    tombstone(connection, ident)
-                    return {"document_id": ident, "status": "deleted", "already_deleted": True}
-                document_state = connection.execute(
-                    "SELECT status,index_status FROM documents WHERE document_id=?", (ident,)
-                ).fetchone()
-                if not deletion_intent:
-                    if document_state is None:
+                if intent is None:
+                    document = connection.execute(
+                        "SELECT status,index_status FROM documents WHERE document_id=?", (ident,)
+                    ).fetchone()
+                    if document is None:
                         raise ServiceError(404, "DOCUMENT_NOT_FOUND", "文档不存在。", ident)
-                    if document_state["status"] == "received" or document_state["index_status"] == "indexing":
+                    if document["status"] == "received" or document["index_status"] == "indexing":
                         raise ServiceError(409, "DOCUMENT_BUSY", "文档正在处理或索引，请完成后重试删除。", ident)
                     deleted_at = now()
                     connection.execute(
                         "INSERT INTO document_deletions VALUES(?,'pending',?,?)",
                         (ident, deleted_at, deleted_at),
                     )
-                from ..upload_intents import tombstone
-                tombstone(connection, ident)
 
-                # FTS 清理还需要块 ID，必须先于 chunks；向量随块行一起删除。
+                # 已完成的重复请求也要撤下关联上传回执。
+                tombstone(connection, ident)
+                if intent is not None and intent["state"] == "complete":
+                    return "complete"
+
+                # 首次与 pending 重试都撤下同一份文档。FTS 先用块 ID 清理，向量随块删除。
                 connection.execute(
                     "DELETE FROM chunks_fts WHERE rowid IN (SELECT chunk_id FROM chunks WHERE document_id=?)",
                     (ident,),
@@ -605,11 +621,13 @@ class Store:
         except sqlite3.Error as exc:
             log_failure("delete_prepare", ident, exc)
             raise ServiceError(503, "DELETE_FAILED", "删除未确认完成，请刷新状态后使用相同文档 ID 重试。", ident) from None
+        return "pending"
+
+    def _finish_pending_deletion(self, ident: str, purge_traces) -> None:
+        # 此时 pending 已阻断来源访问及晚到的 trace。外部清理可在同一 ID 上重复执行。
         try:
-            # trace 清理与写入共用锁；晚到的写入还会检查删除记录，避免已删内容重新出现。
             purge_traces(ident)
             unlink_originals(self.root, self._root_identity, self._originals_identity, ident)
-            # 外部清理全部成功才标记 complete；失败保留 pending，允许同一 ID 重试。
             with self.connection() as connection:
                 connection.execute("BEGIN IMMEDIATE")
                 connection.execute("DELETE FROM documents WHERE document_id=?", (ident,))
@@ -620,5 +638,3 @@ class Store:
         except Exception as exc:
             log_failure("delete_finish", ident, exc)
             raise ServiceError(503, "DELETE_PENDING", "文档已撤下，但删除尚未全部完成。请使用相同文档 ID 重试删除。", ident) from None
-        return {"document_id": ident, "status": "deleted", "already_deleted": False}
-

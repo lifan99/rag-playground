@@ -7,10 +7,10 @@ retrieve_evidence 是 /search 的入口，只返回原文证据，不进入生�
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import time
 from collections.abc import Awaitable, Callable
+from contextlib import contextmanager
 from copy import deepcopy
 from functools import partial
 from typing import Any
@@ -20,9 +20,11 @@ from anyio import to_thread
 from .contracts import AskResult, CitationData, RetrievalEncoder, RetrievalMode, SearchResult
 from .documents.records import Store
 from .errors import ServiceError
+from .lifecycle import ReadTimeout, read_before_deadline
 from .model_session import ModelConfig, ModelSessionStore
 from .retrieval.context import messages_for, prepare_context
-from .retrieval.generation import InvalidGroundedResponse, grounded_response, response_shape
+from .retrieval.evidence_agent import agent_state, generate_evidence_answer
+from .retrieval.generation import InvalidGroundedResponse, parse_grounded_answer
 from .retrieval.model_call import ModelCallResult, ModelClient, cancellable_call
 from .retrieval.search import search as search_documents
 from .tracing import QueryTrace
@@ -49,110 +51,99 @@ async def answer_question(
     anchor_citation: CitationData | None = None,
     is_disconnected: Callable[[], Awaitable[bool]] | None = None,
 ) -> AskResult:
-    """执行一次问答，负责会话占用/释放和最终业务、trace 状态。
-
-    API 层负责输入校验和 HTTP 错误转换；本函数让失败继续向上传播。
-    模拟测试只替换 model_client 的传输，仍经过相同的预算和引用校验。
-    """
-    # 1. 时限从检索前开始。这里只读取配置的时限，不验证版本、不续期或占用会话。
+    """先取本轮能用的原文。有证据才占用模型会话；每种回答协议只在这里选一次。"""
     started = time.monotonic()
     deadline = started + min(60, sessions.request_timeout(session_id))
-    # 只取最近两次用户问题补充追问主题；历史助手答案不参与检索拼接，避免旧结论影响召回。
-    prior_questions = [m.content for m in (conversation_messages or []) if m.type == 'human'][-2:]
+    history_questions = [m.content for m in (conversation_messages or []) if m.type == 'human'][-2:]
     if anchor_citation is not None:
-        # 指定旧引文时，当前追问只在这份资料里补查，避免最近聊过的另一份手册抢占证据。
         document_ids = [anchor_citation['document_id']]
-        prior_questions = []
+        history_questions = []
         trace.record['retrieval']['source_anchor'] = {
             'document_id': anchor_citation['document_id'], 'page_number': anchor_citation['page_number'],
         }
-    retrieval_question = '\n'.join([*prior_questions, question])
-    # 只在词法选词时优先保留本轮问题，向量检索仍使用完整的追问上下文。
-    priority = question if prior_questions and generation_strategy in ('fixed', 'fixed_retry', 'agent') and mode != 'dense' else None
-    snapshot = {} if generation_strategy == 'fixed_retry' else None
-    evidence = await _retrieve_before_deadline(
-        retrieval_question, document_ids, mode=mode, store=store, encoder=encoder,
-        trace=trace, deadline=deadline, **({"snapshot": snapshot} if snapshot is not None else {}),
-        **({"priority_question": priority} if priority is not None else {}),
-    )
+    query = '\n'.join([*history_questions, question])
+    priority = question if history_questions and mode != 'dense' and generation_strategy != 'tools' else None
+    snapshot = {} if generation_strategy in ('agent', 'fixed_retry') else None
+    retrieve = partial(_retrieve_before_deadline, mode=mode, store=store, encoder=encoder)
+    evidence = await retrieve(query, document_ids, trace=trace, deadline=deadline,
+                              priority_question=priority, snapshot=snapshot)
     retrieval_ms = (time.monotonic() - started) * 1000
-    record = trace.record
-    if evidence["outcome"] != "evidence_found" and anchor_citation is None:
-        # 无证据时不要求模型配置；业务响应与诊断状态的名称各按已有契约保留。
-        record["generation"]["status"] = "not_run_no_evidence"
-        result: AskResult = {**evidence, "generation": {"status": "not_called"}}
-        if generation_strategy == 'fixed_retry':
-            result['generation']['retry'] = {'performed': False, 'model_requests': 0, 'stop_reason': 'needs_clarification' if evidence['outcome'] == 'needs_clarification' else 'no_initial_evidence'}
-            record['generation']['retry'] = result['generation']['retry']
-        elif generation_strategy in ('tools', 'agent'):
-            rounds, tools = (2, 1) if generation_strategy == 'tools' else (3, 3)
-            state = {'mode': generation_strategy, 'model_rounds': 0, 'tool_calls': 0,
-                     'max_model_rounds': rounds, 'max_tool_calls': tools, 'actions': [],
-                     'stop_reason': 'needs_clarification' if evidence['outcome'] == 'needs_clarification' else 'no_evidence'}
-            result['generation']['agent'] = state
-            record['generation']['agent'] = state
-        record["business_response"] = result
+    citations = _current_citations(evidence['citations'], anchor_citation)
+    if not citations:
+        metadata = _no_evidence_metadata(generation_strategy, evidence['outcome'], query)
+        result = {**evidence, 'generation': metadata}
+        trace.record['generation'].update(metadata, status='not_run_no_evidence')
+        trace.record['business_response'] = result
         return result
 
-    # 2. 有证据才检查生成开关，并原子比较 revision、占用会话。
-    # acquire 返回本次固定的配置快照与取消信号；不在这里重新校验或猜测新版本。
-    if not generation_enabled:
-        raise ServiceError(503, "GENERATION_NOT_CONFIGURED", "生成总开关尚未启用；保存配置不会打开它。")
-    config, cancel_event = sessions.acquire(session_id, expected_revision)
-    generation_trace = record["generation"]
-    generation_trace.update(status="running", attempted=False, execution_kind="not_called",
-                            cost=None, cost_status="unknown")
-    try:
-        # 3. 生成步骤只使用已取得的配置。失败照常抛出，不能返回半份成功结果。
-        common = dict(config=config, cancel_event=cancel_event, model_client=model_client,
-                      generation_trace=generation_trace, started=started, deadline=deadline,
-                      retrieval_ms=retrieval_ms, is_disconnected=is_disconnected)
-        if conversation_messages:
-            common['conversation_messages'] = conversation_messages
+    generation = trace.record['generation']
+    with _model_session(sessions, session_id, expected_revision, generation_enabled, generation) as (config, cancel):
+        model = dict(config=config, cancel_event=cancel, model_client=model_client, generation_trace=generation,
+                     started=started, deadline=deadline, retrieval_ms=retrieval_ms, is_disconnected=is_disconnected,
+                     conversation_messages=conversation_messages)
         if generation_strategy == 'fixed':
-            citations: list[CitationData] = evidence['citations']
-            if anchor_citation is not None:
-                # 历史的显示编号仅在旧轮有效。本轮把所选原文固定为 [1]，同文档补充原文另行编号。
-                focused: list[CitationData] = [{**anchor_citation, 'citation_id': 1}]
-                for citation in citations:
-                    if citation['page_number'] == anchor_citation['page_number'] and citation['quote'] == anchor_citation['quote']:
-                        continue
-                    focused.append({**citation, 'citation_id': len(focused) + 1})
-                citations = focused
-            result = await _generate_answer(question, citations, source_followup=anchor_citation is not None, **common)
+            result = await _generate_answer(question, citations, source_followup=anchor_citation is not None, **model)
+        elif generation_strategy == 'agent':
+            result = await generate_evidence_answer(question, query, citations, snapshot, retrieve=retrieve, trace=trace, **model)
         elif generation_strategy == 'fixed_retry':
             from .retrieval.fixed_retry import generate_with_retry
-            result = await generate_with_retry(question, evidence['citations'], snapshot,
-                retrieve=_retrieve_before_deadline, trace=trace, store=store, mode=mode, encoder=encoder, **common)
-        else:
-            # Optional dependency is loaded only for an explicitly selected tool mode.
+            result = await generate_with_retry(question, citations, snapshot, retrieve=retrieve, trace=trace, **model)
+        else:  # 'tools' 是工作台保留的原生读页/检索协议。
             from .retrieval.tool_loop import generate_with_tools
-            result = await generate_with_tools(
-                question, evidence["citations"], document_ids, strategy=generation_strategy,
-                store=store, mode=mode, encoder=encoder, **common)
+            result = await generate_with_tools(question, citations, document_ids, store=store, mode=mode, encoder=encoder, **model)
+
+    generation.update(result['generation'], response=result)
+    kind = result['generation']['execution_kind']
+    trace.record['evaluation'].update(kind='model_' + kind, generated_answer=result['answer'],
+                                      eligible_for_live_answer_evaluation=kind == 'live' and result['outcome'] == 'answered')
+    trace.record['business_response'] = result
+    return result
+
+
+def _current_citations(retrieved, anchor):
+    """普通问答使用当前命中。指定原文的追问以该段为 [1]，同文档其他原文接在后面。"""
+    if anchor is None:
+        return retrieved
+    citations = [{**anchor, 'citation_id': 1}]
+    for item in retrieved:
+        if (item['page_number'], item['quote']) != (anchor['page_number'], anchor['quote']):
+            citations.append({**item, 'citation_id': len(citations) + 1})
+    return citations
+
+
+def _no_evidence_metadata(strategy, outcome, query):
+    """各版本工作台和历史记录约定的“没有调用模型”回执。"""
+    metadata = {'status': 'not_called'}
+    if strategy == 'fixed_retry':
+        reason = 'needs_clarification' if outcome == 'needs_clarification' else 'no_initial_evidence'
+        metadata['retry'] = {'performed': False, 'model_requests': 0, 'stop_reason': reason}
+    elif strategy in ('agent', 'tools'):
+        state = agent_state(query) if strategy == 'agent' else {
+            'mode': 'tools', 'model_rounds': 0, 'tool_calls': 0,
+            'max_model_rounds': 2, 'max_tool_calls': 1, 'actions': [],
+        }
+        state['stop_reason'] = 'needs_clarification' if outcome == 'needs_clarification' else 'no_evidence'
+        metadata['agent'] = state
+    return metadata
+
+
+@contextmanager
+def _model_session(sessions, session_id, expected_revision, enabled, generation):
+    """每轮使用一个经版本核对的配置，直到生成结束、失败或取消。"""
+    if not enabled:
+        raise ServiceError(503, "GENERATION_NOT_CONFIGURED", "生成总开关尚未启用；保存配置不会打开它。")
+    config, cancel = sessions.acquire(session_id, expected_revision)
+    try:
+        generation.update(status='running', attempted=False, execution_kind='not_called', cost=None, cost_status='unknown')
+        yield config, cancel
     except ServiceError as error:
-        generation_trace.update(
-            status="cancelled" if error.code == "MODEL_CALL_CANCELLED" else "failed",
-            error_code=error.code, cost=None, cost_status="unknown",
-        )
+        generation.update(status='cancelled' if error.code == 'MODEL_CALL_CANCELLED' else 'failed',
+                          error_code=error.code, cost=None, cost_status='unknown')
         if isinstance(error, InvalidGroundedResponse):
-            # 只记校验器给出的固定原因，不记录未通过校验的模型原文。
-            generation_trace["validation_reason"] = error.reason
+            generation['validation_reason'] = error.reason
         raise
     finally:
-        # 包括任务取消、预算失败和输出不合法。会话已被清除/替换时，release 不会动新配置。
         sessions.release(session_id, config)
-
-    # 4. 保存正常完成的业务响应；仅 live 且 answered 标为可评测，本处不执行评分。
-    metadata = result["generation"]
-    generation_trace.update(metadata, response=result)
-    execution_kind = metadata["execution_kind"]
-    record["evaluation"].update(
-        kind="model_" + execution_kind, generated_answer=result["answer"],
-        eligible_for_live_answer_evaluation=execution_kind == "live" and result["outcome"] == "answered",
-    )
-    record["business_response"] = result
-    return result
 
 
 async def retrieve_evidence(
@@ -233,16 +224,9 @@ async def _generate_answer(
     generation_trace.update(call_result.metadata)
 
     validation_started = time.monotonic()
-    try:
-        payload = json.loads(call_result.content)
-    except (ValueError, TypeError):
-        raise ServiceError(502, "GENERATION_INVALID_OUTPUT", "生成文本不是合法 JSON。") from None
-    # 只允许引用实际发送的证据；页码、标题和 quote 从本地证据取，不能相信模型自报。
-    try:
-        answer = grounded_response(payload, sent_citations, allow_short=source_followup)
-    except InvalidGroundedResponse:
-        generation_trace["validation_shape"] = response_shape(payload)
-        raise
+    _, answer = parse_grounded_answer(
+        call_result.content, sent_citations, trace=generation_trace, allow_short=source_followup,
+        invalid_json='生成文本不是合法 JSON。')
     metadata = {
         **call_result.metadata, "status": "completed",
         "retrieval_ms": round(retrieval_ms, 3),
@@ -269,47 +253,23 @@ async def _retrieve_before_deadline(
     """在绝对截止时刻前等待检索；停止等待后，读取线程仍负责自己的结束清理。"""
     # 线程只能写副本。超时响应归档后，迟到读取不能再把 trace 改成成功。
     snapshot_trace = deepcopy(trace.record["retrieval"])
-    # 在提交前占用门禁：连排队期间都不能允许删除/重建抢先通过。
-    store.gate.enter()
+    options = {}
+    if snapshot is not None:
+        options['snapshot'] = snapshot
+    if priority_question is not None:
+        options['priority_question'] = priority_question
+    read = partial(search_documents, store, question, document_ids, mode=mode, encoder=encoder,
+                   trace=snapshot_trace, **options)
 
-    def read_snapshot() -> SearchResult:
-        try:
-            return search_documents(store, question, document_ids,
-                                    mode=mode, encoder=encoder, trace=snapshot_trace,
-                                    **({"snapshot": snapshot} if snapshot is not None else {}),
-                                    **({"priority_question": priority_question} if priority_question is not None else {}))
-        finally:
-            # 不能放在外层 await 的 finally：请求先超时，线程却可能仍在读资料。
-            store.gate.leave()
-
-    try:
-        retrieval_future = asyncio.get_running_loop().run_in_executor(None, read_snapshot)
-    except BaseException:
-        # 提交本身失败，线程没有接手门禁；由提交方释放后原样抛出，包括取消。
-        store.gate.leave()
-        raise
-
-    def log_late_failure(done: asyncio.Future[SearchResult]) -> None:
-        # 已放弃等待的异常仍需被取出并定位；成功结果和 trace 副本都不再发布。
-        if done.cancelled():
-            return
-        error = done.exception()
-        if error is not None:
-            # 这里关联的是查询，不是文档；异常消息可能含正文或凭据，不能写入日志。
-            logger.error("operation=late_retrieval trace_id=%s exception_type=%s",
-                         trace.ident, type(error).__name__)
+    def log_late_failure(error):
+        logger.error("operation=late_retrieval trace_id=%s exception_type=%s",
+                     trace.ident, type(error).__name__)
 
     try:
-        async with asyncio.timeout_at(deadline):
-            # shield 保留底层 future；它不延长请求时限，也不表示取消了线程。
-            result = await asyncio.shield(retrieval_future)
-    except TimeoutError:
-        retrieval_future.add_done_callback(log_late_failure)
+        result = await read_before_deadline(store, read, deadline, on_late_error=log_late_failure)
+    except ReadTimeout:
         trace.record["retrieval"].update(status="failed", error_code="UPSTREAM_TIMEOUT")
         raise ServiceError(504, "UPSTREAM_TIMEOUT", "检索等待超过请求总时限；底层读取可能仍在结束，不会发送本次模型请求。") from None
-    except asyncio.CancelledError:
-        retrieval_future.add_done_callback(log_late_failure)
-        raise
     # 只有仍被等待的成功结果，才替换原 trace 中的检索部分。
     trace.record["retrieval"] = snapshot_trace
     trace.record["retrieval"].update(status="completed", result=result)

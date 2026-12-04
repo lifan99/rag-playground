@@ -74,7 +74,8 @@ endcmap"""
             path = Path(directory) / 'replacement.pdf'
             writer.write(path)
             parsed = parse_pdf(path)
-        self.assertEqual(parsed.pages, [(1, '\ufffd19')])
+        self.assertEqual(parsed.pages, [(1, '')])
+        self.assertEqual(parsed.units[0]['preview_text'], '\ufffd19')
         self.assertEqual(parsed.units[0]['quality'], 'review')
         self.assertEqual(parsed.units[0]['reason'], 'replacement_character')
 

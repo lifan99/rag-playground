@@ -11,7 +11,7 @@ from pathlib import Path
 import sqlite3
 from uuid import UUID, uuid4, uuid5, NAMESPACE_URL
 
-from .documents.records import document_id, now
+from .documents.records import document_id, insert_received_document, now
 from .errors import ServiceError
 from .job_payload import matches_http_job
 from .jobs import JobConflict, _decode_payload
@@ -21,8 +21,6 @@ STATES = {'receiving', 'parse_failed', 'upload_interrupted', 'pending', 'publish
           'published', 'dispatch_uncertain', 'needs_review', 'deleted'}
 PARSED_STATES = {'pending', 'publishing', 'published', 'dispatch_uncertain'}
 STORED_STATES = PARSED_STATES | {'needs_review'}
-COLUMNS = ('request_id', 'document_id', 'job_id', 'policy_version', 'request_fingerprint',
-           'source_revision_id', 'state', 'error_code', 'created_at', 'updated_at')
 COLUMN_SCHEMA = (
     (0, 'request_id', 'TEXT', 0, None, 1),
     (1, 'document_id', 'TEXT', 1, None, 0),
@@ -187,16 +185,11 @@ def validate_existing(connection):
 
 class Reservation:
     """Store hook for the two transactions; never opens a jobs connection."""
-    def __init__(self, owner, row):
-        self.owner, self.request_id, self.document_id = owner, row['request_id'], row['document_id']
+    def __init__(self, owner, request_id, document_id):
+        self.owner, self.request_id, self.document_id = owner, request_id, document_id
 
-    def parsed(self, connection, revision):
-        self._store_revision(connection, revision, 'pending')
-
-    def needs_review(self, connection, revision):
-        self._store_revision(connection, revision, 'needs_review')
-
-    def _store_revision(self, connection, revision, state):
+    def store_parse_result(self, connection, status, revision):
+        state = {'parsed': 'pending', 'needs_review': 'needs_review'}[status]
         changed = connection.execute("""UPDATE upload_intents SET state=?,source_revision_id=?,
             error_code=NULL,updated_at=? WHERE request_id=? AND state='receiving'""",
             (state, revision, now(), self.request_id)).rowcount
@@ -226,6 +219,18 @@ class Reservation:
         except (sqlite3.Error, OSError, ServiceError):
             pass
         raise ServiceError(503, 'UPLOAD_COMMIT_UNCERTAIN', '解析提交结果未确认，原件与回执已保留，请按请求 ID 核对。', self.document_id)
+
+
+def _job_receipt_error(row, lookup):
+    """A failed lookup must block a new enqueue for the same reason shown on the receipt."""
+    document = row['document_id']
+    if lookup == 'conflict':
+        return ServiceError(409, 'JOB_CONFLICT', '任务回执未确认，不能重新发布。', document)
+    if lookup == 'unavailable':
+        return ServiceError(503, 'JOB_RECEIPT_UNAVAILABLE', '任务回执未确认，不能重新发布。', document)
+    if lookup == 'missing' and row['state'] == 'published':
+        return ServiceError(409, 'JOB_RECEIPT_MISSING', '已接受任务的历史缺失，请先恢复或核对任务记录。', document)
+    return None
 
 
 class UploadIntents:
@@ -321,12 +326,9 @@ class UploadIntents:
         if state in PARSED_STATES:
             if job is not None:
                 dispatch, error = 'accepted', None
-            elif lookup == 'conflict':
-                dispatch, error = 'blocked', 'JOB_CONFLICT'
-            elif state == 'published' and lookup == 'missing':
-                dispatch, error = 'blocked', 'JOB_RECEIPT_MISSING'
-            elif lookup == 'unavailable':
-                dispatch, error = 'uncertain', 'JOB_RECEIPT_UNAVAILABLE'
+            elif problem := _job_receipt_error(row, lookup):
+                dispatch = 'uncertain' if lookup == 'unavailable' else 'blocked'
+                error = problem.code
         return {key: row[key] for key in ('request_id', 'document_id', 'job_id', 'policy_version', 'state', 'created_at', 'updated_at')} | {
             'upload_state': upload, 'dispatch_state': dispatch, 'error_code': error, 'job': job, 'job_lookup': lookup}
 
@@ -380,18 +382,16 @@ class UploadIntents:
                     if raw is not None:
                         row = validate_row(raw)
                         self._match(row, digest)
-                        reserved = False
                     else:
                         doc, timestamp = str(uuid4()), now()
-                        connection.execute("""INSERT INTO documents(document_id,original_filename,byte_size,status,
-                            source_url,document_version,created_at,updated_at) VALUES(?,?,?,'received',?,?,?,?)""",
-                            (doc, filename, len(content), source_url, version, timestamp, timestamp))
-                        row = dict(zip(COLUMNS, (ident, doc, index_job_id(ident), 1, digest, None, 'receiving', None, timestamp, timestamp)))
-                        connection.execute('INSERT INTO upload_intents VALUES(?,?,?,?,?,?,?,?,?,?)', tuple(row[key] for key in COLUMNS))
-                        reserved = True
-                if not reserved:
+                        insert_received_document(connection, doc, filename, len(content), source_url, version, timestamp)
+                        connection.execute("""INSERT INTO upload_intents
+                            (request_id,document_id,job_id,policy_version,request_fingerprint,state,created_at,updated_at)
+                            VALUES(?,?,?,1,?,'receiving',?,?)""",
+                            (ident, doc, index_job_id(ident), digest, timestamp, timestamp))
+                if raw is not None:
                     return self._receipt(row)
-                reservation = Reservation(self, row)
+                reservation = Reservation(self, ident, doc)
                 try:
                     self.store.ingest(content, filename, source_url, version, _intent=reservation)
                 except ServiceError:
@@ -440,39 +440,43 @@ class UploadIntents:
                 with self.store.connection() as connection:
                     connection.execute("""UPDATE upload_intents SET state='published',error_code=NULL,updated_at=?
                         WHERE request_id=? AND state IN ('pending','publishing','dispatch_uncertain')""", (now(), ident))
-                return self.get(ident)
-            if lookup in ('conflict', 'unavailable'):
-                raise ServiceError(409 if lookup == 'conflict' else 503, 'JOB_CONFLICT' if lookup == 'conflict' else 'JOB_RECEIPT_UNAVAILABLE', '任务回执未确认，不能重新发布。', row['document_id'])
-            if row['state'] == 'published':
-                raise ServiceError(409, 'JOB_RECEIPT_MISSING', '已接受任务的历史缺失，请先恢复或核对任务记录。', row['document_id'])
-            if row['state'] == 'publishing':
-                raise ServiceError(409, 'UPLOAD_DISPATCH_BUSY', '正在发布此任务，请先刷新回执。', row['document_id'])
-            if row['state'] == 'dispatch_uncertain' and confirmed is not True:
-                raise ServiceError(409, 'UPLOAD_CONFIRMATION_REQUIRED', '先前任务可能已执行；确认再次清空全部向量索引后才能重新发布。', row['document_id'])
-            changed, publishing_at = 0, now()
-            try:
-                with self.store.connection() as connection:
-                    connection.execute('BEGIN IMMEDIATE')
-                    self._source(connection, row)
-                    changed = connection.execute("""UPDATE upload_intents SET state='publishing',error_code=NULL,updated_at=?
-                        WHERE request_id=? AND state=?""", (publishing_at, ident, row['state'])).rowcount
-                    if changed != 1:
-                        raise ServiceError(409, 'UPLOAD_DISPATCH_BUSY', '上传回执已变化，请刷新核对。', row['document_id'])
-                # 先提交 publishing，再写独立的任务库；中间断开时靠固定任务 ID 核对，
-                # 不能把入队异常一概解释为任务尚未执行。
-                self.queue.enqueue([row['document_id']], request_id=row['job_id'])
-                with self.store.connection() as connection:
-                    connection.execute("""UPDATE upload_intents SET state='published',error_code=NULL,updated_at=?
-                        WHERE request_id=? AND state='publishing'""", (now(), ident))
-            except (sqlite3.Error, OSError, JobConflict, ServiceError):
-                if changed != 1:
-                    raise
-                # 提交确认也可能丢失；只能更新本次成功抢占、时间戳匹配的 publishing 记录，
-                # 不能覆盖另一次投递已经取得的所有权。
-                self._uncertain(ident, 'UPLOAD_DISPATCH_UNCERTAIN', publishing_at)
-            if self.notify is not None:
-                self.notify()
+            else:
+                if problem := _job_receipt_error(row, lookup):
+                    raise problem
+                self._publish_missing_job(row, confirmed)
             return self.get(ident)
+
+    def _publish_missing_job(self, row, confirmed):
+        """Only a missing job can reach the cross-database publication sequence."""
+        ident = row['request_id']
+        if row['state'] == 'publishing':
+            raise ServiceError(409, 'UPLOAD_DISPATCH_BUSY', '正在发布此任务，请先刷新回执。', row['document_id'])
+        if row['state'] == 'dispatch_uncertain' and confirmed is not True:
+            raise ServiceError(409, 'UPLOAD_CONFIRMATION_REQUIRED', '先前任务可能已执行；确认再次清空全部向量索引后才能重新发布。', row['document_id'])
+        claimed = False
+        publishing_at = now()
+        try:
+            with self.store.connection() as connection:
+                connection.execute('BEGIN IMMEDIATE')
+                self._source(connection, row)
+                claimed = connection.execute("""UPDATE upload_intents SET state='publishing',error_code=NULL,updated_at=?
+                    WHERE request_id=? AND state=?""", (publishing_at, ident, row['state'])).rowcount == 1
+                if not claimed:
+                    raise ServiceError(409, 'UPLOAD_DISPATCH_BUSY', '上传回执已变化，请刷新核对。', row['document_id'])
+            # 先提交 publishing，再写独立的任务库；中间断开时靠固定任务 ID 核对，
+            # 不能把入队异常一概解释为任务尚未执行。
+            self.queue.enqueue([row['document_id']], request_id=row['job_id'])
+            with self.store.connection() as connection:
+                connection.execute("""UPDATE upload_intents SET state='published',error_code=NULL,updated_at=?
+                    WHERE request_id=? AND state='publishing'""", (now(), ident))
+        except (sqlite3.Error, OSError, JobConflict, ServiceError):
+            if not claimed:
+                raise
+            # 提交确认也可能丢失；只能更新本次成功抢占、时间戳匹配的 publishing 记录，
+            # 不能覆盖另一次投递已经取得的所有权。
+            self._uncertain(ident, 'UPLOAD_DISPATCH_UNCERTAIN', publishing_at)
+        if self.notify is not None:
+            self.notify()
 
     def dispatch(self, ident, *, confirmed_uncertainty=False, lease=None):
         try:

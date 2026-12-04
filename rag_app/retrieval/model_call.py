@@ -31,6 +31,17 @@ def estimated_tool_input(messages, tools, tool_choice):
     ).encode('utf-8')) + 64
 
 
+def aggregate_usage(rounds):
+    """Sum reported tokens across attempts; any unreported attempt leaves the total unknown."""
+    attempted = [r for r in rounds if r.get('attempted')]
+    known = [r['usage'] for r in attempted if r.get('usage_status') == 'reported' and r.get('usage')]
+    totals = {key: sum(r[key] for r in known) for key in ('input_tokens', 'output_tokens')}
+    complete = bool(attempted) and len(known) == len(attempted)
+    return dict(usage=totals if complete else None, usage_status='reported' if complete else 'unknown',
+                known_usage=totals, attempts_without_complete_usage=len(attempted)-len(known),
+                cost=None, cost_status='unknown')
+
+
 def _token_count(value):
     return value if type(value) is int and value >= 0 else None
 

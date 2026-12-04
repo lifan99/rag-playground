@@ -226,11 +226,12 @@ class JobQueue:
                 raise JobConflict("Job claim is no longer owned")
 
 
-def _execute(store, payload):
+def _execute(store, payload, preserve_vectors=False):
     if not valid_rebuild_payload(payload):
         raise ServiceError(400, "JOB_PAYLOAD_INVALID", "Invalid persisted job payload.")
     lexical = None if payload['lexical'] == 'active' else payload['lexical']
-    return rebuild(store, payload['document_ids'], lexical=lexical, _legacy_scoped_override=payload['version'] == 1)
+    return rebuild(store, payload['document_ids'], lexical=lexical, _legacy_scoped_override=payload['version'] == 1,
+                   preserve_vectors=preserve_vectors)
 
 
 def execute_claim(queue, claim, *, initialized_store=None, defer_busy=False):
@@ -248,7 +249,10 @@ def execute_claim(queue, claim, *, initialized_store=None, defer_busy=False):
         if store is None:
             store = Store(queue.root)
             store.initialize()
-        result = _execute(store, payload)
+        if queue.get(ident)['origin'] == 'http':
+            result = _execute(store, payload, True)
+        else:
+            result = _execute(store, payload)
     except (ServiceError,sqlite3.Error,OSError,ValueError,RuntimeError,MemoryError) as error:
         if defer_busy and isinstance(error, ServiceError) and error.code == 'DOCUMENT_BUSY':
             queue._defer_busy(ident, token)

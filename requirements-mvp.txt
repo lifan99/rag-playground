@@ -13,3 +13,13 @@ langgraph-sdk==0.4.14
 aiosqlite==0.22.1
 ormsgpack==1.13.1
 sqlite-vec==0.1.9
+
+# Structured document readers (versions used by the Agent project).
+python-pptx==1.0.2
+lxml==6.2.0
+openpyxl==3.1.5
+pillow==13.0.0
+defusedxml==0.7.1
+markdown-it-py==4.3.0
+tinycss2==1.5.1
+cssselect2==0.10.1
