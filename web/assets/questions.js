@@ -237,7 +237,7 @@ function visitorAnswer(result, citations, found, turnId, submission) {
     find = `<button type="button" class="text-button" data-find-in-manual="${esc(ids[0])}" data-find-term="${esc(term)}">${esc(text)}</button>`;
   }
   const followUps = (result.follow_up_questions || []).map(question => `<li>${esc(question)}</li>`).join('');
-  return `<div class="visitor-turn-answer"><div class="chat-assistant-label">知源</div>${title ? `<h3>${title}</h3>` : ''}
+  return `<div class="visitor-turn-answer"><div class="chat-assistant-label">rag-demo</div>${title ? `<h3>${title}</h3>` : ''}
     <div class="answer-prose">${markdown(result.answer, citations)}</div>${followUps ? `<ul class="follow-up">${followUps}</ul>` : ''}
     ${evidence ? `<div class="visitor-sources"><p>查看原页</p><ul>${evidence}</ul></div>` : ''}${find}</div>`;
 }
@@ -341,7 +341,7 @@ function renderConversation() {
       html = $('#answerPanel').innerHTML.replace(/data-citation-id="(\d+)"/g, (_, id) => `data-citation-id="${turn.id}:${id}"`);
       html = html.replace(/<section\b[^>]*data-submission-context[^>]*>[\s\S]*?<\/section>/,
         `<div class="chat-user"><small>你</small><p>${esc(turn.question)}</p></div>`);
-      html = html.replace('<div class="qa-result-header">', '<div class="chat-assistant-label">知源</div><div class="qa-result-header">');
+      html = html.replace('<div class="qa-result-header">', '<div class="chat-assistant-label">rag-demo</div><div class="qa-result-header">');
       for (const citation of turn.result.citations || []) {
         currentCitations.delete(String(citation.citation_id));
         currentCitations.set(`${turn.id}:${citation.citation_id}`, citation);
