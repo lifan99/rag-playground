@@ -65,7 +65,6 @@
 !/rag_app/__init__.py
 !/rag_app/answering.py
 !/rag_app/api.py
-!/rag_app/workspaces.py
 !/rag_app/cli.py
 !/rag_app/comparison.py
 !/rag_app/config.py
@@ -174,7 +173,6 @@
 !/tests/test_redis_cache_experiment.py
 !/tests/test_redis_probe_guard.py
 !/tests/test_retrieval_api.py
-!/tests/test_workspace_entry.py
 !/tests/test_retrieval_reads.py
 !/tests/test_review_fixes.py
 !/tests/test_schemas.py

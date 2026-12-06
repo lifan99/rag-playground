@@ -242,7 +242,7 @@ async def _expire_sessions(sessions):
 def create_app(data_dir=None, frontend=None, max_file_bytes=MAX_FILE_BYTES, *, trace_dir=None,
                embedding_model_dir=None, embedding_encoder=None, generation_enabled=None,
                model_transport=None, model_sessions=None, model_proxy=None, background_jobs=False,
-               durable_imports=False, write_lease_factory=None, workspace_registry=None) -> FastAPI:
+               durable_imports=False, write_lease_factory=None) -> FastAPI:
     model_proxy = validate_model_proxy(model_proxy)
     if model_proxy is not None and model_transport is not None:
         raise ValueError('Model proxy and custom model transport cannot be used together.')
@@ -463,16 +463,6 @@ def create_app(data_dir=None, frontend=None, max_file_bytes=MAX_FILE_BYTES, *, t
         if not frontend.is_file():
             raise ServiceError(503, "FRONTEND_UNAVAILABLE", "未找到前端页面，请按本地启动说明检查安装。")
         return FileResponse(frontend, media_type="text/html")
-
-    if workspace_registry is not None:
-        @app.get("/workspaces/{workspace_id}")
-        def enter_workspace(workspace_id: str, request: Request):
-            # Only a server-side identity adapter may bind this ASGI request state.
-            subject = getattr(request.state, "workspace_subject", None)
-            if not isinstance(subject, str) or not subject.strip():
-                raise ServiceError(401, "WORKSPACE_IDENTITY_REQUIRED", "进入工作区需要服务端确认的身份。")
-            return JSONResponse(workspace_registry.enter(subject, workspace_id),
-                                headers={"Cache-Control": "no-store"})
 
     @app.get("/health")
     def health():
