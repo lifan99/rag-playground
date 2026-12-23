@@ -34,3 +34,7 @@ python3.12 -m venv .venv
 ```
 
 打开 <http://127.0.0.1:8765/>。
+
+## 许可证
+
+rag-demo 采用 [MIT 许可证](LICENSE)。第三方组件遵循各自的许可证。

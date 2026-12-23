@@ -10,6 +10,7 @@
 !/tests/frontend/
 !/web/assets/
 !/.gitignore
+!/LICENSE
 !/PUBLISHING.md
 !/README.md
 !/docs/README.md
