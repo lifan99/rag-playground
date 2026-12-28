@@ -36,7 +36,7 @@ def ident(value):
         raise ServiceError(422, 'INVALID_REQUEST', '对话 ID 无效。') from None
 
 
-def context_messages(turns):
+def context_messages(turns, *, include_gaps=False):
     """Whole successful user/assistant pairs, newest four and at most 6 KiB.
 
 No source quotes, tool calls, failed output or stale citations enter history.
@@ -45,15 +45,28 @@ The actual HTTP client's complete request budget remains authoritative.
     pairs, used = [], 0
     for turn in reversed(turns):
         result = turn.get('result')
-        if turn['status'] != 'completed' or not result or result['outcome'] not in ('answered', 'needs_clarification'):
+        if turn['status'] != 'completed' or not result:
+            continue
+        outcome = result['outcome']
+        if include_gaps and outcome == 'insufficient_evidence':
+            answer = '上轮没有足够的资料。'
+        elif include_gaps and outcome == 'out_of_scope':
+            # A follow-up may ask for general information after a refusal.
+            # Keep the user's subject without turning the notice into evidence.
+            answer = '上轮请求超出服务范围，未给出结论。'
+        elif outcome in ('answered', 'partial', 'needs_clarification'):
+            # Strip old citation numbers. Only this turn's evidence can be cited.
+            answer = re.sub(r'\[\d+\]', '', '\n'.join([result['answer'], *result.get('follow_up_questions', [])]))
+        else:
             continue
         question = turn['question']
-        # 历史答案仅帮助理解追问；去掉旧引用编号，避免与本轮重新检索的证据编号混淆。
-        answer = re.sub(r'\[\d+\]', '', '\n'.join([result['answer'], *result.get('follow_up_questions', [])]))
         size = len((question + answer).encode('utf-8'))
         if used + size > MAX_HISTORY_BYTES or len(pairs) == 4:
             break
-        pairs.insert(0, [HumanMessage(content=question), AIMessage(content=answer)])
+        # A terse reply can resolve an earlier clarification without repeating
+        # the subject. Keep the status local, outside the model's message text.
+        pairs.insert(0, [HumanMessage(content=question),
+                         AIMessage(content=answer, response_metadata={'outcome': result['outcome']})])
         used += size
     return [message for pair in pairs for message in pair]
 
@@ -159,6 +172,11 @@ class Conversations:
         for citation in turn['result'].get('citations', []):
             page = self.store.page(citation['document_id'], citation['page_number'])
             proof = self.source_identity(citation['document_id'], citation['page_number'], page['text'])
+            start, end = citation.get('start_offset'), citation.get('end_offset')
+            if start is not None or end is not None:
+                if not (type(start) is int and type(end) is int and 0 <= start < end <= len(page['text'])
+                        and page['text'][start:end] == citation['quote']):
+                    return False
             if (citation['quote'] not in page['text'] or
                     citation['document_version'] != page['document']['provenance']['document_version'] or
                     proof not in sources):
@@ -246,7 +264,7 @@ class Conversations:
     async def append(self, owner, record, question, result=None, error_code=None, agent=None, source_refs=(), source_anchor=None):
         safe_result = None
         if result is not None:
-            safe_result = {key: deepcopy(result[key]) for key in ('outcome', 'answer', 'citations', 'follow_up_questions') if key in result}
+            safe_result = {key: deepcopy(result[key]) for key in ('outcome', 'answer', 'citations', 'follow_up_questions', 'notice') if key in result}
             agent = result.get('generation', {}).get('agent')
         # 新响应和旧历史字段使用同一份允许保存的摘要；实际查询串只在本次响应里。
         agent_summary = {key: deepcopy(agent[key]) for key in AGENT_FIELDS if key in agent} if agent else None

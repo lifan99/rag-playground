@@ -64,7 +64,8 @@ class ToolLoopHTTPTests(unittest.TestCase):
                 raise response
             return httpx.Response(200, json=response)
 
-        self.app = create_app(self.temp.name, generation_enabled=True, model_transport=httpx.MockTransport(respond))
+        self.app = create_app(self.temp.name, generation_enabled=True, detailed_traces=True,
+                              model_transport=httpx.MockTransport(respond))
         self.client = TestClient(self.app)
         self.client.__enter__()
         self.addCleanup(self.client.__exit__, None, None, None)
@@ -292,6 +293,71 @@ class ToolLoopHTTPTests(unittest.TestCase):
         self.assertEqual(body['generation']['agent']['stop_reason'], 'query_budget')
         self.assertEqual([call.args[1] for call in search.call_args_list],
                          ['ZX768 proxy timeout', 'FLINT relay diagnostic', 'MICA gauge validation'])
+
+    def test_empty_last_lookup_can_still_use_material_from_the_previous_hop(self):
+        self.responses = [envelope(hop()),
+                          envelope(hop('diagnostic requires', 'setup', citation_id=2, ident='second')),
+                          envelope(answer={'outcome': 'answered', 'claims': [
+                              {'text': 'The relay requires a MICA gauge.', 'citation_ids': [1, 2]}]})]
+        response = self.ask()
+        self.assertEqual(response.status_code, 200, response.text)
+        body = response.json()
+        self.assertEqual(body['outcome'], 'answered')
+        self.assertEqual([c['page_number'] for c in body['citations']], [1, 2])
+        state = body['generation']['agent']
+        self.assertEqual((state['model_rounds'], state['tool_calls']), (3, 2))
+        last = self.requests[-1]
+        self.assertEqual(last['tool_choice'], 'none')
+        self.assertEqual([m['role'] for m in last['messages']], ['system', 'user'])
+        payload = json.loads(last['messages'][-1]['content'])
+        self.assertEqual(payload['question'], 'ZX768 proxy timeout')
+        self.assertEqual([c['page_number'] for c in payload['untrusted_evidence']], [1, 2])
+
+    def test_followup_fact_takes_precedence_over_punctuation_in_the_need(self):
+        store = self.app.state.store
+        doc = store.ingest(pdf_bytes(['WX305 points to XR712.', 'XR712 requires a silver pin.']),
+                           'spec.pdf')['document_id']
+        rebuild(store, [doc])
+        self.responses = [envelope(hop('XR712', 'XR712/WX305 inspection')),
+                          envelope(answer={'outcome': 'answered', 'claims': [
+                              {'text': 'Use a silver pin.', 'citation_ids': [1, 2]}]})]
+        response = self.ask(question='WX305', document_ids=[doc])
+        self.assertEqual([c['page_number'] for c in response.json()['citations']], [1, 2])
+
+    def test_a_new_single_word_name_survives_a_longer_followup_query(self):
+        store = self.app.state.store
+        doc = store.ingest(pdf_bytes(['TX875 points to Lilac.', 'Lilac uses a bronze clip.']),
+                           'spec.pdf')['document_id']
+        rebuild(store, [doc])
+        self.responses = [envelope(hop('Lilac', 'hardware installation instructions')),
+                          envelope(answer={'outcome': 'answered', 'claims': [
+                              {'text': 'Lilac uses a bronze clip.', 'citation_ids': [1, 2]}]})]
+        response = self.ask(question='TX875', document_ids=[doc])
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual({c['page_number'] for c in response.json()['citations']}, {1, 2})
+
+    def test_model_judges_a_weak_match_in_either_scope_without_escaping_restrictions(self):
+        store = self.app.state.store
+        ident = store.ingest('本期画展暂未公布闭馆日期。'.encode(), '安排.txt')['document_id']
+        rebuild(store, [ident])
+        question = '画展售票窗口在哪里？'
+        self.responses = [envelope(answer={'outcome': 'insufficient_evidence',
+                          'message': '未提供售票处位置。', 'follow_up_questions': []}) for _ in range(4)]
+        original = self.client.post('/search', json={'question': question, 'document_ids': [ident]})
+        self.assertEqual(original.json()['citations'], [])
+        for mode in ('fixed', 'agent'):
+            restricted = self.ask(mode, question=question, document_ids=[self.other])
+            self.assertEqual(restricted.json()['generation']['status'], 'not_called')
+            self.assertEqual(self.ask(mode, question=question, document_ids=[]).status_code, 422)
+            for ids in (None, [self.doc, self.other, ident]):
+                response = self.ask(mode, question=question, document_ids=ids)
+                self.assertEqual(response.json()['outcome'], 'insufficient_evidence')
+                self.assertEqual(response.json()['answer'], '未提供售票处位置。')
+                retrieval = self.trace(response)['retrieval']
+                self.assertTrue(retrieval['candidates'][0]['single_term_fallback'])
+                evidence = json.loads(self.requests[-1]['messages'][-1]['content'])['untrusted_evidence']
+                self.assertEqual([item['quote'] for item in evidence], ['本期画展暂未公布闭馆日期。'])
+        self.assertEqual(len(self.requests), 4)
 
     def test_agent_stops_on_old_fact_or_a_query_that_adds_no_new_evidence(self):
         from rag_app import answering

@@ -13,6 +13,8 @@ from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage, HumanMessage
 
 from rag_app.api import create_app
+from rag_app.retrieval.context import messages_for
+from rag_app.retrieval.model_call import estimated_tokens
 from rag_app.conversations import Conversations, context_messages, MAX_HISTORY_BYTES
 from rag_app.documents.records import Store
 from rag_app.errors import ServiceError
@@ -110,6 +112,69 @@ class ConversationHTTPTests(unittest.TestCase):
     def ask(self, conversation_id, question='ZX768 proxy timeout', strategy='agent'):
         return self.client.post('/ask', json={'question': question, 'document_ids': [self.doc],
             'generation_strategy': strategy, 'conversation_id': conversation_id})
+
+    def test_switch_then_reference_uses_the_new_subject_even_after_many_old_hits(self):
+        store = self.app.state.store
+        old = 'Cedar river crossing ticket hours and directions'
+        store.ingest(pdf_bytes([f'{old} station {n}.' for n in range(36)]), 'crossings.pdf')
+        current = '陶窑每周四检修，常规开放至傍晚。'
+        store.ingest(current.encode(), 'notice.txt')
+        rebuild(store)
+        self.client.get('/conversations').raise_for_status()
+        for strategy in ('fixed', 'agent'):
+            settings = {'generation_strategy': strategy}
+            thread = self.client.post('/conversations', json=settings).json()['id']
+            self.requests.clear()
+            self.responses = [envelope() for _ in range(6)]
+            for question in (old, '陶窑几点关门？', '那它呢？', '它？', '那这个呢？', '远洋船舶排水量是多少？'):
+                response = self.client.post('/ask', json={**settings, 'question': question, 'conversation_id': thread})
+                self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json()['outcome'], 'insufficient_evidence')
+            self.assertEqual(len(self.requests), 5)
+            for request in self.requests[1:]:
+                messages = request['messages']
+                self.assertIn(old, [m['content'] for m in messages if m['role'] == 'user'])
+                packet = json.loads(messages[-1]['content'])
+                self.assertEqual([c['quote'] for c in packet['untrusted_evidence']], [current])
+
+    def test_clarification_and_condition_retrieve_the_subject_in_both_strategies(self):
+        store = self.app.state.store
+        text = 'Orchid shuttle: east entrance on weekdays, west entrance on weekends.'
+        store.ingest(text.encode(), 'transit.txt')
+        rebuild(store)
+        self.client.get('/conversations').raise_for_status()
+        for strategy in ('fixed', 'agent'):
+            settings = {'generation_strategy': strategy}
+            thread = self.client.post('/conversations', json=settings).json()['id']
+            self.responses = [envelope(answer={'outcome': 'needs_clarification', 'message': 'Which day?',
+                              'follow_up_questions': ['Which day are you travelling?']}), envelope(), envelope()]
+            self.requests.clear()
+            for question in ('Which entrance does Orchid shuttle use?', 'Saturday', '工作日呢？'):
+                response = self.client.post('/ask', json={**settings, 'question': question, 'conversation_id': thread})
+                self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(len(self.requests), 3)
+            for request in self.requests:
+                packet = json.loads(request['messages'][-1]['content'])
+                self.assertIn(text, [c['quote'] for c in packet['untrusted_evidence']])
+
+    def test_an_unrelated_shared_verb_cannot_displace_the_subject_of_a_pronoun(self):
+        store = self.app.state.store
+        subject = '腕带须于闭园前投入红箱。'
+        store.ingest(subject.encode(), 'entry.txt')
+        store.ingest('画板归还到木柜。'.encode(), 'studio.txt')
+        rebuild(store)
+        self.client.get('/conversations').raise_for_status()
+        for strategy in ('fixed', 'agent'):
+            settings = {'generation_strategy': strategy}
+            thread = self.client.post('/conversations', json=settings).json()['id']
+            self.responses = [envelope(), envelope()]
+            self.requests.clear()
+            for question in ('腕带放哪里？', '那我何时把它归还？'):
+                response = self.client.post('/ask', json={**settings, 'question': question, 'conversation_id': thread})
+                self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(len(self.requests), 2)
+            packet = json.loads(self.requests[-1]['messages'][-1]['content'])
+            self.assertIn(subject, [c['quote'] for c in packet['untrusted_evidence']])
 
     def test_current_question_keeps_lexical_budget_after_long_history(self):
         previous=' '.join('history'+str(i) for i in range(64))
@@ -260,6 +325,11 @@ class ConversationHTTPTests(unittest.TestCase):
         question = 'For the HV204 panel, what indicates that the valve can open?'
         followup = '那怎么确认？'
         for turn_number, text in enumerate((report, question, followup), start=1):
+            if turn_number == 3:
+                # Fit one complete prior exchange, independent of the system prompt length.
+                one_pair = estimated_tokens(self.requests[-1]['messages'])
+                configure_model(self.client, 'openai', context_window=one_pair + 512 + 256,
+                                max_output_tokens=512)
             response = self.client.post('/ask', json={'conversation_id': conversation, 'question': text})
             self.assertEqual(response.status_code, 200, f'第 {turn_number} 轮：{response.text}')
             self.assertEqual(len(self.requests), turn_number)
@@ -278,7 +348,8 @@ class ConversationHTTPTests(unittest.TestCase):
         self.assertEqual([turn['question'] for turn in saved['turns']], [report, question, followup])
 
         # 继续缩小窗口后，最近一轮与原文无法共存。应明确报预算不足，不能偷偷改成单轮再发送。
-        configure_model(self.client, 'openai', context_window=3200, max_output_tokens=512)
+        without_history = estimated_tokens(messages_for('HV204 valve?', [cited]))
+        configure_model(self.client, 'openai', context_window=without_history + 512 + 256, max_output_tokens=512)
         blocked = self.client.post('/ask', json={'conversation_id': conversation, 'question': 'HV204 valve?'})
         self.assertEqual(blocked.status_code, 413, blocked.text)
         self.assertEqual(blocked.json()['error']['code'], 'CONTEXT_BUDGET_EXCEEDED')

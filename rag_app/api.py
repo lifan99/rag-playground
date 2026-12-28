@@ -242,7 +242,7 @@ async def _expire_sessions(sessions):
 def create_app(data_dir=None, frontend=None, max_file_bytes=MAX_FILE_BYTES, *, trace_dir=None,
                embedding_model_dir=None, embedding_encoder=None, generation_enabled=None,
                model_transport=None, model_sessions=None, model_proxy=None, background_jobs=False,
-               durable_imports=False, write_lease_factory=None) -> FastAPI:
+               durable_imports=False, write_lease_factory=None, detailed_traces=False) -> FastAPI:
     model_proxy = validate_model_proxy(model_proxy)
     if model_proxy is not None and model_transport is not None:
         raise ValueError('Model proxy and custom model transport cannot be used together.')
@@ -261,7 +261,7 @@ def create_app(data_dir=None, frontend=None, max_file_bytes=MAX_FILE_BYTES, *, t
     from .conversations import Conversations, COOKIE as CONVERSATION_COOKIE, context_messages
     conversations = Conversations(store.root, store)
     traces = TraceArchive(Path(trace_dir) if trace_dir is not None else store.root / "traces",
-                          blocked_documents=store.has_deleted_documents)
+                          blocked_documents=store.has_deleted_documents, detailed=detailed_traces)
     if embedding_model_dir is not None and embedding_encoder is not None:
         raise ValueError("Choose one embedding source: directory or encoder")
     encoder = embedding_encoder
@@ -508,8 +508,8 @@ def create_app(data_dir=None, frontend=None, max_file_bytes=MAX_FILE_BYTES, *, t
         try:
             splitter = None
             if body.chunking == "token256":
-                from .retrieval.splitting import RecursivePageSplitter
-                splitter = RecursivePageSplitter(project / "evaluation/assets/bge-tokenizer.json")
+                from .retrieval.splitting import local_token_splitter
+                splitter = local_token_splitter(embedding_model_dir)
             return rebuild(store, encoder=encoder, splitter=splitter)
         except (sqlite3.Error, OSError, ImportError, ValueError, RuntimeError, MemoryError) as exc:
             logger.error("operation=retrieval_rebuild exception_type=%s", type(exc).__name__)

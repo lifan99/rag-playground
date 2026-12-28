@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 from collections.abc import Awaitable, Callable
 from contextlib import contextmanager
@@ -22,7 +23,7 @@ from .documents.records import Store
 from .errors import ServiceError
 from .lifecycle import ReadTimeout, read_before_deadline
 from .model_session import ModelConfig, ModelSessionStore
-from .retrieval.context import messages_for, prepare_context
+from .retrieval.context import messages_for, prepare_context, sent_spans
 from .retrieval.evidence_agent import agent_state, generate_evidence_answer
 from .retrieval.generation import InvalidGroundedResponse, parse_grounded_answer
 from .retrieval.model_call import ModelCallResult, ModelClient, cancellable_call
@@ -31,6 +32,33 @@ from .tracing import QueryTrace
 
 
 logger = logging.getLogger(__name__)
+
+
+_REFERENCE = re.compile(
+    r'它|上述|前者|后者|这(?:个|些|种|项|里|时)|^(?:那|还有|如果|假如|然后|还要)|呢[？?。]*$'
+    r'|\b(?:it|its|they|them|their|these|those|the former|the latter)\b|^(?:and|what about|how about)\b',
+    re.IGNORECASE,
+)
+
+
+def _retrieval_history(question, messages):
+    """Only extend a dependent query, stopping at its most recent subject.
+
+    This is a retrieval hint. The model still gets whole exchanges and decides
+    whether the new evidence answers the question or needs clarification.
+    """
+    turns = [m.content for m in messages if m.type == 'human']
+    replies = [m.response_metadata.get('outcome') for m in messages if m.type == 'ai']
+    context = []
+    for previous, outcome in zip(reversed(turns), reversed(replies)):
+        fragment = outcome == 'needs_clarification' and not question.rstrip().endswith(('?', '？'))
+        if not fragment and not _REFERENCE.search(question.strip()):
+            break
+        context.insert(0, previous)
+        question = previous
+    # Long pronoun chains can otherwise crowd out the actual subject.
+    # Keep the existing two-question budget, including the latest condition.
+    return context if len(context) <= 2 else [context[0], context[-1]]
 
 
 async def answer_question(
@@ -54,7 +82,10 @@ async def answer_question(
     """先取本轮能用的原文。有证据才占用模型会话；每种回答协议只在这里选一次。"""
     started = time.monotonic()
     deadline = started + min(60, sessions.request_timeout(session_id))
-    history_questions = [m.content for m in (conversation_messages or []) if m.type == 'human'][-2:]
+    conversational = generation_strategy in ('fixed', 'agent')
+    messages = conversation_messages or []
+    history_questions = (_retrieval_history(question, messages) if conversational else
+                         [m.content for m in messages if m.type == 'human'][-2:])
     if anchor_citation is not None:
         document_ids = [anchor_citation['document_id']]
         history_questions = []
@@ -66,7 +97,9 @@ async def answer_question(
     snapshot = {} if generation_strategy in ('agent', 'fixed_retry') else None
     retrieve = partial(_retrieve_before_deadline, mode=mode, store=store, encoder=encoder)
     evidence = await retrieve(query, document_ids, trace=trace, deadline=deadline,
-                              priority_question=priority, snapshot=snapshot)
+                              priority_question=priority, snapshot=snapshot,
+                              dialogue=bool(conversational and history_questions),
+                              allow_single_term=bool(conversational and generation_enabled and not anchor_citation))
     retrieval_ms = (time.monotonic() - started) * 1000
     citations = _current_citations(evidence['citations'], anchor_citation)
     if not citations:
@@ -220,12 +253,18 @@ async def _generate_answer(
     call_deadline = min(deadline, started + config.timeout_seconds)
     operation = model_client.call(messages, "json", config, call_deadline, attempt=generation_trace)
     # operation 此时只是 coroutine。cancellable_call 会先检查取消/断连，再调度发送。
-    call_result: ModelCallResult = await cancellable_call(operation, cancel_event, is_disconnected)
+    try:
+        call_result: ModelCallResult = await cancellable_call(operation, cancel_event, is_disconnected)
+    finally:
+        if generation_trace.get('attempted'):
+            generation_trace['sent_spans'] = sent_spans(sent_citations)
+        else:
+            generation_trace.pop('sent_evidence', None)
     generation_trace.update(call_result.metadata)
 
     validation_started = time.monotonic()
     _, answer = parse_grounded_answer(
-        call_result.content, sent_citations, trace=generation_trace, allow_short=source_followup,
+        call_result.content, sent_citations, trace=generation_trace, allow_short=True,
         invalid_json='生成文本不是合法 JSON。')
     metadata = {
         **call_result.metadata, "status": "completed",
@@ -249,6 +288,8 @@ async def _retrieve_before_deadline(
     deadline: float,
     snapshot: dict | None = None,
     priority_question: str | None = None,
+    dialogue: bool = False,
+    allow_single_term: bool = False,
 ) -> SearchResult:
     """在绝对截止时刻前等待检索；停止等待后，读取线程仍负责自己的结束清理。"""
     # 线程只能写副本。超时响应归档后，迟到读取不能再把 trace 改成成功。
@@ -258,6 +299,10 @@ async def _retrieve_before_deadline(
         options['snapshot'] = snapshot
     if priority_question is not None:
         options['priority_question'] = priority_question
+    if dialogue and mode != 'dense':
+        options['dialogue'] = True
+    if allow_single_term and mode == 'lexical':
+        options['allow_single_term'] = True
     read = partial(search_documents, store, question, document_ids, mode=mode, encoder=encoder,
                    trace=snapshot_trace, **options)
 

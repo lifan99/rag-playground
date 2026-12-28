@@ -50,7 +50,7 @@ def execute(fixture_path, out):
             for doc in fixture['manifest']['documents']:
                 require(doc['parser_spec'] == make_parser_spec(), 'Frozen parser version/config mismatch')
                 require(doc['chunking_spec'] == store.chunking.as_dict(), 'Frozen chunking config mismatch')
-                with patch('rag_app.documents.records.uuid4', return_value=UUID(doc['source_id'])) as frozen_uuid:
+                with patch('rag_app.documents.ingestion.uuid4', return_value=UUID(doc['source_id'])) as frozen_uuid:
                     uploaded = store.ingest((fixture['root'] / doc['pdf']).read_bytes(), doc['pdf'])
                 require(frozen_uuid.call_count == 1 and uploaded['document_id'] == doc['source_id'], 'Fixture upload ID mapping mismatch')
                 rebuild(store, [doc['source_id']])

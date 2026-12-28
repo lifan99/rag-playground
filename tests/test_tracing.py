@@ -1,6 +1,8 @@
 from rag_app.retrieval.index import rebuild
 from rag_app.retrieval.search import search as search_index
 """Synthetic PDFs and temporary archives only; no live model/network calls."""
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import io
 import json
 import logging
@@ -27,7 +29,7 @@ class QueryTracingTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory(prefix='rag-trace-tests-')
         self.root = Path(self.tmp.name)
         self.model_handler = lambda request: self.fail('Unexpected model request')
-        self.app = create_app(self.root, generation_enabled=False,
+        self.app = create_app(self.root, generation_enabled=False, detailed_traces=True,
                               model_transport=httpx.MockTransport(lambda request: self.model_handler(request)))
         self.client = TestClient(self.app, raise_server_exceptions=False)
         self.client.__enter__()
@@ -263,6 +265,114 @@ class QueryTracingTests(unittest.TestCase):
         self.assertEqual(record['error_code'], 'INTERNAL_ERROR')
         self.assertNotIn('private query text', json.dumps(record))
 
+class DefaultTracePrivacyTests(unittest.TestCase):
+    markers = ('questioncanary', 'answercanary', 'sourcecanary', 'titlecanary', 'versioncanary')
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.entered = threading.Event()
+
+        async def model(request):
+            self.entered.set()
+            if self.behaviour == 'cancel':
+                await asyncio.sleep(30)
+            answer = {'outcome': 'answered', 'short_answer': {
+                'text': 'answercanary', 'citation_ids': [1 if self.behaviour == 'success' else 99]}}
+            return httpx.Response(200, json=model_reply(answer, 'openai'))
+
+        self.app = create_app(self.root, generation_enabled=True, model_transport=httpx.MockTransport(model))
+        self.client = TestClient(self.app)
+        self.client.__enter__()
+        self.addCleanup(self.client.__exit__, None, None, None)
+        self.client.get('/conversations').raise_for_status()
+        self.doc = self.app.state.store.ingest(b'Orbit transit sourcecanary', 'titlecanary.txt',
+                                               version='versioncanary')['document_id']
+        rebuild(self.app.state.store)
+
+    def assert_private(self, response):
+        self.assertEqual(response.headers['X-Trace-Status'], 'stored')
+        url = '/query-traces/' + response.headers['X-Trace-ID']
+        detail, export = self.client.get(url), self.client.get(url + '/export')
+        self.assertEqual((detail.status_code, export.status_code), (200, 200))
+        self.assertEqual(detail.json(), json.loads(export.text))
+        trace = detail.json()
+        self.assertEqual(trace['http_status'], response.status_code)
+        self.assertEqual(trace['retrieval']['status'], 'completed')
+        for marker in self.markers:
+            self.assertNotIn(marker, detail.text.casefold())
+            self.assertNotIn(marker, export.text.casefold())
+            for file in self.app.state.traces.root.iterdir():
+                self.assertNotIn(marker.encode(), file.read_bytes().lower())
+        self.assertIsNone(trace['query'])
+        self.assertIsNone(trace['business_response'])
+        self.assertIsNone(trace['evaluation']['generated_answer'])
+        return trace
+
+    def check_turn(self, behaviour, status):
+        self.behaviour = behaviour
+        for strategy in ('fixed', 'agent'):
+            self.entered.clear()
+            configure_model(self.client, 'openai', context_window=16384, max_output_tokens=512)
+            settings = {'generation_strategy': strategy}
+            ident = self.client.post('/conversations', json=settings).json()['id']
+            path = '/conversations/' + ident
+            body = dict(settings, question='Orbit transit questioncanary', conversation_id=ident)
+            with ThreadPoolExecutor(1) as pool:
+                pending = pool.submit(self.client.post, '/ask', json=body)
+                self.assertTrue(self.entered.wait(4))
+                if behaviour == 'cancel':
+                    self.client.request('DELETE', '/model-session', json={}).raise_for_status()
+                response = pending.result(4)
+            self.assertEqual(response.status_code, status, response.text)
+            self.assertIn('questioncanary', self.client.get(path).text)
+            if status == 200:
+                self.assertIn('answercanary', response.text)
+            self.client.request('DELETE', path, json={}).raise_for_status()
+            self.assertEqual(self.client.get(path).status_code, 404)
+            self.assertNotIn('questioncanary', self.client.get('/conversations').text)
+            trace = self.assert_private(response)
+            self.assertTrue(trace['generation']['attempted'])
+            if status != 200:
+                self.assertEqual(trace['error_code'], response.json()['error']['code'])
+
+    def test_success(self):
+        self.check_turn('success', 200)
+
+    def test_failure(self):
+        self.check_turn('failure', 502)
+
+    def test_cancellation_after_dispatch(self):
+        self.check_turn('cancel', 409)
+
+    def test_search_is_private_and_keeps_implicit_document_references_for_deletion(self):
+        response = self.client.post('/search', json={'question': 'Orbit transit questioncanary'})
+        self.assertIn('sourcecanary', response.text)
+        self.assert_private(response)
+        self.client.request('DELETE', '/documents/' + self.doc, json={}).raise_for_status()
+        self.assertEqual(self.client.get('/query-traces/' + response.headers['X-Trace-ID']).status_code, 404)
+
+    def test_legacy_full_record_is_filtered_without_overwriting_it(self):
+        trace = QueryTrace('/ask')
+        trace.bind('questioncanary', None)
+        record = trace.finish(200)
+        record['generation']['unknown_nested'] = [{'text': 'answercanary'}]
+        archive = self.app.state.traces
+        archive.save(QueryTrace('/ask').finish(200))
+        full = json.dumps(record)
+        with archive._connection() as connection:
+            connection.execute('INSERT INTO query_traces VALUES(?,?,?)', (trace.ident, record['created_at'], full))
+        for suffix in ('', '/export'):
+            result = self.client.get('/query-traces/' + trace.ident + suffix)
+            self.assertEqual(result.status_code, 200)
+            self.assertNotIn('questioncanary', result.text)
+            self.assertNotIn('answercanary', result.text)
+        with archive._connection(readonly=True) as connection:
+            row = connection.execute('SELECT record FROM query_traces WHERE trace_id=?', (trace.ident,)).fetchone()
+        self.assertEqual(row[0], full)
+
+
 class TraceArchiveTests(unittest.TestCase):
 
     def test_unicode_spans_and_unavailable_page_are_explicit(self):
@@ -273,7 +383,7 @@ class TraceArchiveTests(unittest.TestCase):
 
     def test_record_limit_retention_age_size_and_writer_gate(self):
         with tempfile.TemporaryDirectory(prefix='rag-trace-archive-') as directory:
-            archive = TraceArchive(Path(directory))
+            archive = TraceArchive(Path(directory), detailed=True)
             ids = []
             with patch('rag_app.tracing.MAX_RECORDS', 2):
                 for _ in range(3):

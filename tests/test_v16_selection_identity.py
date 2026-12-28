@@ -90,3 +90,5 @@ class SelectionIdentityTests(unittest.TestCase):
         self.assertEqual([citation['citation_id'] for citation in result], [1, 2])
         self.assertEqual([citation['document_title'] for citation in result], ['source.pdf', 'Named'])
         self.assertEqual(result[0]['quote'], row['text'])
+        self.assertIsNone(result[0].get('start_offset'))
+        self.assertIsNone(result[0].get('end_offset'))

@@ -59,10 +59,10 @@ class LiteralBoundaryTests(unittest.TestCase):
                     self.assertEqual(value['literal'], query)
 
     def test_indexability_respects_existing_tokens_stop_words_and_query_limit(self):
-        for literal in ('is*', 'a*', '_*'):
+        for literal in ('is*', '_*'):
             with self.subTest(literal=literal):
                 self.assertEqual(policy(literal)['state'], 'unindexable')
-        for literal in ('C++', 'C#'):
+        for literal in ('C++', 'C#', 'a*', 'X#', 'N++'):
             self.assertEqual(policy(literal)['state'], 'active')
             self.assertEqual(policy(literal, 'tf_technical')['state'], 'active')
         self.assertEqual(policy('is*', 'tf_technical')['state'], 'unindexable')
@@ -213,6 +213,106 @@ class LiteralSearchTests(unittest.TestCase):
             self.assertIsInstance(trace['candidates'][0]['bm25_score'], float)
             self.assertEqual(search(store, 'C#', [ident])['citations'], [])
 
+    def test_single_letter_unindexed_symbols_respect_boundaries_and_scope(self):
+        store, ident = self.ready(['V++ verified.', 'V# alternate.', 'V* wildcard.',
+                                   'myV# V## V#.property X* and v++ are other names.'])
+        outside = store.ingest(pdf_bytes(['V# outside the scope.']), 'other.pdf')['document_id']
+        rebuild(store)
+        for page, literal in enumerate(('V++', 'V#', 'V*'), 1):
+            result, trace = self.traced(store, literal, ids=[ident])
+            self.assertEqual([c['page_number'] for c in result['citations']], [page])
+            self.assertNotIn(outside, {c['document_id'] for c in trace['candidates']})
+        self.assertEqual(search(store, 'J#', [ident])['citations'], [])
+
+    def test_compound_identifier_precedes_candidate_cut_and_rejects_partial_numbers(self):
+        pages = ['BB-83.'] * 37 + ['AA-83X AA-83-2 x.AA-83', 'Use aa-83 for the long travel route.']
+        store, ident = self.ready(pages)
+        answer, trace = self.traced(store, 'AA-83 在 v2 中如何使用？', ids=[ident])
+        self.assertEqual([c['page_number'] for c in answer['citations']], [39])
+        self.assertEqual(len(trace['candidates']), 30)
+        self.assertIs(trace['candidates'][0]['identifier_match'], True)
+        self.assertEqual(search(store, 'ZX-83', [ident])['citations'], [])
+        other = search(store, 'ZX-83 travel route', [ident])
+        self.assertEqual([c['page_number'] for c in other['citations']], [39])
+
+    def test_competing_editions_survive_repetition_and_current_question_has_priority(self):
+        store = Store(self.root / 'editions')
+        store.initialize()
+        old = store.ingest(pdf_bytes(['BX100 cold.'] * 36), 'old.pdf', version='rev.1')['document_id']
+        new = store.ingest(pdf_bytes(['BX100 requires a warm start on a clear day.']),
+                           'new.pdf', version='rev.11')['document_id']
+        rebuild(store)
+        both = search(store, 'BX100', [old, new])['citations']
+        self.assertEqual([c['document_id'] for c in both[:2]], [old, new])
+        current = search(store, 'rev.1 BX100 rev.11', [old, new], priority_question='rev.11 版呢？')
+        self.assertEqual(current['citations'][0]['document_id'], new)
+        scoped = search(store, 'BX100 rev.11', [old])
+        self.assertEqual({c['document_id'] for c in scoped['citations']}, {old})
+
+    def test_unmatched_editions_do_not_diversify_unrelated_results(self):
+        store, ident = self.ready(['HX644.', 'HX644 auxiliary.'])
+        store.ingest(pdf_bytes(['A much longer reference for HX644 on the coast.']), 'later.pdf')
+        store.ingest(pdf_bytes(['Different item.']), 'other.pdf', version='b')
+        rebuild(store)
+        result = search(store, 'HX644')
+        self.assertEqual([c['document_id'] for c in result['citations'][:2]], [ident, ident])
+
+    def test_single_term_evidence_is_a_last_resort_in_either_equivalent_scope(self):
+        store, ident = self.ready(['calendar starts tomorrow.', 'calendar extends weekly.'])
+        multi = 'calendar opening date'
+        self.assertFalse(search(store, multi, [ident])['citations'])
+        self.assertFalse(search(store, multi)['citations'])
+        answer, trace = self.traced(store, multi, ids=[ident], allow_single_term=True)
+        self.assertEqual(len(answer['citations']), 1)
+        self.assertEqual(search(store, multi, allow_single_term=True), answer)
+        self.assertFalse(search(store, multi, [], allow_single_term=True)['citations'])
+        self.assertTrue(trace['candidates'][0]['single_term_fallback'])
+        for absent in ('calendar L-93', 'calendar L93', 'calendar T#', 'unrelated description'):
+            self.assertFalse(search(store, absent, [ident], allow_single_term=True)['citations'])
+            self.assertFalse(search(store, absent, allow_single_term=True)['citations'])
+        other = store.ingest(pdf_bytes(['calendar opening in spring.']), 'calendar.pdf')['document_id']
+        rebuild(store)
+        strong = search(store, multi, [ident, other], allow_single_term=True)
+        self.assertEqual([c['document_id'] for c in strong['citations']], [other])
+        self.assertEqual(search(store, multi, allow_single_term=True), strong)
+        self.assertEqual(search(store, multi, [ident], allow_single_term=True), answer)
+
+    def test_followup_does_not_lose_a_current_term_to_a_history_only_identifier(self):
+        store, ident = self.ready(['BG472 names a sunset ticket.', 'A sunset ticket admits one guest.'])
+        question = 'BG472\nWhich guest restrictions apply?'
+        answer, trace = self.traced(store, question, ids=[ident], allow_single_term=True,
+                                    priority_question='Which guest restrictions apply?')
+        self.assertEqual([c['page_number'] for c in answer['citations']], [1, 2])
+        self.assertEqual([c['page_number'] for c in trace['candidates'] if c.get('single_term_fallback')], [2])
+
+    def test_current_condition_survives_both_fts_and_quote_limits(self):
+        old = 'Lantern ferries river landing ticket schedule'
+        pages = [f'{old} departure number {n}' for n in range(36)]
+        pages.append('Holidays use the east pier. ' + 'Extra note. ' * 30)
+        store, ident = self.ready(pages)
+        current = 'What about holidays instead?'
+        answer, trace = self.traced(store, old + '\n' + current, ids=[ident],
+                                    priority_question=current, dialogue=True, allow_single_term=True)
+        self.assertLessEqual(len(trace['candidates']), 30)
+        self.assertLessEqual(len(answer['citations']), 5)
+        self.assertIn(37, [c['page_number'] for c in answer['citations']])
+        self.assertTrue(any(c['page_number'] < 37 for c in answer['citations']))
+        self.assertEqual([c['citation_id'] for c in answer['citations']], list(range(1, len(answer['citations']) + 1)))
+
+    def test_reference_keeps_weak_subject_among_repeated_attribute_only_hits(self):
+        question = 'Where can I find hazelwood?'
+        current = 'When does it close?'
+        for n, copies in enumerate((['close'], ['close'] * 36, ['When does this gate close?'] * 36)):
+            store, ident = self.ready([f'{phrase} counter {i}' for i, phrase in enumerate(copies)]
+                                      + ['Hazelwood shuts at noon.'], name=f'attribute-{n}')
+            result, trace = self.traced(store, question + '\n' + current, ids=[ident],
+                                         priority_question=current, dialogue=True, allow_single_term=True)
+            with self.subTest(case=n):
+                self.assertLessEqual(len(trace['candidates']), 30)
+                self.assertLessEqual(len(result['citations']), 5)
+                self.assertIn(len(copies)+1, [c['page_number'] for c in result['citations'][:2]])
+                self.assertTrue(any(c['page_number'] <= len(copies) for c in result['citations']))
+
     def test_existing_index_candidate_order_limits_fingerprint_and_quotes_do_not_change(self):
         pages = ['The except* handler has synthetic detail number %d.' % n for n in range(35)]
         store, ident = self.ready(pages)
@@ -233,8 +333,8 @@ class LiteralSearchTests(unittest.TestCase):
                          [(c['chunk_id'], c['candidate_rank'], c['bm25_score']) for c in old_trace['candidates']])
         self.assertTrue(all(c['quote'] in pages for c in answer['citations']))
         self.assertEqual(before, self.snapshot(store))
-        self.assertEqual(trace['config']['retrieval_contract_version'], 7)
-        self.assertEqual(trace['config']['literal_policy']['version'], 'symbolic-identifier/2')
+        self.assertEqual(trace['config']['retrieval_contract_version'], 9)
+        self.assertEqual(trace['config']['literal_policy']['version'], 'symbolic-identifier/3')
         self.assertTrue(all(c['decision'] == 'not_evaluated_after_limit' for c in trace['candidates'][5:]))
 
     def test_source_validation_still_precedes_literal_rescue(self):

@@ -1,4 +1,4 @@
-import {$, esc, icon, toast, docTitle, isStructuredDocument, removeFavorite} from './ui.js';
+import {$, esc, toast, docTitle, bookInfo, fileBadge, isStructuredDocument, removeFavorite} from './ui.js';
 import {api, jsonPost} from './http.js';
 import * as indexJobs from './indexing-jobs.js';
 import {createPageMatchCursor, locateQuote} from './citation-location.js';
@@ -9,17 +9,46 @@ let health = null, listError = '', loading = false, uploading = false, listSeque
 let articleSequence = 0, activeArticleId = null, confirmingDeletion = false;
 let activeArticleRequest = null, pageMatchCursor = null;
 let retrievalStatus = null, retrievalError = '', preparing = false, retrievalSequence = 0;
-let replayUploadId = null;
+let replayUploadId = null, lastUploadId = null, uploadedBook = null;
 const busyIndexes = new Set(), busyDeletes = new Set(), deletedDocuments = new Set(), deleteRetries = new Map();
 let hooks;
 export function state() {
-  return {records, total, health, loading, uploading, preparing, confirmingDeletion,
+  return {records, total, health, firstPage:offset === 0 && !statusFilter, loading, uploading, preparing, confirmingDeletion,
     indexing: busyIndexes.size > 0, deleting: busyDeletes.size > 0, busyDeletes, deleteRetries,
     retrieval: retrievalStatus, backgroundIndexing: indexJobs.state().active};
 }
 export const isUnavailable = ident => deletedDocuments.has(ident);
-function changed() { hooks.changed(); }
-function listChanged() { hooks.listChanged(records); }
+function changed() {
+  if (uploadedBook && $('#importDialog').open) {
+    const waiting = !hooks.can('queryInputs');
+    $('#useUpload').hidden = waiting;
+    $('#importFeedback').textContent = waiting ? '正在确认索引状态…' : '已可检索 · ' + uploadedBook.original_filename;
+    $('#importFeedback').dataset.state = 'success';
+  }
+  hooks.changed();
+}
+function listChanged() {
+  hooks.listChanged(records);
+  if (lastUploadId) {
+    const record = records.find(doc => doc.document_id === lastUploadId);
+    if (record?.queryable) showReadyUpload(record);
+  }
+}
+function showReadyUpload(record) {
+  if (!record?.queryable || record.document_id !== lastUploadId || isUnavailable(lastUploadId)) return;
+  uploadedBook = bookInfo(record);
+}
+function resetUpload() {
+  lastUploadId = null;
+  uploadedBook = null;
+  $('#useUpload').hidden = true;
+  $('#importFeedback').textContent = '';
+}
+function clearMetadata() {
+  $('#sourceUrl').value = '';
+  $('#documentVersion').value = '';
+  $('#sourceFields').open = false;
+}
 
 function renderRetrieval() {
   const status = $('#retrievalStatus'), value = retrievalStatus?.vector.state;
@@ -31,6 +60,7 @@ function renderRetrieval() {
   status.dataset.state = retrievalError ? 'unknown' : value || 'unknown';
 }
 export async function refreshRetrieval() {
+  const previous = retrievalStatus?.vector.state;
   const sequence = ++retrievalSequence;
   try {
     const value = await api('/retrieval/status');
@@ -40,6 +70,7 @@ export async function refreshRetrieval() {
     if (sequence !== retrievalSequence) return;
     retrievalStatus = null; retrievalError = '检索状态未确认：' + error.message;
   }
+  if (previous !== retrievalStatus?.vector.state && records.some(d => !d.queryable)) renderDocuments();
   renderRetrieval(); changed();
 }
 function invalidateReads() {
@@ -97,6 +128,34 @@ function documentDescription(d) {
   if (counts.no_text) parts.push(counts.no_text + ' 处无可提取文字');
   return parts.join(' · ');
 }
+function documentRow(doc) {
+  const id = esc(doc.document_id), title = esc(docTitle(doc));
+  const failed = doc.status === 'failed' || doc.index_status === 'failed';
+  let action = '';
+  if (doc.queryable) {
+    action = `<button class="text-button" data-ask-book="${id}">提问</button>`;
+  } else if (doc.status === 'parsed') {
+    const busy = busyIndexes.has(doc.document_id) || doc.index_status === 'indexing';
+    action = ['ready','unavailable'].includes(retrievalStatus?.vector.state)
+      ? '<button class="text-button" data-open-retrieval>重建索引</button>'
+      : `<button class="text-button" data-index="${id}" ${busy ? 'disabled' : ''}>${doc.index_status === 'failed' ? '重试索引' : '建立索引'}</button>`;
+  } else if (doc.status === 'failed' && doc.error?.code !== 'DELETE_PENDING') {
+    action = '<button class="text-button" data-upload>重新上传</button>';
+  }
+  return `<article class="document-row">${fileBadge(bookInfo(doc))}
+    <div class="doc-summary">
+      <button class="doc-title" data-doc="${id}">${title}</button>
+      <p class="doc-description">${esc(documentDescription(doc))}</p>
+      <div class="doc-meta">
+        <span class="doc-category ${failed ? 'state-error' : ''}">${statusLabel(doc)}</span>
+        <span>版本 ${esc(doc.provenance.document_version || '未提供')}</span>
+      </div>
+    </div>
+    <div class="doc-row-actions">${action}
+      <button class="text-button" data-delete="${id}" aria-label="删除 ${title}">删除</button>
+    </div>
+  </article>`;
+}
 function renderDocuments() {
   $('#categoryTabs').innerHTML = [['','全部'],['parsed','已解析'],['needs_review','待复核'],['received','处理中'],['failed','处理失败']].map(([value,label]) => `<button data-status-filter="${value}" class="${statusFilter === value ? 'active' : ''}" aria-pressed="${statusFilter === value}">${label}</button>`).join('');
   $('#documentTotal').textContent = total;
@@ -108,8 +167,9 @@ function renderDocuments() {
   if (loading) $('#documentList').innerHTML = empty('正在加载文档…', '正在读取本地服务中的记录。');
   else if (listError) $('#documentList').innerHTML = empty('文档加载失败', listError) + '<div class="retry-row"><button class="secondary-button" data-refresh>重新加载</button></div>';
   else {
-    const shown = records.filter(d => !search || docTitle(d).toLowerCase().includes(search.toLowerCase()));
-    $('#documentList').innerHTML = shown.length ? shown.map(d => `<article class="document-row"><span class="doc-icon">${icon('file')}</span><div class="doc-summary"><button class="doc-title" data-doc="${esc(d.document_id)}">${esc(docTitle(d))}</button><p class="doc-description">${esc(documentDescription(d))}</p><div class="doc-meta"><span class="doc-category ${d.status === 'failed' || d.index_status === 'failed' ? 'state-error' : ''}">${statusLabel(d)}</span><span>版本 ${esc(d.provenance.document_version || '未提供')}</span></div></div><div class="doc-row-actions">${d.status === 'parsed' && !d.queryable ? `<button class="text-button" data-index="${esc(d.document_id)}" ${busyIndexes.has(d.document_id) || d.index_status === 'indexing' ? 'disabled' : ''}>${d.index_status === 'failed' ? '重试索引' : '建立索引'}</button>` : d.status === 'failed' && d.error?.code !== 'DELETE_PENDING' ? '<button class="text-button" data-upload>重新上传</button>' : ''}<button class="text-button" data-delete="${esc(d.document_id)}" aria-label="删除 ${esc(docTitle(d))}">删除</button></div></article>`).join('') : empty('没有匹配的文档', '可切换状态、清除筛选或导入资料。');
+    const shown = records.filter(d => !search || [docTitle(d),d.summary.original_filename,d.provenance?.document_version]
+      .some(field => field?.toLowerCase().includes(search.toLowerCase())));
+    $('#documentList').innerHTML = shown.length ? shown.map(documentRow).join('') : empty('没有匹配的文档', '可切换状态、清除筛选或导入资料。');
   }
   $('#listCount').textContent = loading ? '加载中' : listError ? '状态未确认' : `第 ${total ? offset + 1 : 0}–${Math.min(offset + records.length,total)} 条 / ${total} 条`;
   $('#pager').innerHTML = `<button class="text-button" data-page="-1" ${offset === 0 || loading ? 'disabled' : ''}>上一页</button><button class="text-button" data-page="1" ${offset + 20 >= total || loading ? 'disabled' : ''}>下一页</button>`;
@@ -173,11 +233,16 @@ export async function openArticle(ident, pageNumber = 1, citation = null) {
   renderMatchControls(null);
   activeArticleId = ident;
   // Keep retry context in memory; ordinary page navigation starts without a quote.
-  citation = citation ? {citation_id:citation.citation_id, quote:citation.quote, start_offset:citation.start_offset} : null;
+  citation = citation ? {citation_id:citation.citation_id, quote:citation.quote,
+    start_offset:citation.start_offset, end_offset:citation.end_offset} : null;
   activeArticleRequest = {ident, pageNumber, citation};
   // 换页或关闭弹窗都会使旧读取失效，防止迟到页文本覆盖当前页面及引用定位。
   const sequence = ++articleSequence, dialog = $('#articleDialog');
-  if (!dialog.open) dialog.showModal(); $('#articleContent').innerHTML = '<div class="article-body" role="status">正在读取原文…</div>';
+  if (!dialog.open) {
+    $('#articleReturnLabel').textContent = citation ? $('#articleReturnLabel').textContent : '关闭原文';
+    dialog.showModal();
+  }
+  $('#articleContent').innerHTML = '<div class="article-body" role="status">正在读取原文…</div>';
   if (deletedDocuments.has(ident)) { invalidateDocument(ident); return; }
   try {
     // 页响应包含文档摘要。正常读页只取这一页，避免每翻一页都传输整本手册的正文。
@@ -190,22 +255,23 @@ export async function openArticle(ident, pageNumber = 1, citation = null) {
     });
     if (sequence !== articleSequence) return;
     const d = page.document;
-    if (!['parsed','needs_review'].includes(d.status)) { $('#articleContent').innerHTML = `<div class="article-body"><h1>${esc(docTitle(d))}</h1><p>${esc(d.error?.message || '文档处理尚未完成，请刷新状态。')}</p><p class="workbench-only">${esc(ident)}</p><button class="secondary-button workbench-only" data-upload>重新上传资料</button></div>`; return; }
+    if (!['parsed','needs_review'].includes(d.status)) { $('#articleContent').innerHTML = `<div class="article-body"><h1>${esc(docTitle(d))}</h1><p>${esc(d.error?.message || '文档处理尚未完成，请刷新状态。')}</p><button class="secondary-button" data-upload>重新上传资料</button></div>`; return; }
     const structured = isStructuredDocument(d);
     const copies = d.provenance.same_bytes_other_documents;
     const unit = page.source_unit;
     const position = structured ? (unit?.label || '正文位置 ' + pageNumber) : '物理第 ' + pageNumber + ' / ' + d.summary.page_count + ' 页';
     activeArticleRequest.sourceLabel = structured ? position : '';
     const qualityMessage = pageQualityMessage(page);
-    const wordMatch = Number.isInteger(citation?.start_offset);
+    const wordMatch = Number.isInteger(citation?.start_offset) && citation.end_offset === undefined;
     const cursor = wordMatch ? createPageMatchCursor(page.text, citation.start_offset, citation.quote) : null;
     const location = wordMatch ? cursor?.current || {status:'missing',start:null,end:null}
-      : citation ? locateQuote(page.text, citation.quote) : null;
+      : citation ? locateQuote(page.text, citation.quote, citation.start_offset, citation.end_offset) : null;
     let pageText = esc(page.text || unit?.preview_text || '此处没有可显示的提取文字。');
     let locationNote = '';
     if (location) {
       const messages = {
         position:'已标出当前选中的原词。可用上一处或下一处核对同一段提取正文中的其他位置。',
+        span:'引用 [' + citation.citation_id + '] 已按原文位置核对并标出。',
         unique:`引用 [${citation.citation_id}] 已在提取正文中唯一匹配并标出。`,
         multiple:'正文中存在多处相同的引用片段，无法唯一定位。请对照全文或原件核对。',
         missing:wordMatch ? '原词位置无法核对，请重新查词。' : '正文中未找到完全相同的引用片段，无法唯一定位。请对照全文或原件核对。',
@@ -216,7 +282,7 @@ export async function openArticle(ident, pageNumber = 1, citation = null) {
         pageText = markedPageText(page.text, location);
       }
     }
-    $('#articleContent').innerHTML = `<article class="article-body"><h1>${esc(docTitle(d))}</h1><p class="article-details">${esc(position)} · 版本 ${esc(d.provenance.document_version || '未提供')}<span class="workbench-only"><br>文档 ID ${esc(ident)}${Number.isInteger(copies) && copies > 0 ? `<br>另有 ${copies} 条文档记录的原件字节完全相同。` : ''}</span></p><div class="page-controls"><button class="secondary-button workbench-only" data-delete="${ident}">删除文档</button><button class="secondary-button" data-doc="${ident}" data-source-page="${pageNumber - 1}" ${pageNumber <= 1 ? 'disabled' : ''}>${structured ? '上一处' : '上一页'}</button><button class="secondary-button" data-doc="${ident}" data-source-page="${pageNumber + 1}" ${pageNumber >= d.summary.page_count ? 'disabled' : ''}>${structured ? '下一处' : '下一页'}</button><a class="secondary-button" href="/documents/${encodeURIComponent(ident)}/file${structured ? '' : '#page=' + pageNumber}" ${structured ? 'download' : 'target="_blank" rel="noopener noreferrer"'}>${structured ? '下载原件' : '打开原 PDF ↗'}</a></div>${qualityMessage ? '<p role="status">' + esc(qualityMessage) + '</p>' : ''}${locationNote}<pre class="page-text">${pageText}</pre>${originalCells(unit)}</article>`;
+    $('#articleContent').innerHTML = `<article class="article-body"><h1>${esc(docTitle(d))}</h1><p class="article-details">${esc(position)} · 版本 ${esc(d.provenance.document_version || '未提供')}${copies > 0 ? `<br>另有 ${copies} 条文档记录的原件字节完全相同。` : ''}</p><div class="page-controls"><button class="secondary-button" data-doc="${ident}" data-source-page="${pageNumber - 1}" ${pageNumber <= 1 ? 'disabled' : ''}>${structured ? '上一处' : '上一页'}</button><button class="secondary-button" data-doc="${ident}" data-source-page="${pageNumber + 1}" ${pageNumber >= d.summary.page_count ? 'disabled' : ''}>${structured ? '下一处' : '下一页'}</button><a class="secondary-button" href="/documents/${encodeURIComponent(ident)}/file${structured ? '' : '#page=' + pageNumber}" ${structured ? 'download' : 'target="_blank" rel="noopener noreferrer"'}>${structured ? '下载原件' : '打开原 PDF ↗'}</a></div>${qualityMessage ? '<p role="status">' + esc(qualityMessage) + '</p>' : ''}${locationNote}<pre class="page-text">${pageText}</pre>${originalCells(unit)}</article>`;
     renderMatchControls(cursor);
     if (cursor) {
       // 这两个处理器只持有当前请求的页文本；切页、关闭或撤下资料时撤销。
@@ -251,6 +317,7 @@ export async function openArticle(ident, pageNumber = 1, citation = null) {
 
 export function invalidateDocument(ident) {
   deletedDocuments.add(ident);
+  if (lastUploadId === ident) resetUpload();
   if (activeArticleId === ident) {
     renderMatchControls(null);
     articleSequence++;
@@ -270,7 +337,6 @@ function confirmDeletion(doc) {
   });
 }
 function applyDeletionState(ident, doc, complete) {
-  const scopeChanged = $('#askScope').value === ident;
   invalidateDocument(ident);
   removeFavorite(ident);
   if (complete) {
@@ -284,7 +350,7 @@ function applyDeletionState(ident, doc, complete) {
   }
   listChanged();
   const message = complete ? '文档及关联服务器轨迹已删除。' : '已从知识库移除，文件或轨迹清理尚未完成。';
-  toast(message + (scopeChanged ? ' 检索范围已切回“全部可检索文档”，不会自动提问。' : ''));
+  toast(message);
 }
 async function deleteDocument(ident) {
   if (busyDeletes.size || confirmingDeletion) return;
@@ -318,15 +384,16 @@ async function deleteDocument(ident) {
 }
 function renderImportMode() {
   const current = indexJobs.state(), replay = !!replayUploadId;
-  if ($('#importTitle')) $('#importTitle').textContent = replay ? '核对原上传请求' : '上传资料';
-  if ($('#importIntro')) $('#importIntro').textContent = replay
-    ? '重新选择原件，并填写与首次请求完全一致的来源地址和版本。使用原请求 ID 重放；已有回执不会重新解析或重试索引。'
-    : current.durableImports ? '选择文件后上传、解析并保存索引意图，由本地服务投递词法索引任务。已有全部向量会失效；开始前可以取消。'
-    : '选择文件后自动上传、解析并建立词法索引。已有的全部向量索引会失效，需另行手动重建；开始前可以取消。';
-  if ($('#importModeNote')) $('#importModeNote').textContent = replay
-    ? '尚未查到回执不代表原请求不存在。刷新只查询状态；此处明确重放时沿用原 UUID，不会偷偷创建新上传。'
-    : current.durableImports ? '上传和解析仍需等待确认。看到“已解析、索引意图已提交”后，服务端可继续投递；任务接受与索引完成仍需分别核对。此前关闭页面不保证完成上传。'
-    : '上传和解析仍需等待响应。若启用后台索引，须看到任务已接受后再关闭页面；上传完成与任务接受之间关闭可能留下已保存但未索引的文档。重新打开只核对状态，不会自动继续提交。';
+  $('#importTitle').textContent = replay ? '核对原上传请求' : '添加资料';
+  const vector = ['ready','unavailable'].includes(retrievalStatus?.vector.state);
+  $('#importIntro').textContent = replay
+    ? '重新选择同一原件，填写与首次请求一致的来源和版本。已有回执不会重复解析。'
+    : vector ? '会保留已有向量索引。新资料解析后，请在检索设置中重建索引。'
+    : '选好文件即上传到本机，自动解析并建立索引。';
+  $('#importModeNote').hidden = !current.enabled && !replay;
+  $('#importModeNote').textContent = replay ? '使用原请求 ID 核对上传，避免重复保存。'
+    : current.durableImports ? '请等待上传回执。服务端会继续投递索引任务，可从资料库查看进度。'
+    : '请等到后台任务被接受再关闭页面，可从资料库查看进度。';
   if ($('#importRequestId')) { $('#importRequestId').hidden = !replay; $('#importRequestId').textContent = replay ? '原上传请求 ID：' + replayUploadId : ''; }
   if ($('#importNewUpload')) { $('#importNewUpload').hidden = !replay; $('#importNewUpload').disabled = uploading; }
 }
@@ -338,13 +405,15 @@ export function openImport(options = {}) {
       const current = indexJobs.state(), known = new Set(current.uploads.map(receipt => receipt.request_id));
       replayUploadId = [...current.uploadRequests].filter(id => !known.has(id)).at(-1) || null;
     }
-    $('#importFeedback').textContent = '';
+    resetUpload();
+    if (!replayUploadId) clearMetadata();
+    else $('#sourceFields').open = true;
   }
   renderImportMode();
   if (!$('#importDialog').open) $('#importDialog').showModal();
 }
 function confirmLexicalIndex(action) {
-  return window.confirm(action + '并尝试建立索引？已有向量索引时会保留原索引，新资料可在检索管理中显式重建后加入。');
+  return window.confirm(action + '并尝试建立索引？已有向量索引时会保留原索引，新资料可在检索设置中重建后加入。');
 }
 async function indexDocument(ident, {feedback = null, confirmed = false} = {}) {
   if (indexJobs.state().active) { toast('已有索引任务正在等待或执行，请在任务面板查看进度。'); return; }
@@ -357,35 +426,51 @@ async function indexDocument(ident, {feedback = null, confirmed = false} = {}) {
     if (indexJobs.state().enabled) {
       // 后台接口只确认任务接受；索引是否完成，要由任务回执和后续文档、检索状态分别确认。
       const job = await indexJobs.enqueueIndex(ident, {confirmed:true});
-      const message = job ? '文档已保存，索引任务已接受。可关闭页面；进度和结果请在管理页的索引任务中核对。'
+      const message = job ? '文档已保存，索引任务已接受。可关闭页面；进度和结果请在资料库的索引任务中核对。'
         : '文档已保存，但索引任务提交结果未确认。请在索引任务中刷新核对或用原任务 ID 重新提交。';
       if (feedback) { feedback.textContent = message; feedback.dataset.state = job ? 'success' : 'error'; }
       else toast(message);
       return;
     }
-    await api(`/documents/${ident}/index`, jsonPost({}));
+    const indexed = await api(`/documents/${ident}/index`, jsonPost({}));
     await refreshRetrieval();
     renderRetrieval(); changed();
-    if (feedback) {feedback.textContent = '文档已保存，词法索引已就绪。'; feedback.dataset.state = 'success';}
+    if (feedback) {
+      feedback.textContent = '已保存，请在资料库核对索引状态。';
+      feedback.dataset.state = 'success';
+      showReadyUpload(indexed);
+    }
     else toast('文档的词法索引已就绪。');
-  } catch(error) { if (feedback) {feedback.innerHTML = `文档已解析保存，索引尚未就绪。${esc(error.message)} <button class="secondary-button" data-index="${ident}">重试索引</button>`; feedback.dataset.state = 'error';} else toast(error.message); }
+  } catch(error) {
+    if (!feedback) toast(error.message);
+    else {
+      const action = error.code === 'VECTOR_INDEX_PRESERVED'
+        ? '<button class="secondary-button" data-open-retrieval>检索设置</button>'
+        : `<button class="secondary-button" data-index="${esc(ident)}">重试索引</button>`;
+      feedback.innerHTML = `资料已保存，索引尚未就绪。${esc(error.message)} ${action}`;
+      feedback.dataset.state = 'error';
+    }
+  }
   finally { busyIndexes.delete(ident); invalidateReads(); await loadDocuments(); }
 }
 function supportedFormats() {
   return health?.formats || ['.pdf', '.docx'];
 }
-async function importFiles(files) {
+async function importFiles(files, dropped = false) {
   if (indexJobs.state().active) { toast('请先等待当前索引任务完成，或取消尚未执行的任务。'); return; }
   if (preparing) { toast('正在重建索引，请完成后再上传。'); return; }
   if (uploading || !files.length) return;
+  resetUpload();
   const feedback = $('#importFeedback'); feedback.dataset.state = 'error';
   if (files.length !== 1) { feedback.textContent = '每次只上传一个文件。'; return; }
   const file = files[0];
   if (!supportedFormats().some(suffix => file.name.toLowerCase().endsWith(suffix))) {
     feedback.textContent = '请选择以下格式：' + supportedFormats().join('、'); return;
   }
-  if (file.size > 10 * 1024 * 1024) {feedback.textContent = '文件超过 10 MiB。'; return;}
-  if (!confirmLexicalIndex(replayUploadId ? '使用原上传请求 ID 重放此文件 ' : '上传此文件 ')) { $('#fileInput').value = ''; feedback.textContent = '已取消，未上传或修改索引。'; feedback.dataset.state = 'cancelled'; return; }
+  if (file.size > (health?.max_file_bytes || 10 * 1024 * 1024)) {feedback.textContent = '文件超过 10 MiB。'; return;}
+  const confirmUpload = dropped || replayUploadId || indexJobs.state().durableImports || ['ready','unavailable'].includes(retrievalStatus?.vector.state);
+  if (confirmUpload && !confirmLexicalIndex(replayUploadId ? '使用原上传请求 ID 重放此文件 ' : '上传此文件 ')) { $('#fileInput').value = ''; feedback.textContent = '已取消，未上传或修改索引。'; feedback.dataset.state = 'cancelled'; return; }
+  $('#sourceUrl').disabled = $('#documentVersion').disabled = true;
   uploading = true; invalidateReads(); renderRetrieval(); changed(); $('#fileInput').disabled = true; $('#importDialog').querySelectorAll('[data-close]').forEach(e=>e.disabled=true);
   // 这是上传及服务端解析的阶段提示，不是字节进度；收到响应前不能宣告解析成功。
   feedback.textContent = '正在上传并解析文件…'; feedback.dataset.state = 'loading';
@@ -396,10 +481,13 @@ async function importFiles(files) {
       const current = indexJobs.state(), id = receipt?.request_id || current.lastUploadRequestId || replayUploadId;
       // 回执分别描述解析和投递状态；收到回执并不意味着文档已完成索引、可以检索。
       if (receipt) {
+        lastUploadId = receipt.document_id;
+        clearMetadata();
         feedback.textContent = current.uploadIssues.get(id) || indexJobs.uploadMessage(receipt);
         feedback.dataset.state = ['failed','interrupted','deleted'].includes(receipt.upload_state)
           || ['uncertain','blocked'].includes(receipt.dispatch_state) ? 'error' : 'success';
         replayUploadId = null;
+        showReadyUpload(records.find(d => d.document_id === lastUploadId));
       } else {
         replayUploadId = id;
         feedback.textContent = (current.uploadIssues.get(id) || '上传结果未确认。请在上传回执中刷新核对；明确重放时需重新选择原件，并沿用原请求 ID。')
@@ -411,8 +499,10 @@ async function importFiles(files) {
     }
     // 普通上传先确认解析保存，再另发索引请求；第二步失败时不能把已保存的文档 当作上传失败。
     const doc = await api('/documents',{method:'POST',body});
+    lastUploadId = doc.document_id;
+    clearMetadata();
     if (doc.status === 'needs_review') {
-      feedback.textContent = '原件已保存，暂无可索引正文。请在知识库打开文档核对来源。';
+      feedback.textContent = '原件已保存，暂无可索引正文。请在资料库打开文档核对来源。';
       feedback.dataset.state = 'success';
       await loadDocuments();
       return;
@@ -420,7 +510,7 @@ async function importFiles(files) {
     feedback.textContent = `已解析并保存 ${doc.summary.page_count}${isStructuredDocument(doc) ? ' 个正文位置' : ' 页'}。${indexJobs.state().enabled ? '正在提交索引任务…' : '正在建立检索索引…'}`;
     await indexDocument(doc.document_id, {feedback, confirmed: true});
   } catch(error) {feedback.textContent = error.message + (error.documentId ? ` 文档 ID：${error.documentId}。可在列表查询状态或重新上传。` : ''); feedback.dataset.state = 'error'; await loadDocuments();}
-  finally {uploading = false; $('#fileInput').disabled = false; $('#fileInput').value = ''; $('#importDialog').querySelectorAll('[data-close]').forEach(e=>e.disabled=false); renderImportMode(); renderRetrieval(); changed();}
+  finally {uploading = false; $('#sourceUrl').disabled = $('#documentVersion').disabled = false; $('#fileInput').disabled = false; $('#fileInput').value = ''; $('#importDialog').querySelectorAll('[data-close]').forEach(e=>e.disabled=false); renderImportMode(); renderRetrieval(); changed();}
 }
 
 export function initDocuments(callbacks) {
@@ -435,7 +525,29 @@ export function initDocuments(callbacks) {
   $('#importBtn').addEventListener('click', openImport);
   $('#importNewUpload')?.addEventListener('click', () => {
     if (uploading || !window.confirm('原上传不会被取消，可能已经保存。使用新请求 ID 可能创建重复文档。确认要明确开始一次新上传吗？')) return;
-    replayUploadId = null; $('#fileInput').value = ''; $('#importFeedback').textContent = '已切换为新上传；选择文件后仍需确认。'; renderImportMode();
+    replayUploadId = null; clearMetadata(); resetUpload(); $('#fileInput').value = ''; $('#importFeedback').textContent = '已切换为新上传；选择文件后仍需确认。'; renderImportMode();
+  });
+  $('#useUpload').addEventListener('click', () => {
+    if (!uploading && uploadedBook && !isUnavailable(uploadedBook.document_id)) {
+      $('#importDialog').close();
+      hooks.useBook(uploadedBook);
+    }
+  });
+  const chat = $('#askView');
+  chat.addEventListener('dragover', event => {
+    if (!event.dataTransfer.types.includes('Files')) return;
+    event.preventDefault();
+    $('#fileOverlay').hidden = !hooks.can('import');
+  });
+  chat.addEventListener('dragleave', event => {
+    if (!chat.contains(event.relatedTarget)) $('#fileOverlay').hidden = true;
+  });
+  chat.addEventListener('drop', event => {
+    event.preventDefault();
+    $('#fileOverlay').hidden = true;
+    if (!hooks.can('import') || !event.dataTransfer.files.length) return;
+    openImport();
+    if (!replayUploadId) importFiles([...event.dataTransfer.files],true);
   });
   $('#fileInput').addEventListener('change', event => importFiles([...event.target.files]));
   $('#dropzone').addEventListener('dragover', event => { event.preventDefault(); $('#dropzone').classList.add('dragover'); });
@@ -464,7 +576,11 @@ export function initDocuments(callbacks) {
       openArticle(ident, pageNumber, citation);
     }
     if (button.hasAttribute('data-refresh')) loadDocuments();
-    if (button.hasAttribute('data-upload')) openImport();
+    if (button.hasAttribute('data-upload') && hooks.can('import')) openImport();
+    if (button.dataset.askBook) {
+      const book = records.find(record => record.document_id === button.dataset.askBook);
+      if (book?.queryable) hooks.useBook(bookInfo(book));
+    }
     if (button.dataset.index) indexDocument(button.dataset.index, {feedback: $('#importDialog').open ? $('#importFeedback') : null});
     if (button.dataset.delete) deleteDocument(button.dataset.delete);
     if (button.hasAttribute('data-status-filter')) { statusFilter=button.dataset.statusFilter; offset=0; loadDocuments(); }

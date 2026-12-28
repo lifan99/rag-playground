@@ -57,6 +57,30 @@ class FormatRegistryApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200, response.text)
         return response.json()
 
+    def test_long_lines_keep_source_coordinates_across_reader_and_index_boundaries(self):
+        for ext in ('txt', 'md'):
+            header = '首行\n\n' + ('```log\n' if ext == 'md' else '')
+            footer = '\n```' if ext == 'md' else ''
+            line = '读' * 637 + 'PF-921' + '行' * 254 + 'CK703' + '文' * 700
+            raw = (header + line + footer).encode()
+            ident = self.upload('log.' + ext, raw)['document_id']
+            self.client.post(f'/documents/{ident}/index', json={}).raise_for_status()
+            for term in ('PF-921', 'CK703'):
+                with self.subTest(ext=ext, term=term):
+                    matches = self.client.get(f'/library/{ident}/find', params={'q': term}).json()['items']
+                    self.assertEqual(len(matches), 1)
+                    hit = matches[0]
+                    self.assertEqual(hit['start_offset'], line.index(term))
+                    source = self.source(ident, hit['page_number'])
+                    self.assertEqual(source['text'], line)
+                    locator = source['source_unit']['locator']
+                    self.assertEqual(locator['start_line'], 1 + header.count('\n'))
+                    self.assertEqual(locator['start_column'], 1)
+                    answer = self.client.post('/search', json={'question': term, 'document_ids': [ident]}).json()
+                    self.assertIn(term, answer['citations'][0]['quote'])
+                    self.assertEqual(answer['citations'][0]['page_number'], hit['page_number'])
+            self.assertEqual(self.client.get(f'/documents/{ident}/file').content, raw)
+
     def test_new_document_formats_are_searchable_with_source_native_locations(self):
         presentation = Presentation()
         presentation.slides.add_slide(presentation.slide_layouts[6])

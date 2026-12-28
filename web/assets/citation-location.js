@@ -49,9 +49,17 @@ export function createPageMatchCursor(text, offset, phrase) {
 }
 
 // Coordinates are JavaScript string offsets, used only to slice this same text.
-export function locateQuote(text, quote) {
+export function locateQuote(text, quote, startOffset, endOffset) {
   const result = status => ({status, start:null, end:null});
   if (!quote) return result('empty');
+  if (startOffset != null || endOffset != null) {
+    // A saved range identifies one occurrence. Never highlight a different
+    // occurrence if the page or the stored coordinates have changed.
+    if (!Number.isInteger(startOffset) || !Number.isInteger(endOffset)
+        || endOffset - startOffset !== [...quote].length) return result('missing');
+    const match = locatePageMatch(text, startOffset, quote);
+    return match.start === null ? match : {...match, status:'span'};
+  }
   const start = text.indexOf(quote);
   if (start === -1) return result('missing');
   // Advance one character, not the quote length: overlapping matches count too.

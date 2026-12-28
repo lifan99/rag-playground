@@ -86,6 +86,8 @@ class ComparisonTests(unittest.TestCase):
         trace = self.client.get('/query-traces/' + response.headers['X-Trace-ID']).json()
         self.assertEqual(trace['document_ids'], [self.a, self.b])
         self.assertNotIn('THIRD_PRIVATE_MARKER', json.dumps(trace))
+        self.assertNotIn('NEEDLE', json.dumps(trace))
+        self.assertNotIn('Lexical versus vector.', json.dumps(trace))
         self.assertFalse(trace['evaluation']['eligible_for_live_answer_evaluation'])
         deleted = self.client.request('DELETE', f'/documents/{self.a}', json={})
         self.assertEqual(deleted.status_code, 200)

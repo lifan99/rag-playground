@@ -140,6 +140,8 @@ class Citation(BaseModel):
     document_version: str | None
     source_url: str | None
     quote: str
+    start_offset: int | None = None
+    end_offset: int | None = None
 
 
 class SearchResponse(BaseModel):

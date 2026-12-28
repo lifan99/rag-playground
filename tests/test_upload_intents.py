@@ -191,15 +191,15 @@ class UploadIntentTests(unittest.TestCase):
         serialized = json.dumps(receipt)
         for private in (self.filename, self.source_url, self.version, 'ZXINT428', 'request_fingerprint', 'source_revision_id'):
             self.assertNotIn(private, serialized)
-        with patch('rag_app.documents.records.parse_pdf', side_effect=AssertionError('replay must not parse')):
+        with patch('rag_app.documents.parsing.parse_pdf', side_effect=AssertionError('replay must not parse')):
             replayed = self.ingest(request.upper())
         self.assertEqual(replayed, receipt)
         self.assertEqual(self.document_count(), 1)
 
     def test_same_key_concurrent_uploads_reserve_once_and_never_reparse(self):
-        import rag_app.documents.records as records
+        from rag_app.documents import parsing
         entered, release = threading.Event(), threading.Event()
-        real_parse = records.parse_pdf
+        real_parse = parsing.parse_pdf
         request = uuid4().hex
 
         def blocked_parse(path):
@@ -208,7 +208,7 @@ class UploadIntentTests(unittest.TestCase):
                 raise RuntimeError('Synthetic parser release timed out')
             return real_parse(path)
 
-        with patch.object(records, 'parse_pdf', side_effect=blocked_parse) as parser:
+        with patch.object(parsing, 'parse_pdf', side_effect=blocked_parse) as parser:
             with ThreadPoolExecutor(max_workers=2) as executor:
                 first = executor.submit(self.ingest, request)
                 try:
@@ -242,7 +242,7 @@ class UploadIntentTests(unittest.TestCase):
         failed = self.intents.get(request)
         self.assertEqual((failed['state'], failed['upload_state'], failed['dispatch_state']),
                          ('parse_failed', 'failed', 'not_ready'))
-        with patch('rag_app.documents.records.parse_pdf', side_effect=AssertionError('failed replay must not parse')):
+        with patch('rag_app.documents.parsing.parse_pdf', side_effect=AssertionError('failed replay must not parse')):
             repeated = UploadIntents(self.store).ingest(empty_pdf, self.filename, self.source_url, self.version, request)
         self.assertEqual(repeated, failed)
         self.assertEqual(self.document_count(), 1)
@@ -287,7 +287,7 @@ class UploadIntentTests(unittest.TestCase):
         self.queue.db.unlink()
         disabled = UploadIntents(self.store)
         self.notify.reset_mock()
-        with patch('rag_app.documents.records.parse_pdf', side_effect=AssertionError('disabled replay must not parse')):
+        with patch('rag_app.documents.parsing.parse_pdf', side_effect=AssertionError('disabled replay must not parse')):
             fetched = disabled.get(receipt['request_id'])
             listed = disabled.list()
             replayed = disabled.replay(self.content, self.filename, self.source_url, self.version, receipt['request_id'])

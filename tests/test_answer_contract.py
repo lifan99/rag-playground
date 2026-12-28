@@ -6,6 +6,20 @@ from rag_app.retrieval.generation import InvalidGroundedResponse, grounded_respo
 
 
 class AnswerContractTests(unittest.TestCase):
+    def test_short_answer_uses_only_supplied_quotes_and_a_single_format(self):
+        evidence = [{"citation_id": 1}, {"citation_id": 3}]
+        item = {"text": "Closed on Wednesdays.", "citation_ids": [3]}
+        answer = {"outcome": "answered", "short_answer": item}
+        result = grounded_response(answer, evidence, allow_short=True)
+        self.assertEqual(result["answer"], "Closed on Wednesdays. [1]")
+        self.assertEqual(result["citations"], [{"citation_id": 1}])
+        for payload in ({**answer, "claims": [item]}, {**answer, "steps": []},
+                        {"outcome": "answered", "claims": [item]},
+                        {**answer, "short_answer": {**item, "citation_ids": [2]}},
+                        {**answer, "outcome": "insufficient_evidence", "message": "Unknown"}):
+            with self.subTest(payload=payload), self.assertRaises(InvalidGroundedResponse):
+                grounded_response(payload, evidence, allow_short=True)
+
     def test_missing_wrong_empty_and_oversized_sections_remain_invalid(self):
         evidence = [{"citation_id": 1}]
         for value in (None, "private-marker", {}, [], [{}] * 13):

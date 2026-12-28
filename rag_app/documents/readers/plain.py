@@ -72,7 +72,7 @@ def parse(raw: bytes, *, markdown: bool) -> Document:
     blocks, gaps = [], []
     headings: list[tuple[int, str]] = []
 
-    def location(first: int, last: int, column: int = 1) -> dict:
+    def location(first: int, last: int) -> dict:
         label = f"第 {first} 行" if first == last else f"第 {first}–{last} 行"
         return {
             "kind": "lines",
@@ -80,7 +80,7 @@ def parse(raw: bytes, *, markdown: bool) -> Document:
             "label": label,
             "start_line": first,
             "end_line": last,
-            "start_column": column,
+            "start_column": 1,
             "heading": [h for _, h in headings],
         }
 
@@ -99,12 +99,8 @@ def parse(raw: bytes, *, markdown: bool) -> Document:
         if first in titles:
             level, title = titles[first]
             headings = [(d, h) for d, h in headings if d < level] + [(level, title)]
-        if len(line) > 640:
-            for offset in range(0, len(line), 640):
-                part = line[offset : offset + 640]
-                if part.strip():
-                    blocks.append(Block(part, location(first + 1, i, offset + 1)))
-            continue
+        # Keep a long line as one addressable source. The indexer can overlap
+        # windows within it, and manual lookup can search across any window.
         while (
             i < len(lines)
             and states[i] == "text"

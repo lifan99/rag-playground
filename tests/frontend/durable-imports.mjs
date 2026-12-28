@@ -454,5 +454,33 @@ await check('ordinary upload keeps a review-only original without sending an ind
   assert.match(element('#importFeedback').textContent,/原件已保存，暂无可索引正文/);
 });
 
+await check('consecutive uploads from one open dialog do not reuse the previous source or version', async()=>{
+  reset();
+  const documents=await fresh('documents'), received=[];
+  window.confirm=()=>true;
+  documents.initDocuments({changed(){},listChanged(){},unavailable(){},can:()=>true});
+  globalThis.fetch=async(path,options={})=>{
+    if (options.method==='POST') {
+      assert.equal(path,'/documents');
+      received.push([options.body.get('source_url'),options.body.get('document_version')]);
+      return response({document_id:DOC,status:'needs_review',summary:{page_count:1}},201);
+    }
+    if (path==='/health') return response({jobs:{enabled:false},deletion:{pending:0}});
+    if (path.startsWith('/documents?')) return response({items:[],total:0});
+    if (path==='/retrieval/status') return response({vector:{state:'index_missing'}});
+    return notFound();
+  };
+  await documents.loadDocuments();await settle();
+  element('#documentVersion').value='Winter';
+  element('#sourceUrl').value='https://manual.invalid/catalog';
+  for (const name of ['specification.pdf','unrelated.pdf']) {
+    const file=new File(['test-only'],name,{type:'application/pdf'});
+    await element('#fileInput').handlers.get('change')({target:{files:[file]}});
+    assert.equal(element('#documentVersion').value,'');assert.equal(element('#sourceUrl').value,'');
+    assert.equal(element('#useUpload').hidden,true);
+  }
+  assert.deepEqual(received,[['https://manual.invalid/catalog','Winter'],['','']]);
+});
+
 console.log(JSON.stringify({tests:results.length,passed:results.length,failed:0,
   mode:'controlled_frontend_only_no_server_upload_or_models',results},null,2));

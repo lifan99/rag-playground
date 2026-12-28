@@ -109,11 +109,12 @@ def decode_profile(row) -> EvidenceProfile:
         try:
             if not isinstance(chunking, dict):
                 raise ValueError("Invalid chunking object")
-            if chunking.get('algorithm') == 'recursive-page-token/1':
+            if chunking.get('algorithm') in ('recursive-page-token/1', 'recursive-page-token/2'):
                 from ..retrieval.splitting import candidate_spec
                 if type(chunking['size']) is not int or chunking['size'] < 1:
                     raise ValueError('Invalid token size')
-                actual = candidate_spec(chunking['size'])
+                revision_number = 1 if chunking['algorithm'] == 'recursive-page-token/1' else 2
+                actual = candidate_spec(chunking['size'], revision=revision_number)
             else:
                 actual = ChunkingSpec(chunking["size"], chunking["overlap"]).as_dict()
             if chunking != actual:

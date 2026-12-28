@@ -202,7 +202,7 @@ def main(argv=None):
         from rag_app.documents.records import Store
         from rag_app.retrieval.index import rebuild, status
         from rag_app.retrieval.embedding import BGEEmbedder
-        from rag_app.retrieval.splitting import RecursivePageSplitter
+        from rag_app.retrieval.splitting import local_token_splitter
         fixture = project/'evaluation/fixtures/phase_three'
         freeze, page_data, questions = checked_fixture(fixture)
         report['fixture_sha256'] = freeze['files']
@@ -219,7 +219,7 @@ def main(argv=None):
                          parser_spec={**parsed.parser_spec, 'evaluation_page_mask': sorted(selected), 'masked_page_text': ''})
         with patch('socket.has_ipv6', False):
             encoder = BGEEmbedder(args.model_dir)
-            token_splitter = RecursivePageSplitter(project/'evaluation/assets/bge-tokenizer.json')
+            token_splitter = local_token_splitter(args.model_dir)
         report['embedding_fingerprint'] = encoder.fingerprint
         report['embedding_contract'] = encoder.contract
         report['setup_seconds'] = time.perf_counter()-started
@@ -234,8 +234,8 @@ def main(argv=None):
                 try:
                     store = Store(Path(directory)/label)
                     store.initialize()
-                    with patch('rag_app.documents.records.parse_pdf', return_value=masked), \
-                         patch('rag_app.documents.records.uuid4', return_value=UUID('13121100-0000-4000-8000-000000000001')):
+                    with patch('rag_app.documents.parsing.parse_pdf', return_value=masked), \
+                         patch('rag_app.documents.ingestion.uuid4', return_value=UUID('13121100-0000-4000-8000-000000000001')):
                         doc = store.ingest((fixture/'python-3.12.11-tutorial.pdf').read_bytes(), 'python-3.12.11-tutorial.pdf')['document_id']
                     before_build = time.perf_counter()
                     built = rebuild(store, encoder=encoder, splitter=splitter)

@@ -1,10 +1,8 @@
 from __future__ import annotations
 
 import json
-import logging
 import os
 import sqlite3
-from collections import Counter
 from functools import wraps
 from typing import Any
 from datetime import datetime, timezone
@@ -16,16 +14,13 @@ from ..errors import ServiceError
 from .evidence import canonical_json, text_sha256, make_revision
 from hashlib import sha256
 from ..config import ChunkingSpec
-from .processing import parse_pdf
-from .word import parse_docx
-from .formats import ORIGINAL_MEDIA_TYPES, SUPPORTED_FORMATS_MESSAGE, original_suffix
+from .formats import ORIGINAL_MEDIA_TYPES
+from .ingestion import ingest_document, log_failure
 from ..lifecycle import DocumentBusy, gate_for
 from ..safe_paths import absolute_path, identity, open_directory, unlink_originals
 
-from pypdf.errors import DependencyError, PdfReadError
 
 
-logger = logging.getLogger(__name__)
 
 
 _DOCUMENT_WITH_PROVENANCE = """
@@ -46,16 +41,6 @@ _LIBRARY_DOCUMENTS = """
     WHERE d.status='parsed' AND d.index_status='ready'
       AND NOT EXISTS (SELECT 1 FROM document_deletions x WHERE x.document_id=d.document_id)
 """
-
-
-def log_failure(operation: str, ident: str, exc: Exception) -> None:
-    """Log diagnostic context without document contents or exception messages.
-
-    Parser/OS exceptions may embed private text or paths, so deliberately record
-    only the operation, generated document ID and exception class.
-    """
-    logger.error("operation=%s document_id=%s exception_type=%s",
-                 operation, ident, type(exc).__name__)
 
 
 def now() -> str:
@@ -251,138 +236,52 @@ class Store:
             log_failure("ingest_verify_commit", ident, exc)
         raise ServiceError(503, "UPLOAD_COMMIT_UNCERTAIN", "解析提交结果未确认，原件已保留，请按文档 ID 核对。", ident)
 
-    def _save_and_parse_original(self, content, ident, suffix):
-        partial_path = self.originals / (ident + ".part")
-        original_path = self.originals / (ident + suffix)
-        try:
-            with partial_path.open("xb") as stream:
-                stream.write(content)
-            # 独占创建和硬链接都拒绝覆盖已有原件。
-            os.link(partial_path, original_path)
-            partial_path.unlink()
-        except OSError as exc:
-            log_failure("ingest_save_original", ident, exc)
-            raise ServiceError(500, "SAVE_FAILED", "原文件保存失败。", ident) from None
-        try:
-            parser = {".pdf": parse_pdf, ".docx": parse_docx}.get(suffix)
-            if parser is None:
-                from .structured import parse_structured
-                parsed = parse_structured(original_path, suffix)
-            else:
-                parsed = parser(original_path)
-            quality_counts = Counter(unit["quality"] for unit in parsed.units)
-            metadata = {
-                "source_format": suffix[1:],
-                "source_path": f"data/originals/{ident}{suffix}",
-                "total_pages": len(parsed.pages),
-                "title": parsed.title,
-                "author": parsed.author,
-                "quality_counts": dict(quality_counts),
-            }
-        except (DependencyError, ImportError) as exc:
-            log_failure("ingest_parse", ident, exc)
-            raise ServiceError(500, "INTERNAL_ERROR", "解析环境缺少必要依赖。", ident) from None
-        except OSError as exc:
-            log_failure("ingest_parse", ident, exc)
-            raise ServiceError(500, "INTERNAL_ERROR", "已保存文件无法读取。", ident) from None
-        except (PdfReadError, ValueError, TypeError, KeyError, IndexError) as exc:
-            log_failure("ingest_parse", ident, exc)
-            raise ServiceError(422, "PARSE_FAILED", f"无法解析此 {suffix[1:].upper()}，请核对格式或加密状态。", ident) from None
-        if not parsed.text and suffix == ".pdf" and not (quality_counts["needs_ocr"] or quality_counts["review"]):
-            raise ServiceError(422, "NO_TEXT", "PDF 没有可提取的正文或已识别的图像。", ident)
-        return parsed, metadata
+    def _receive_upload(self, ident, filename, byte_size, source_url, version):
+        with self.connection() as connection:
+            insert_received_document(connection, ident, filename, byte_size, source_url, version, now())
 
-    def _record_upload_failure(self, ident, exc, intent):
-        if not isinstance(exc, ServiceError):
-            log_failure("ingest", ident, exc)
-        # 已明确分类的业务错误原样保留；存储错误和意外错误分别给出可定位的失败原因。
-        if isinstance(exc, ServiceError):
-            error = exc
-        elif isinstance(exc, sqlite3.Error):
-            error = ServiceError(503, "PERSIST_FAILED", "正文持久化失败。", ident)
-        else:
-            error = ServiceError(500, "INTERNAL_ERROR", "文档处理失败。", ident)
-        error.message += self._cleanup_failed_upload(ident)
-        try:
-            with self.connection() as connection:
-                connection.execute("DELETE FROM pages WHERE document_id=?", (ident,))
-                connection.execute(
-                    "UPDATE documents SET status='failed',text=NULL,metadata_json=NULL,"
-                    "error_code=?,error_message=?,updated_at=? WHERE document_id=?",
-                    (error.code, error.message, now(), ident),
-                )
-                if intent is not None:
-                    intent.failed(connection, error.code)
-        except sqlite3.Error as exc:
-            log_failure("ingest_persist_failure", ident, exc)
-            error.message += " 失败状态暂时无法保存，请按 ID 查询确认；修复存储故障后停止服务并通过单进程启动器重启恢复。"
-        return error
+    @staticmethod
+    def _write_parsed_document(connection, ident, content, parsed, metadata, status):
+        # The ingestion service keeps this write and the optional receipt in one transaction.
+        connection.executemany(
+            "INSERT INTO pages VALUES(?,?,?)",
+            [(ident, number, body) for number, body in parsed.pages],
+        )
+        connection.executemany(
+            "INSERT INTO source_units(document_id,page_number,unit_json) VALUES(?,?,?)",
+            [(ident, number, canonical_json(unit))
+             for (number, _), unit in zip(parsed.pages, parsed.units, strict=True)],
+        )
+        source_digest = sha256(content).hexdigest()
+        page_manifest = [[number, text_sha256(body)] for number, body in parsed.pages]
+        revision_id = make_revision(ident, source_digest, parsed.parser_spec, page_manifest)
+        connection.execute(
+            "INSERT INTO document_evidence VALUES(?,1,?,?,?,?,NULL)",
+            (ident, source_digest, canonical_json(parsed.parser_spec),
+             canonical_json(page_manifest), revision_id),
+        )
+        connection.execute(
+            "UPDATE documents SET status=?,page_count=?,text=?,metadata_json=?,updated_at=? WHERE document_id=?",
+            (status, len(parsed.pages), parsed.text, canonical_json(metadata), now(), ident),
+        )
+        return revision_id
+
+    def _persist_upload_failure(self, ident, error, intent):
+        with self.connection() as connection:
+            connection.execute("DELETE FROM pages WHERE document_id=?", (ident,))
+            connection.execute(
+                "UPDATE documents SET status='failed',text=NULL,metadata_json=NULL,"
+                "error_code=?,error_message=?,updated_at=? WHERE document_id=?",
+                (error.code, error.message, now(), ident),
+            )
+            if intent is not None:
+                intent.failed(connection, error.code)
 
     @document_operation
     def ingest(self, content: bytes, filename: str, source_url: str | None = None,
                version: str | None = None, *, _intent=None) -> dict[str, Any]:
-        """留下接收记录，保存并解析原件，再一次提交页、来源和解析终态。"""
-        suffix = original_suffix(filename)
-        if suffix is None:
-            raise ServiceError(415, "UNSUPPORTED_FILE", SUPPORTED_FORMATS_MESSAGE)
-        ident = _intent.document_id if _intent is not None else str(uuid4())
-        if _intent is None:
-            try:
-                with self.connection() as connection:
-                    insert_received_document(connection, ident, filename, len(content), source_url, version, now())
-            except sqlite3.Error as exc:
-                log_failure("ingest_create_record", ident, exc)
-                raise ServiceError(503, "PERSIST_FAILED", "无法创建文档记录，请稍后重试。", ident) from None
-
-        try:
-            parsed, metadata = self._save_and_parse_original(content, ident, suffix)
-        except Exception as exc:
-            raise self._record_upload_failure(ident, exc, _intent) from None
-
-        status = "parsed" if parsed.text else "needs_review"
-        revision_id = None
-        try:
-            with self.connection() as connection:
-                connection.executemany(
-                    "INSERT INTO pages VALUES(?,?,?)",
-                    [(ident, number, body) for number, body in parsed.pages],
-                )
-                connection.executemany(
-                    "INSERT INTO source_units(document_id,page_number,unit_json) VALUES(?,?,?)",
-                    [(ident, number, canonical_json(unit))
-                     for (number, _), unit in zip(parsed.pages, parsed.units, strict=True)],
-                )
-                source_digest = sha256(content).hexdigest()
-                page_manifest = [[number, text_sha256(body)] for number, body in parsed.pages]
-                revision_id = make_revision(ident, source_digest, parsed.parser_spec, page_manifest)
-                connection.execute(
-                    "INSERT INTO document_evidence VALUES(?,1,?,?,?,?,NULL)",
-                    (ident, source_digest, canonical_json(parsed.parser_spec),
-                     canonical_json(page_manifest), revision_id),
-                )
-                connection.execute(
-                    "UPDATE documents SET status=?,page_count=?,text=?,metadata_json=?,updated_at=? WHERE document_id=?",
-                    (status, len(parsed.pages), parsed.text, canonical_json(metadata), now(), ident),
-                )
-                if _intent is not None:
-                    # 解析结果与待投递回执共用本事务，任务入队由提交后的发布流程负责。
-                    _intent.store_parse_result(connection, status, revision_id)
-        except Exception as exc:
-            # 数据库可能已提交；独立读取能够确认回滚后，才允许清理原件。
-            if _intent is None:
-                result = self._ordinary_parse_result_after_error(ident, status, revision_id, len(parsed.pages))
-                if result is not None:
-                    return result
-            elif _intent.committed():
-                return self.get(ident, include_text=False)
-            raise self._record_upload_failure(ident, exc, _intent) from None
-
-        # 此时解析已提交；只读结果失败不应触发原件清理或把成功记录改为失败。
-        try:
-            return self.get(ident, include_text=False)
-        except sqlite3.Error as exc:
-            log_failure("ingest_read_result", ident, exc)
-            raise ServiceError(503, "PERSIST_FAILED", "结果读取失败，请使用文档 ID 查询确认。", ident) from None
+        # Keep document lifecycle ownership at the existing entry point.
+        return ingest_document(self, content, filename, source_url, version, intent=_intent)
 
     @staticmethod
     def serialize(row: sqlite3.Row, include_text: bool = False) -> dict[str, Any]:
@@ -505,10 +404,11 @@ class Store:
         if not document['queryable'] or text[offset:end] != match:
             raise ServiceError(409, 'SOURCE_ANCHOR_UNAVAILABLE', '原词位置已无法核对，请重新查找。')
         # 只把访客在查词结果中看见的上下文作为指定原文，从当前保存的物理页重新取字。
+        start, stop = max(0, offset - _FIND_CONTEXT_CHARS), min(len(text), end + _FIND_CONTEXT_CHARS)
         return {'citation_id': 1, 'document_id': document['document_id'],
                 'document_title': (document['metadata'] or {}).get('title') or document['summary']['original_filename'],
                 'document_version': document['provenance']['document_version'],
-                'page_number': number, 'quote': text[max(0, offset - _FIND_CONTEXT_CHARS):end + _FIND_CONTEXT_CHARS],
+                'page_number': number, 'quote': text[start:stop], 'start_offset': start, 'end_offset': stop,
                 'source_url': document['provenance']['source_url'],
                 'section': page['source_unit']['label'] if document['metadata']['source_format'] != 'pdf' else None}
 

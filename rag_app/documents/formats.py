@@ -10,12 +10,12 @@ class FileFormat:
     container: bool = False
 
 
-_MARKDOWN = FileFormat("text/markdown", "markdown", "md-2")
+_MARKDOWN = FileFormat("text/markdown", "markdown", "md-3")
 _JPEG = FileFormat("image/jpeg", "jpeg", "jpeg-1")
 FORMATS = {
     ".pdf": FileFormat("application/pdf", "pdf"),
     ".docx": FileFormat("application/vnd.openxmlformats-officedocument.wordprocessingml.document", "docx"),
-    ".txt": FileFormat("text/plain", "txt", "txt-1"),
+    ".txt": FileFormat("text/plain", "txt", "txt-2"),
     ".md": _MARKDOWN,
     ".markdown": _MARKDOWN,
     ".pptx": FileFormat("application/vnd.openxmlformats-officedocument.presentationml.presentation", "pptx", "pptx-2", True),

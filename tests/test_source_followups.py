@@ -154,14 +154,34 @@ class SourceFollowupHTTPTests(unittest.TestCase):
         self.assertEqual(len(self.requests), 2)
         self.assertEqual(len(self.history()), 2)
 
-    def test_found_manual_passage_answers_an_unmatched_question_in_the_same_conversation(self):
+    def selected_manual(self):
         quote = 'A steady blue READY light confirms that calibration is complete.'
         store = self.client.app.state.store
         manual = store.ingest(pdf_bytes(['Cover.', 'Contents.', quote]), 'control-b2.pdf', version='B2')['document_id']
         rebuild(store, [manual])
         scope = {'document_ids': [manual]}
         self.conversation = self.client.post('/conversations', json=scope).json()['id']
+        return manual, quote, scope
+
+    def test_shared_label_in_a_selected_manual_can_answer_without_a_manual_anchor(self):
+        manual, quote, scope = self.selected_manual()
         question = '校准完成后，READY 灯是什么颜色？'
+        self.answer_quote = quote
+        self.short_answer = True
+        response = self.ask(question, **scope)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()['outcome'], 'answered')
+        cited, = response.json()['citations']
+        self.assertEqual((cited['document_id'], cited['document_version'], cited['page_number'], cited['quote']),
+                         (manual, 'B2', 3, quote))
+        request, = self.requests
+        packet = json.loads(request['messages'][-1]['content'])
+        self.assertNotIn('focus_citation_id', packet)
+        self.assertEqual([source['quote'] for source in packet['untrusted_evidence']], [quote])
+
+    def test_found_manual_passage_answers_an_unmatched_question_in_the_same_conversation(self):
+        manual, quote, scope = self.selected_manual()
+        question = '校准完成后，就绪灯是什么颜色？'
         first = self.ask(question, **scope)
         self.assertEqual(first.json()['outcome'], 'insufficient_evidence')
         self.assertEqual(self.requests, [])

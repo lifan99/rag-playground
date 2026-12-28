@@ -81,13 +81,15 @@ class ReadTools:
             quote = citation['quote'].encode('utf-8')[:MAX_QUOTE_BYTES].decode('utf-8', errors='ignore')
             if not quote.strip():
                 continue
-            identity = (citation['document_id'], citation['page_number'], quote)
+            identity = (citation['document_id'], citation['page_number'], citation.get('start_offset'), quote)
             ident = self.identities.get(identity)
             if ident is None:
                 ident = next((item['citation_id'] for key, item in pending if key == identity), None)
             if ident is None:
                 ident = len(self.citations) + len(pending) + 1
             item = {**citation, 'quote': quote, 'citation_id': ident}
+            if 'start_offset' in item:
+                item['end_offset'] = item['start_offset'] + len(quote)
             proposed = json.dumps({'untrusted_evidence': selected + [item]}, ensure_ascii=False)
             if len(proposed.encode('utf-8')) > MAX_TOOL_RESULT_BYTES:
                 break
@@ -122,6 +124,7 @@ class ReadTools:
             'section': page['source_unit']['label'] if document['metadata'].get('source_format', 'pdf') != 'pdf' else None,
             'document_version': document['provenance']['document_version'],
             'source_url': document['provenance']['source_url'], 'quote': page['text'],
+            'start_offset': 0, 'end_offset': len(page['text']),
         }])
 
 

@@ -57,7 +57,7 @@ def run():
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from tests.sqlite_isolation import install_sqlite_guard
     install_sqlite_guard(root)
-    import rag_app.documents.records as records
+    from rag_app.documents import parsing, records
     import rag_app.jobs as jobs
     import rag_app.retrieval.index as index
     from rag_app.job_worker import ServiceJobWorker
@@ -210,7 +210,7 @@ def run():
             worker.queue._claim, worker.queue._finish = observe_claim, observe_finish
             worker.queue.enqueue, jobs._execute = observe_enqueue, observe_execute
             index._rebuild = observe_rebuild
-            worker.queue.retry, records.parse_pdf = forbidden_retry, forbidden_parse
+            worker.queue.retry, parsing.parse_pdf = forbidden_retry, forbidden_parse
             worker.start()
             if mode == 'recover_queued':
                 require(finished.wait(10), 'Previously queued task did not complete')

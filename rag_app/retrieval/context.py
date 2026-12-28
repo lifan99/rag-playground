@@ -1,11 +1,22 @@
 """生成上下文只装入完整引文；不修改检索排名或原候选记录。"""
 import json
 
+from ..documents.evidence import text_sha256
 from ..errors import ServiceError
-from .generation import SOURCE_FOLLOWUP_SYSTEM, SYSTEM
+from .generation import QA_SYSTEM, SOURCE_FOLLOWUP_SYSTEM
 from .model_call import estimated_tokens
 
-PROMPT_VERSION = 'technical-support/2'
+PROMPT_VERSION = 'technical-support/5'
+
+
+def sent_spans(citations):
+    """Identify the final quotes after expansion, fusion and context selection."""
+    return [{
+        'citation_id': c['citation_id'], 'document_id': c['document_id'],
+        'document_version': c['document_version'], 'page_number': c['page_number'],
+        'start_offset': c.get('start_offset'), 'end_offset': c.get('end_offset'),
+        'quote_sha256': text_sha256(c['quote']),
+    } for c in citations]
 
 
 def messages_for(question, evidence, history=None, *, source_followup=False):
@@ -15,7 +26,7 @@ def messages_for(question, evidence, history=None, *, source_followup=False):
         location = 'section' if citation.get('section') else 'page_number'
         fields = ('citation_id', 'document_title', 'document_version', location, 'quote')
         sources.append({key: citation[key] for key in fields})
-    system = SOURCE_FOLLOWUP_SYSTEM if source_followup else SYSTEM
+    system = SOURCE_FOLLOWUP_SYSTEM if source_followup else QA_SYSTEM
     payload = {'question': question, 'untrusted_evidence': sources}
     if source_followup:
         payload['focus_citation_id'] = 1
@@ -29,29 +40,27 @@ def messages_for(question, evidence, history=None, *, source_followup=False):
     ]
 
 
-def prepare_context(question, evidence, config, history=None, *, messages_builder=messages_for, evidence_budget=4096,
+def prepare_context(question, evidence, config, history=None, *, messages_builder=messages_for, evidence_budget=None,
                     required_citation_id=None):
     safety_margin = max(256, config.context_window // 20)
     input_limit = config.context_window - config.max_output_tokens - safety_margin
-    base_input_estimate = estimated_tokens(messages_builder(question, [], history))
-    # 4096 是证据软预算的工程默认；这些数值是估计量，不是计费用量。
-    evidence_limit = min(evidence_budget, input_limit - base_input_estimate)
+    # 问答按本轮实际输入上限装入完整引文。比较等调用方可另设证据上限。
+    if evidence_budget is not None:
+        base_input_estimate = estimated_tokens(messages_builder(question, [], history))
+        input_limit = min(input_limit, base_input_estimate + evidence_budget)
     selected_citations = []
     excluded_evidence = []
     selected_identities = set()
 
     for citation in evidence:
-        identity = (citation['document_id'], citation['page_number'], citation['quote'])
-        # 检索已负责互补/重叠规则；这里只排除同文档、同页且 quote 完全相同的已选引文。
+        # 同一文档跨页重复的同一段文字只发一次。不同文档可能对应不同版本。
+        identity = (citation['document_id'], citation['quote'])
         if identity in selected_identities:
             excluded_evidence.append({'citation_id': citation['citation_id'], 'reason': 'duplicate'})
             continue
         proposed_citations = selected_citations + [citation]
         proposed_input_estimate = estimated_tokens(messages_builder(question, proposed_citations, history))
-        if (
-            proposed_input_estimate > input_limit
-            or proposed_input_estimate - base_input_estimate > evidence_limit
-        ):
+        if proposed_input_estimate > input_limit:
             excluded_evidence.append({'citation_id': citation['citation_id'], 'reason': 'budget'})
             # 保留完整 quote；本条放不下时继续尝试后面的证据，不改变相对顺序。
             continue

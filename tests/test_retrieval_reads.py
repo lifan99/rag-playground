@@ -12,6 +12,7 @@ from rag_app.errors import ServiceError
 from rag_app.retrieval.index import rebuild
 from rag_app.retrieval.search import search
 from tests.fixtures import pdf_bytes
+from tests.test_multiformat_ingestion import report_docx
 from tests.test_retrieval_api import FakeEncoder
 
 
@@ -104,6 +105,23 @@ class RetrievalReadTests(unittest.TestCase):
             self.assertEqual(reads['legacy_quotes'], ['C# old manual'])
             self.assertEqual(reads['evidence'], [(selected, 2)])
             self.assertEqual(reads['vector_rows'], [])
+
+    @unittest.skipUnless(importlib.util.find_spec('numpy'), 'Synthetic vector retrieval requires NumPy')
+    def test_table_rows_are_selected_and_charged_whole_even_for_split_indexes(self):
+        encoder = FakeEncoder()
+        doc = self.store.ingest(report_docx(east_fy25='value ' * 205 + 'ZX768'), 'row.docx')['document_id']
+        oversized = self.store.ingest(report_docx(east_fy25='value ' * 1600 + 'ZX768'), 'large.docx')['document_id']
+        rebuild(self.store, encoder=encoder)
+        page = self.store.page(doc, 3)['text']
+        for mode in ('hybrid', 'dense'):
+            trace = {}
+            result = search(self.store, 'ZX768', [doc], mode=mode, encoder=encoder, trace=trace)
+            self.assertEqual([r['quote'] for r in result['citations'] if r['page_number'] == 3], [page])
+            rows = [r for r in trace['candidates'] if r['page_number'] == 3]
+            self.assertTrue(all(r['quote_range'] == [0, len(page)] and r['chunk_text'] != page for r in rows))
+            self.assertGreaterEqual(trace['evidence_tokens'], encoder.token_count(page))
+            limited = search(self.store, 'ZX768', [oversized], mode=mode, encoder=encoder)
+            self.assertNotIn(3, [r['page_number'] for r in limited['citations']])
 
     @unittest.skipUnless(importlib.util.find_spec('numpy'), 'Synthetic vector retrieval requires NumPy')
     def test_dense_and_hybrid_fetch_evidence_only_for_the_scoped_ranked_union(self):

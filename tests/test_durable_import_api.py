@@ -19,7 +19,7 @@ from starlette.requests import Request
 
 from rag_app.api import EmptyBody, create_app
 from rag_app.db import connect
-from rag_app.documents import records
+from rag_app.documents import parsing
 from rag_app.errors import ServiceError
 from rag_app.lifecycle import DocumentBusy
 from rag_app.retrieval import index as retrieval_index
@@ -272,7 +272,7 @@ class DurableImportAPITests(unittest.TestCase):
 
     def test_same_key_concurrent_upload_parses_once_and_progress_is_readable(self):
         entered, release = threading.Event(), threading.Event()
-        original = records.parse_pdf
+        original = parsing.parse_pdf
         calls = []
         def blocked(path):
             calls.append(path)
@@ -282,7 +282,7 @@ class DurableImportAPITests(unittest.TestCase):
             return original(path)
         app = self.enabled_app()
         ident = str(uuid4())
-        with TestClient(app) as client, patch.object(records, 'parse_pdf', side_effect=blocked):
+        with TestClient(app) as client, patch.object(parsing, 'parse_pdf', side_effect=blocked):
             with ThreadPoolExecutor(max_workers=1) as executor:
                 pending = executor.submit(self.upload, client, ident)
                 try:
@@ -476,7 +476,7 @@ class DurableImportAPITests(unittest.TestCase):
     def test_failed_parse_receipt_replay_does_not_reparse_or_enqueue(self):
         app = self.enabled_app()
         ident = str(uuid4())
-        with TestClient(app) as client, patch.object(records, 'parse_pdf', wraps=records.parse_pdf) as parser:
+        with TestClient(app) as client, patch.object(parsing, 'parse_pdf', wraps=parsing.parse_pdf) as parser:
             failed = self.upload(client, ident, content=b'not a PDF')
             self.assertEqual((failed.status_code, failed.json()['error']['code']), (422, 'PARSE_FAILED'))
             stored = self.receipt(client, ident)
@@ -541,7 +541,7 @@ class DurableImportAPITests(unittest.TestCase):
         app = self.enabled_app()
         ident = str(uuid4())
         entered, release = threading.Event(), threading.Event()
-        original = records.parse_pdf
+        original = parsing.parse_pdf
         def blocked(path):
             entered.set()
             if not release.wait(8):
@@ -593,7 +593,7 @@ class DurableImportAPITests(unittest.TestCase):
                 if not closed:
                     await lifespan.__aexit__(None, None, None)
                 await wait_async(lambda: not self.lock_held())
-        with patch.object(records, 'parse_pdf', side_effect=blocked):
+        with patch.object(parsing, 'parse_pdf', side_effect=blocked):
             asyncio.run(scenario())
         with TestClient(self.enabled_app()) as client:
             recovered = self.receipt(client, ident)
@@ -609,7 +609,7 @@ class DurableImportAPITests(unittest.TestCase):
         entered, release = threading.Event(), threading.Event()
         endpoint = self.endpoint(app, '/documents')
         request = self.multipart_request('/documents')
-        with patch.object(records, 'parse_pdf', side_effect=self.pause_actual_call(records.parse_pdf, entered, release)):
+        with patch.object(parsing, 'parse_pdf', side_effect=self.pause_actual_call(parsing.parse_pdf, entered, release)):
             asyncio.run(self.cancel_owned_write(app, lambda: endpoint(request), entered, release, gate_held=True))
         documents = app.state.store.list(20, 0, None)['items']
         self.assertEqual(len(documents), 1)

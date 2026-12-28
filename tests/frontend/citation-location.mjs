@@ -80,7 +80,7 @@ const settle=async()=>{for(let index=0;index<4;index++)await new Promise(resolve
 async function click(button){assert.ok(button,'Expected rendered button');for(const fn of listeners.get('click')||[])fn({target:{closest:()=>button}});await settle();}
 function reset(){elements.clear();listeners.clear();stored.clear();timers.clear();calls.length=scrolls.length=focuses.length=0;
   document.body={classList:classes(),dataset:{}};document.activeElement=null;
-  element('#askScope').value='all';element('#questionInput').value='synthetic question';
+  element('#questionInput').value='synthetic question';
   element('#answerMode').value='search';element('#retrievalMode').value='lexical';}
 const DOC='aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', OTHER='bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb';
 const metadata=(id=DOC)=>({document_id:id,status:'parsed',queryable:true,metadata:{title:'Synthetic'},
@@ -162,6 +162,21 @@ await check('unique long-page tail highlights only safe literal text and request
   assert.deepEqual(scrolls.map(item=>item.options),[{block:'center'}]);
   assert.equal(scrolls[0].node,highlight);assert.equal(document.activeElement,highlight);
   assert.deepEqual(focuses.at(-1).options,{preventScroll:true});
+});
+
+await check('a numbered citation with a full span selects only that occurrence and never becomes a word search',async()=>{
+  const documents=await setupDocuments();
+  const text='🪁 雨后 · 雨后', ref={...citation('雨后',4),start_offset:7,end_offset:9};
+  pages(text);await documents.openArticle(DOC,1,ref);
+  assert.equal(mark().textContent,'雨后');
+  assert.match(element('#articleContent').innerHTML,/雨后 · <mark/);
+  assert.match(element('#articleContent').innerHTML,/引用 \[4\]/);
+  assert.equal(documents.currentPageSelection(),null);
+  for(const changed of [{end_offset:8},{start_offset:1},{start_offset:null}]){
+    await documents.openArticle(DOC,1,{...ref,...changed});
+    assert.equal(mark(),null);
+    assert.equal(documents.currentPageSelection(),null);
+  }
 });
 
 await check('empty missing duplicate and overlapping quotes leave the whole page unmarked without scrolling',async()=>{
@@ -339,24 +354,25 @@ await check('actual app connects rendered citation clicks to physical-page reade
 const comparison = () => ({outcome:'compared',document_ids:[DOC,OTHER],notice:'按提问检索，不是全文逐页差异检查。',
   rows:[{topic:'<topic>',a:{text:'A literal <b>content</b>',citation_ids:[1]},b:{text:'B content',citation_ids:[2]},
     difference:{text:'Different content.',citation_ids:[1,2]}}],citations:[{...citation('A quote',1,1,DOC),side:'a'},{...citation('B quote',2,2,OTHER),side:'b'}]});
-function chooseComparison(){element('#answerMode').value='compare';element('#compareA').value=DOC;element('#compareB').value=OTHER;
-  element('#compareA').selectedOptions=[{textContent:'PDF A'}];element('#compareB').selectedOptions=[{textContent:'PDF B'}];}
+const pdf=(id,version)=>({document_id:id,title:'Same name',original_filename:'manual.pdf',document_version:version});
+function chooseComparison(questions) {
+  element('#answerMode').value='compare';questions.setComparisonMode(true);
+  assert.ok(questions.selectSources([pdf(DOC,'v1'),pdf(OTHER,'v2')]));
+}
 
-await check('Word stays selectable for questions and only PDFs appear on either comparison side',async()=>{
+await check('Word stays selectable for questions and only PDFs can be compared',async()=>{
   const {questions}=await setupQuestions();
-  const pdf={document_id:DOC,queryable:true,summary:{original_filename:'manual.pdf'},metadata:{title:'Manual'}};
-  const word={document_id:OTHER,queryable:true,summary:{original_filename:'sheet.docx'},metadata:{source_format:'docx'}};
-  questions.updateScope([pdf,word]);
-  assert.ok(element('#askScope').innerHTML.includes(OTHER));
-  for(const selector of ['#compareA','#compareB']){
-    assert.ok(element(selector).innerHTML.includes(DOC));
-    assert.ok(!element(selector).innerHTML.includes(OTHER));
-  }
-  assert.match(element('#compareAvailability').textContent,/不足两篇.*PDF/);
+  const word={document_id:OTHER,title:'Notes',original_filename:'sheet.docx',source_format:'docx'};
+  assert.ok(questions.selectSources([word]));
+  questions.setComparisonMode(true);
+  assert.equal(questions.selectSources([pdf(DOC,'v1'),word]),false);
+  assert.deepEqual(questions.sourceContext().documentIds,[]);
+  questions.setComparisonMode(false);
+  assert.deepEqual(questions.sourceContext().documentIds,[OTHER]);
 });
 
 await check('comparison submits exactly two documents, preserves question, escapes content and binds both page citations',async()=>{
-  const {questions,opened}=await setupQuestions();chooseComparison();fetchHandler=async()=>response(comparison());
+  const {questions,opened}=await setupQuestions();chooseComparison(questions);fetchHandler=async()=>response(comparison());
   await questions.runQuestion();const request=calls.find(c=>c.path==='/compare');
   assert.deepEqual(JSON.parse(request.options.body),{question:'synthetic question',document_ids:[DOC,OTHER],retrieval_mode:'lexical'});
   assert.equal(request.options.headers['X-Model-Revision'],'none');assert.equal(element('#questionInput').value,'synthetic question');
@@ -364,17 +380,25 @@ await check('comparison submits exactly two documents, preserves question, escap
   assert.doesNotMatch(element('#answerPanel').innerHTML,/<b>content<\/b>/);
   for(const id of ['compare:1','compare:2'])await click(buttons(element('#answerPanel').innerHTML).find(b=>b.dataset.citationId===id));
   assert.deepEqual(opened.map(c=>[c.side,c.document_id,c.page_number]),[['a',DOC,1],['b',OTHER,2]]);
+  const shown=element('#answerPanel').innerHTML;
+  assert.match(shown,/Same name · v1/);assert.match(shown,/Same name · v2/);
+  questions.setComparisonMode(false);questions.setComparisonMode(true);
+  assert.equal(element('#answerPanel').innerHTML,shown);
+  await click(buttons(shown).find(b=>b.dataset.citationId==='compare:2'));
+  assert.equal(opened.at(-1).document_id,OTHER);
+  assert.equal(calls.filter(c=>c.path==='/compare').length,1);
 });
 
 await check('comparison refuses missing or same selections before HTTP and provides a clear both-empty state',async()=>{
-  const {questions}=await setupQuestions();chooseComparison();element('#compareB').value=DOC;await questions.runQuestion();assert.equal(calls.length,0);
-  element('#compareB').value='';await questions.runQuestion();assert.equal(calls.length,0);
-  chooseComparison();fetchHandler=async()=>response({...comparison(),outcome:'insufficient_evidence',rows:[],citations:[]});
+  const {questions}=await setupQuestions();element('#answerMode').value='compare';questions.setComparisonMode(true);
+  assert.equal(questions.selectSources([pdf(DOC,'v1'),pdf(DOC,'v1')]),false);await questions.runQuestion();assert.equal(calls.length,0);
+  assert.equal(questions.selectSources([pdf(DOC,'v1')]),false);await questions.runQuestion();assert.equal(calls.length,0);
+  chooseComparison(questions);fetchHandler=async()=>response({...comparison(),outcome:'insufficient_evidence',rows:[],citations:[]});
   await questions.runQuestion();assert.match(element('#answerPanel').innerHTML,/两侧均未找到依据/);assert.doesNotMatch(element('#answerPanel').innerHTML,/<table/);
 });
 
 await check('comparison loading stop late-result and error paths retain input without stale citation actions',async()=>{
-  const {questions,opened}=await setupQuestions();chooseComparison();const late=deferred();fetchHandler=()=>late.promise;
+  const {questions,opened}=await setupQuestions();chooseComparison(questions);const late=deferred();fetchHandler=()=>late.promise;
   const running=questions.runQuestion();assert.match(element('#answerPanel').innerHTML,/正在分别检索两份资料/);
   questions.stopQuestion();late.resolve(response(comparison()));await running;await click(node({'data-citation-id':'compare:1'}));
   assert.equal(opened.length,0);assert.match(element('#answerPanel').innerHTML,/已停止等待/);
@@ -385,9 +409,9 @@ await check('comparison loading stop late-result and error paths retain input wi
 await check('leaving comparison restores ordinary citations and deleted saved sources cannot reappear',async()=>{
   const {questions,opened,unavailable}=await setupQuestions();fetchHandler=async()=>response(result([citation('original normal')]));
   await questions.runQuestion();const ordinary=buttonWithClass('#answerPanel','evidence-open');
-  questions.setComparisonMode(true);chooseComparison();fetchHandler=async()=>response(comparison());await questions.runQuestion();
+  questions.setComparisonMode(true);chooseComparison(questions);fetchHandler=async()=>response(comparison());await questions.runQuestion();
   questions.setComparisonMode(false);element('#answerMode').value='search';await click(ordinary);assert.equal(opened.at(-1).quote,'original normal');
-  questions.setComparisonMode(true);chooseComparison();await questions.runQuestion();unavailable.add(DOC);questions.invalidateDocument(DOC);
+  questions.setComparisonMode(true);chooseComparison(questions);await questions.runQuestion();unavailable.add(DOC);questions.invalidateDocument(DOC);
   questions.setComparisonMode(false);await click(ordinary);assert.equal(opened.length,1);assert.match(element('#answerPanel').innerHTML,/引用文档已删除/);
 });
 

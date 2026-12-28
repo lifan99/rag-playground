@@ -256,8 +256,11 @@ def _parse_tool_calls(raw, *, attempt=None):
 
 
 class ModelClient:
-    def __init__(self, client: httpx.AsyncClient):
+    def __init__(self, client: httpx.AsyncClient, *, ollama_think: bool | None = None,
+                 ollama_temperature: float | None = None):
         self.client = client
+        self.ollama_think = ollama_think
+        self.ollama_temperature = ollama_temperature
 
     async def call(self, messages, output_mode, config: ModelConfig, deadline, *, attempt=None,
                    tools=None, tool_choice='auto'):
@@ -302,6 +305,10 @@ class ModelClient:
         else:
             endpoint = config.endpoint + '/api/chat'
             payload['options'] = {'num_predict': config.max_output_tokens, 'num_ctx': config.context_window}
+            if self.ollama_think is not None:
+                payload['think'] = self.ollama_think
+            if self.ollama_temperature is not None:
+                payload['options']['temperature'] = self.ollama_temperature
             if output_mode == 'json':
                 payload['format'] = 'json'
 

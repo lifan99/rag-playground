@@ -55,10 +55,9 @@ def main(argv=None):
                     encoder = BGEEmbedder(args.model_dir)
                 splitter = None
                 if args.token_split:
-                    stage, failure_hint = 'load_splitter', '检查公开 tokenizer 文件及已有切分依赖。'
-                    from .retrieval.splitting import RecursivePageSplitter
-                    tokenizer = Path(__file__).resolve().parent.parent / "evaluation/assets/bge-tokenizer.json"
-                    splitter = RecursivePageSplitter(tokenizer)
+                    stage, failure_hint = 'load_splitter', '检查本地 BGE 分词器文件及已有切分依赖。'
+                    from .retrieval.splitting import local_token_splitter
+                    splitter = local_token_splitter(args.model_dir)
                 stage, failure_hint = 'rebuild_index', '按错误码检查文档、切分或编码输入；修复后可手动重试。'
                 result = rebuild(store, ids, encoder=encoder, splitter=splitter, lexical=args.lexical)
         print(json.dumps(result, ensure_ascii=False))

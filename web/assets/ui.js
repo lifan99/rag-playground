@@ -49,3 +49,34 @@ export function rememberQuestion(question) {
   savePreferences();
 }
 export function clearHistory() { preferences.history = []; savePreferences(); }
+
+Object.assign(paths,{
+  add:'M12 5v14M5 12h14',
+  send:'M12 20V4m-7 7 7-7 7 7',
+  stop:'M6 6h12v12H6z',
+  down:'m6 9 6 6 6-6',
+  paperclip:'M20 12 11 21a6 6 0 0 1-8-8L13 3a4 4 0 0 1 6 6L9 19a2.12 2.12 0 0 1-3-3l9-9',
+  edit:'M13 5H5q-2 0-2 2v12q0 2 2 2h12q2 0 2-2v-8M17 3a2.6 2.6 0 0 1 4 4L12 16l-5 1 1-5Z',
+  library:'M3 4v16M8 4v16M13 4v16m3-15 4-1 3 15-4 1z',
+  panel:'M5 4h14q2 0 2 2v12q0 2-2 2H5q-2 0-2-2V6q0-2 2-2ZM9 4v16',
+  chat:'M7 18 3 21V7q0-3 3-3h12q3 0 3 3v8q0 3-3 3H7Z',
+  compare:'M3 5h7v14H3ZM14 5h7v14h-7Z',
+  copy:'M9 9h11v12H9zM5 15H3V3h12v2',
+  controls:'M3 7h3m5 0h10M3 17h10m5 0h3M6 7a2.5 2.5 0 1 0 5 0 2.5 2.5 0 1 0-5 0m7 10a2.5 2.5 0 1 0 5 0 2.5 2.5 0 1 0-5 0',
+});
+
+// The library, upload and document list expose the same fields in different shapes.
+export function bookInfo(record) {
+  if (!record.summary) return record;
+  return {document_id:record.document_id, original_filename:record.summary.original_filename,
+    title:docTitle(record), document_version:record.provenance?.document_version,
+    page_count:record.summary.page_count, source_format:record.metadata?.source_format};
+}
+export function bookLabel(book) {
+  return [book.title || book.original_filename || book.document_id.slice(0,8), book.document_version].filter(Boolean).join(' · ');
+}
+
+export function fileBadge(book) {
+  const ext = book.source_format || book.original_filename?.split('.').pop() || '';
+  return `<span class="file-badge" data-format="${esc(ext.toLowerCase())}">${esc(ext.toUpperCase().slice(0,4)) || icon('file')}</span>`;
+}

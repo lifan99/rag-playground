@@ -11,41 +11,19 @@
 !/web/assets/
 !/.gitignore
 !/LICENSE
-!/PUBLISHING.md
 !/README.md
-!/docs/README.md
-!/docs/ROADMAP.md
-!/docs/answering-walkthrough.md
-!/docs/answering-reference.md
-!/docs/api.md
-!/docs/architecture.md
-!/docs/current-status.md
 !/docs/database.md
-!/docs/document-deletion.md
-!/docs/indexing-jobs.md
-!/docs/ingestion.md
-!/docs/multiformat-acceptance.md
-!/docs/local-conversations.md
-!/docs/local-run.md
-!/docs/offline-evaluation.md
-!/docs/chunking-and-retrieval-baseline.md
-!/docs/pdf-comparison.md
-!/docs/provider-preparation.md
-!/docs/query-tracing.md
-!/docs/read-only-agent.md
-!/docs/recovery-audit.md
-!/docs/retrieval-ui.md
-!/docs/snapshot-capture.md
-!/docs/snapshot-verify.md
-!/docs/test-environment.md
-!/evaluation/README.md
 !/evaluation/__init__.py
 !/evaluation/compare_phase_two.py
 !/evaluation/current_retrieval.py
+!/evaluation/deepseek_eval.py
+!/evaluation/provenance.py
+!/evaluation/deepseek_demo.jsonl
 !/evaluation/fixture.py
 !/evaluation/freeze_phase_two.py
 !/evaluation/guard.py
 !/evaluation/metrics.py
+!/evaluation/overfit_review.py
 !/evaluation/phase_four.py
 !/evaluation/phase_three.py
 !/evaluation/provider_preflight.py
@@ -149,6 +127,8 @@
 !/tests/test_jobs.py
 !/tests/test_library.py
 !/tests/test_lexical_literals.py
+!/tests/test_overfit_review.py
+!/tests/test_deepseek_eval.py
 !/tests/test_model_call_boundaries.py
 !/tests/test_model_proxy.py
 !/tests/test_model_response_diagnostics.py
@@ -212,13 +192,9 @@
 !/rag_app/retrieval/fixed_retry.py
 !/tests/test_fixed_retry.py
 !/tests/frontend/fixed-retry.mjs
-!/docs/fixed-retry.md
 
-# 多格式读取、验收和实施计划（不放行原件或缓存）。
+# Multi-format readers and source-only tests.
 !/rag_app/documents/readers/
-!/docs/superpowers/
-!/docs/superpowers/plans/
-!/docs/superpowers/plans/2026-11-30-multiformat-ingestion.md
 !/rag_app/documents/formats.py
 !/rag_app/documents/readers/__init__.py
 !/rag_app/documents/readers/containers.py
@@ -232,15 +208,35 @@
 !/rag_app/documents/structured.py
 !/tests/test_format_registry_api.py
 
-# Upload/parser candidate source and scoped acceptance (no materials or output logs).
+# Upload and parser source. No materials or output logs.
 !/rag_app/documents/pdf_quality.py
 !/tests/test_pdf_table_import.py
 !/evaluation/pdf_table_probe.py
-!/docs/superpowers/specs/
-!/docs/superpowers/specs/2026-12-02-upload-parser-design.md
-!/docs/superpowers/plans/2026-12-02-upload-parser.md
-!/docs/upload-parser-acceptance.md
 !/evaluation/pdf_table_geometry.py
 !/evaluation/bea_geometry_probe.py
 !/tests/test_pdf_table_geometry.py
-!/docs/pdf-table-geometry.md
+
+!/rag_app/documents/ingestion.py
+
+!/rag_app/documents/parsing.py
+
+!/tests/test_ingestion_boundaries.py
+
+# Medical assistant, curated readings and documentation.
+!/run_health.py
+!/rag_app/medical/
+!/rag_app/medical/__init__.py
+!/rag_app/medical/app.py
+!/rag_app/medical/agent.py
+!/rag_app/medical/catalog.py
+!/rag_app/medical/policy.py
+!/rag_app/medical/reader.py
+!/rag_app/medical/semantic.py
+!/rag_app/medical/readings.json
+!/web/health/
+!/web/health/index.html
+!/web/health/app.js
+!/web/health/styles.css
+!/tests/test_medical.py
+!/docs/health.md
+!/docs/health-bge-manifest.json

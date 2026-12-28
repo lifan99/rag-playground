@@ -177,6 +177,16 @@ class MultiFormatIngestionTests(unittest.TestCase):
         self.assert_original_cell(east, source, "华东", 2, "21.4")
         self.assert_original_cell(west, source, "华西", 3, "8.6")
 
+    def test_long_word_row_quotes_the_verified_whole_row_for_an_end_match(self):
+        raw = report_docx(east_fy25="说明" * 515 + " CK491")
+        ident = self.upload("long.docx", raw, DOCX_MIME)["document_id"]
+        self.index(ident)
+        first = self.first_citation(ident, "CK491")
+        self.assertEqual(first["quote"], self.page(ident, first["page_number"])["text"])
+        self.assertIn("华东", first["quote"])
+        self.assertIn("FY25", first["quote"])
+        self.assertNotIn("华西", first["quote"])
+
     def test_same_bytes_report_other_copies_without_merging_sources(self):
         content = report_docx()
         original = self.upload("atlas.docx", content, DOCX_MIME, document_version="v1")

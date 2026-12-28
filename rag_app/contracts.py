@@ -1,7 +1,7 @@
 """Small internal retrieval/answer contracts, independent of HTTP/model validation."""
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Literal, Protocol, TypedDict
+from typing import TYPE_CHECKING, Any, Literal, NotRequired, Protocol, TypedDict
 
 if TYPE_CHECKING:
     from numpy import float32
@@ -32,6 +32,9 @@ class CitationData(TypedDict):
     document_version: str | None
     source_url: str | None
     quote: str
+    # Older saved conversations predate page-local half-open coordinates.
+    start_offset: NotRequired[int]
+    end_offset: NotRequired[int]
 
 
 class SearchResult(TypedDict):

@@ -85,6 +85,32 @@ class GroundedResponseTests(unittest.TestCase):
 
 class FocusedEvidenceTests(unittest.TestCase):
 
+    def test_repeated_pages_cannot_vote_down_another_edition(self):
+        first, repeated, other = evidence()
+        first.update(quote='Schedule applies.', document_version='I')
+        repeated.update(quote=first['quote'], document_version='I')
+        other.update(quote=first['quote'], document_id='other', document_version='II')
+        config = ModelConfig('openai_compatible_a', 'openai', 'offline', 'https://model.invalid/v1', None)
+        _, sent, budget = prepare_context('Schedule', [first, repeated, other], config)
+        self.assertEqual(sent, [first, other])
+        self.assertEqual(budget['excluded_evidence'], [{'reason': 'duplicate', 'citation_id': 2}])
+
+    def test_available_window_keeps_long_editions_and_merged_sources_intact(self):
+        old, new, merged = evidence()
+        old.update(document_version='a', quote='旧记录' * 270)
+        new.update(document_id='other', document_version='b', quote='新记录' * 270)
+        merged['quote'] = 'long merged passage ' * 290
+        config = ModelConfig('openai_compatible_a', 'openai', 'synthetic-model', 'https://model.invalid/v1',
+                             None, context_window=32768)
+        messages, sent, budget = prepare_context('哪一版适用？', [old, new, merged], config)
+        self.assertEqual(sent, [old, new, merged])
+        payload = json.loads(messages[-1]['content'])['untrusted_evidence']
+        self.assertEqual([item['quote'] for item in payload], [item['quote'] for item in sent])
+        self.assertLessEqual(budget['input_estimate'], budget['input_limit'])
+        self.assertEqual(budget['excluded_evidence'], [])
+        _, limited, _ = prepare_context('哪一版适用？', sent, config, evidence_budget=4096)
+        self.assertEqual(limited, [old])
+
     def test_supplement_cannot_replace_selected_source_at_budget_limit(self):
         focused, supplement = evidence()[:2]
         focused['quote'] = 'A' * 900

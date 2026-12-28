@@ -58,7 +58,7 @@ class ChunkingSpec:
 
 RRF_CONSTANT = 60
 EVIDENCE_TOKEN_BUDGET = 1536
-LEXICAL_LITERAL_VERSION = 'symbolic-identifier/2'
+LEXICAL_LITERAL_VERSION = 'symbolic-identifier/3'
 LEXICAL_LITERAL_MAX_LENGTH = 64
 LEXICAL_LITERAL_SUFFIXES = ('*', '**', '++', '#')
 
@@ -75,22 +75,25 @@ def retrieval_spec(chunking: ChunkingSpec, *, mode='lexical', selection='complem
         branches['dense'] = {'algorithm': 'exact_cosine_normalized_vectors',
                              'ordering': ['cosine_descending', 'chunk_id_ascending']}
     return {
-        'spec_version': 'retrieval-description/2', 'retrieval_contract_version': 7,
+        'spec_version': 'retrieval-description/2', 'retrieval_contract_version': 9,
         'mode': mode, 'lexical_mode': lexical if uses_lexical else None,
         'active_build_chunking': active_chunking if active_chunking is not None else chunking.as_dict(),
         'stop_words': sorted(STOP) if uses_lexical else None,
         'max_query_terms': MAX_QUERY_TERMS if uses_lexical else None,
         'max_candidates': MAX_SEARCH_CANDIDATES, 'candidate_limit_scope': 'per_branch',
         'max_citations': MAX_CITATIONS, 'branches': branches,
+        'table_row_evidence': 'complete_verified_source_unit',
         'ordering': ['bm25_ascending', 'chunk_id_ascending'] if mode == 'lexical' else ['rrf_descending', 'chunk_id_ascending'],
         'rrf': None if mode == 'lexical' else {'constant': RRF_CONSTANT, 'weights': 'equal', 'rank_base': 1},
-        'overlap_rule': 'original_min_2_or_digit_with_single_symbolic_literal' if mode == 'lexical' else None,
+        'overlap_rule': 'min_2_or_digit_excluding_unmatched_identifier_fragments' if mode == 'lexical' else None,
         'literal_policy': {
             'version': LEXICAL_LITERAL_VERSION, 'max_literal_length': LEXICAL_LITERAL_MAX_LENGTH,
             'suffixes': list(LEXICAL_LITERAL_SUFFIXES),
-            'activation': 'single_indexed_literal_without_bare_base',
+            'activation': 'single_indexed_or_single_letter_symbol_without_bare_base',
             'match': 'case_sensitive_ascii_identifier_boundaries',
-            'candidate_scope': 'fts_hits_with_scoped_unindexed_cpp_csharp_literals',
+            'candidate_scope': 'fts_hits_with_scoped_unindexed_single_letter_symbols',
+            'compound_identifier': 'single_ascii_alphanumeric_with_separators_case_insensitive',
+            'versions': 'prefer_explicit_then_first_per_document_for_competing_editions',
             'legacy_completion_order': ['exact_fts_by_bm25', 'unindexed_exact_by_chunk_id', 'other_fts_by_bm25'],
         } if mode == 'lexical' else None,
         'deduplication': selection if mode == 'lexical' else 'ranked_unique_spans_v1',

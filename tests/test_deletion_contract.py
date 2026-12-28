@@ -242,8 +242,11 @@ class DeletionContractTests(unittest.TestCase):
 
     def test_all_v1_reference_branches_and_mixed_trace_are_purged(self):
         one, two = (self.ready(), self.ready())
-        trace_id = self.trace(two)
-        valid = json.loads(self.archive.read(trace_id))
+        # Seed a full legacy trace, then save each variant through the
+        # default text-free writer. References must survive the projection.
+        with patch.object(self.archive, 'detailed', True):
+            trace_id = self.trace(two)
+            valid = json.loads(self.archive.read(trace_id))
         for branch in ['scope', 'candidate', 'retrieval', 'generation', 'business']:
             record = copy.deepcopy(valid)
             record['trace_id'] = str(uuid4())

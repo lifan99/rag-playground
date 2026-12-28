@@ -17,7 +17,7 @@ export function toolActions(agent) {
   const stopReason = esc(reasons[agent.stop_reason] || '请求已停止，请查看错误提示。');
   if (agent.mode === 'agent' && Array.isArray(agent.queries)) {
     const queries = agent.queries;
-    return `<details class="tool-actions"><summary>有限 Agent · 查看检索过程</summary>
+    return `<details class="tool-actions"><summary>有限 Agent · 已检索 ${queries.length} 次 · 查看过程</summary>
       <p>检索 ${queries.length} / ${esc(agent.max_queries)} 次 · 模型请求 ${esc(agent.model_rounds)} / ${esc(agent.max_model_rounds)} 次</p>
       ${queries.length ? `<ol>${queries.map(query => `<li>${esc(query)}</li>`).join('')}</ol>` : ''}
       <p><strong>停止原因：</strong>${stopReason}</p></details>`;

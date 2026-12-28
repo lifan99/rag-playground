@@ -126,14 +126,13 @@ def main(argv=None):
                 report["retrieval_modes_verified"] = ["lexical", "dense", "hybrid"]
 
             def test_failed_encoding_keeps_committed_index_then_token_split_retry(self):
-                from rag_app.documents.processing import ParsedPDF
-                from rag_app.retrieval.splitting import RecursivePageSplitter
+                from rag_app.retrieval.splitting import local_token_splitter
                 store = self.make_store()
+                # Exercise the real reader, including a token boundary with repeated spaces.
                 text = "中文技术资料数据库恢复。" * 80
-                parsed = ParsedPDF([(1, text)], text, "Synthetic Chinese fixture", None,
-                                   {"library": "synthetic-test", "version": "1"})
-                with patch("rag_app.documents.records.parse_pdf", return_value=parsed):
-                    one = store.ingest(pdf_bytes(["synthetic"]), "synthetic.pdf")["document_id"]
+                spaced = "甲" * 128 + "   " + "乙" * 129
+                one = store.ingest(text.encode(), "oversize.txt")["document_id"]
+                two = store.ingest(spaced.encode(), "spaces.txt")["document_id"]
                 rebuild(store)
                 before = status(store)
                 with self.assertRaises(ServiceError) as error:
@@ -141,12 +140,17 @@ def main(argv=None):
                 self.assertEqual(error.exception.code, "EMBEDDING_INPUT_TOO_LONG")
                 self.assertEqual(status(store), before)
                 self.assertEqual(store.page(one, 1)["text"], text)
-                tokenizer = Path(__file__).resolve().parent / "assets/bge-tokenizer.json"
-                splitter = RecursivePageSplitter(tokenizer)
+                splitter = local_token_splitter(args.model_dir)
                 result = rebuild(store, encoder=encoder, splitter=splitter)
                 self.assertEqual(result["vector_state"], "ready")
                 answer = search(store, "数据库恢复", [one], mode="hybrid", encoder=encoder)
                 self.assertTrue(answer["citations"])
+                for mode in ("lexical", "dense", "hybrid"):
+                    found = search(store, "乙乙", [two], mode=mode, encoder=encoder)
+                    self.assertTrue(found["citations"])
+                    for citation in found["citations"]:
+                        self.assertEqual(citation["document_id"], two)
+                        self.assertIn(citation["quote"], spaced)
                 report["explicit_token_split_chunks"] = result["chunk_count"]
                 report["oversize_rebuild_error"] = error.exception.code
 

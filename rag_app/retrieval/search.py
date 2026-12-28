@@ -1,6 +1,7 @@
 """Read one index snapshot, rank evidence, return citations. No trace-store dependency."""
 import json
 import re
+from functools import lru_cache
 from ..config import (MAX_CITATIONS, MAX_QUERY_TERMS, MAX_SEARCH_CANDIDATES, retrieval_spec,
                       LEXICAL_LITERAL_VERSION, LEXICAL_LITERAL_MAX_LENGTH, LEXICAL_LITERAL_SUFFIXES)
 from ..documents.evidence import candidate_record, decode_profile, fingerprint
@@ -14,6 +15,7 @@ from .embedding import validate_vectors
 
 
 _SYMBOLIC_IDENTIFIER = re.compile(r'(?<![A-Za-z0-9_])([A-Za-z_][A-Za-z0-9_]*)([*+#]+)')
+_IDENTIFIERS = re.compile(r'[a-z0-9]+(?:[-_./:][a-z0-9]+)*', re.I | re.ASCII)
 
 _READY_DOCUMENT = """d.status='parsed' AND d.index_status='ready'
     AND NOT EXISTS (SELECT 1 FROM document_deletions x WHERE x.document_id=d.document_id)"""
@@ -71,19 +73,20 @@ def _literal_policy(question, tokens, lexical):
            for match in re.finditer(re.escape(base), remaining_text, flags=re.IGNORECASE)):
         return {**context, 'state': 'comparison'}
     folded = sorted(set(lexical_tokens(literal, lexical, query=True)) & set(tokens))
-    if not folded:
+    # A single letter with a suffix may be absent from some or all indexed chunks.
+    check_source = len(base) == 1 and base.isalpha()
+    if not folded and (not check_source or len(tokens) == MAX_QUERY_TERMS):
         return {**context, 'state': 'unindexable'}
-    return {**context, 'state': 'active', 'literal': literal, 'folded_terms': folded}
+    return {**context, 'state': 'active', 'literal': literal, 'folded_terms': folded,
+            'check_source': check_source}
 
 
-def _include_legacy_language_hits(connection, hits, scope, params, literal_policy):
-    """Older indexes can omit the C++/C# token even when the stored quote contains it."""
-    if not literal_policy or literal_policy['state'] != 'active':
+def _include_unindexed_symbols(connection, hits, scope, params, literal_policy):
+    """Complete a symbolic lookup when the active index has no token for it."""
+    if not literal_policy or not literal_policy.get('check_source'):
         return hits
     literal = literal_policy['literal']
-    if literal.lower() not in ('c++', 'c#'):
-        return hits
-    folded_term, = literal_policy['folded_terms']
+    folded_terms = set(literal_policy['folded_terms'])
     ranked_ids = {chunk_id for chunk_id, _ in hits}
     exact_ids = set()
     missing = []
@@ -95,8 +98,10 @@ def _include_legacy_language_hits(connection, hits, scope, params, literal_polic
         chunk_id = row['chunk_id']
         if chunk_id in ranked_ids:
             exact_ids.add(chunk_id)
-        elif len(missing) < MAX_SEARCH_CANDIDATES and folded_term not in row['search_terms'].split():
+        elif len(missing) < MAX_SEARCH_CANDIDATES and folded_terms.isdisjoint(row['search_terms'].split()):
             missing.append((chunk_id, None))  # An exact stored-text hit has no BM25 score.
+        if not hits and len(missing) == MAX_SEARCH_CANDIDATES:
+            break
     if not missing:
         return hits
     exact_hits = [hit for hit in hits if hit[0] in exact_ids]
@@ -116,25 +121,30 @@ def citations(rows):
             'document_version': row['document_version'],
             'source_url': row['source_url'],
             'quote': row['text'],
+            # Legacy callers can supply display-only rows. Never invent a
+            # location for such quotes or infer it from the first occurrence.
+            **{key: row[key] for key in ('start_offset', 'end_offset') if key in row},
         })
     return result
 
 
 def result(rows, *, clarification=False):
     if clarification:
-        return {'outcome': 'needs_clarification', 'answer': '请补充具体错误码、产品名称或问题现象。',
-                'follow_up_questions': ['遇到的具体错误或异常现象是什么？'], 'citations': []}
+        return {'outcome': 'needs_clarification', 'answer': '请补充要查的对象或具体问题。',
+                'follow_up_questions': ['你想了解什么内容？'], 'citations': []}
     return {'outcome': 'evidence_found' if rows else 'insufficient_evidence',
             'answer': '以下为原文证据，未进行模型生成。' if rows else '当前可检索资料中没有足够相关的原文依据。',
             'follow_up_questions': [], 'citations': citations(rows)}
 
 
-def search(store, question, ids=None, *, mode='lexical', encoder=None, trace=None, snapshot=None, priority_question=None):
+def search(store, question, ids=None, *, mode='lexical', encoder=None, trace=None, snapshot=None,
+           priority_question=None, allow_single_term=False, dialogue=False):
     if mode not in ('lexical', 'dense', 'hybrid'):
         raise ValueError('Unknown retrieval mode')
     try:
         with store.gate.operation():
-            return _search(store, question, ids, mode, encoder, trace, snapshot, priority_question)
+            return _search(store, question, ids, mode, encoder, trace, snapshot, priority_question,
+                           allow_single_term, dialogue)
     except DocumentBusy:
         raise ServiceError(409, 'DOCUMENT_BUSY', '文档删除或索引正在进行，请稍后重试。') from None
 
@@ -180,16 +190,97 @@ def _record_scope(connection, ids, index_id, snapshot, trace):
         return connection.execute(f'SELECT count(*) {ready}').fetchone()[0]
 
 
-def _bm25_hits(connection, query_terms, scope, params, literal_policy):
+def _compound_identifier(question, terms, lexical):
+    """One punctuated alphanumeric name. Multiple names may be a comparison."""
+    names = {m[0].lower() for m in _IDENTIFIERS.finditer(question)
+             if not m[0].isalnum() and any(c.isalpha() for c in m[0]) and any(c.isdigit() for c in m[0])}
+    if len(names) != 1:
+        return None
+    name, = names
+    if len(name) > LEXICAL_LITERAL_MAX_LENGTH:
+        return None
+    folded = set(lexical_tokens(name, lexical, query=True))
+    if not folded or not folded.issubset(terms):
+        return None
+    return name, folded
+
+
+def _whole_name(name):
+    # Chinese text can touch an identifier. Reject suffixes and prefixes of longer names.
+    return re.compile(r'(?<![a-z0-9_])(?<![a-z0-9][-./:])' + re.escape(name)
+                      + r'(?![a-z0-9_]|[-./:][a-z0-9])', re.I | re.ASCII)
+
+
+def _ranked_hits(connection, query_terms, scope, params, *, identifier, editions, question, focus_terms=()):
+    """Rank within the authorized FTS rows, before applying the candidate limit."""
     if not query_terms:
         return []
     match = ' OR '.join('"' + token.replace('"', '""') + '"' for token in query_terms)
-    rows = connection.execute(f"""SELECT ch.chunk_id, bm25(chunks_fts)
-        {_CHUNK_SOURCE} JOIN chunks_fts ON ch.chunk_id=chunks_fts.rowid
-        WHERE chunks_fts MATCH ? AND {_READY_DOCUMENT} {scope}
-        ORDER BY bm25(chunks_fts), ch.chunk_id LIMIT ?""", (match, *params, MAX_SEARCH_CANDIDATES))
-    hits = [tuple(row) for row in rows]
-    return _include_legacy_language_hits(connection, hits, scope, params, literal_policy)
+    source = f"""{_CHUNK_SOURCE} JOIN chunks_fts ON ch.chunk_id=chunks_fts.rowid
+        WHERE chunks_fts MATCH ? AND {_READY_DOCUMENT} {scope}"""
+    args = (match, *params, MAX_SEARCH_CANDIDATES)
+    exact = '0'
+    current = set(focus_terms)
+    background = set(query_terms) - current
+    focus = '0'
+    reserve = ''
+    if current and background:
+        # A follow-up needs both its subject and its new condition. Keep joint
+        # matches first, then one hit from each side before applying LIMIT.
+        def coverage(terms):
+            words = terms.split()
+            if current.isdisjoint(words):
+                return 0
+            return 1 if background.isdisjoint(words) else 2
+
+        connection.create_function('coverage', 1, coverage, deterministic=True)
+        focus = 'coverage(ch.search_terms)'
+        reserve = """CASE WHEN focused = 2 OR row_number() OVER (
+            PARTITION BY focused ORDER BY complete DESC, preferred DESC, score, chunk_id
+        ) = 1 THEN 0 ELSE 1 END,"""
+    if identifier:
+        pattern = _whole_name(identifier[0])
+        connection.create_function('complete_name', 1, lambda s: bool(pattern.search(s)), deterministic=True)
+        exact = 'complete_name(ch.text)'
+    if editions:
+        # Give each matching document a first chance. A repeated page in one edition
+        # must not crowd every other edition out of the model's evidence window.
+        @lru_cache(maxsize=128)
+        def requested_version(version):
+            return bool(version and _whole_name(version).search(question))
+
+        connection.create_function('requested_version', 1, requested_version, deterministic=True)
+    if editions or reserve:
+        preferred = 'requested_version(d.document_version)' if editions else '0'
+        sql = f"""WITH hits AS MATERIALIZED (
+            SELECT ch.chunk_id, ch.document_id, bm25(chunks_fts) AS score,
+                   nullif(d.document_version, '') AS edition,
+                   {exact} AS complete, {preferred} AS preferred, {focus} AS focused
+            {source}
+        ), numbered AS (
+            SELECT *, min(edition) OVER () != max(edition) OVER () AS competing,
+            row_number() OVER (
+                PARTITION BY document_id ORDER BY complete DESC, focused DESC, score, chunk_id
+            ) AS position FROM hits
+        )
+        SELECT chunk_id, score FROM numbered
+        ORDER BY complete DESC, preferred DESC, {reserve} focused DESC,
+                 CASE WHEN competing AND position > 1 THEN 1 ELSE 0 END, score, chunk_id LIMIT ?"""
+    else:
+        priority = 'complete_name(ch.text) DESC,' if identifier else ''
+        sql = f"""SELECT ch.chunk_id, bm25(chunks_fts) {source}
+            ORDER BY {priority} bm25(chunks_fts), ch.chunk_id LIMIT ?"""
+    return [tuple(row) for row in connection.execute(sql, args)]
+
+
+def _has_editions(connection, ids, params):
+    if ids is not None and len(ids) < 2:
+        return False
+    scope = 'AND d.document_id IN (SELECT value FROM json_each(?))' if ids is not None else ''
+    versions = connection.execute(f"""SELECT 1 FROM documents d
+        WHERE d.document_version IS NOT NULL AND d.document_version != '' AND {_READY_DOCUMENT}
+        {scope} LIMIT 1""", params)
+    return versions.fetchone() is not None
 
 
 def _dense_hits(connection, ids, params, scope, embedding, encoder, query_vector):
@@ -218,7 +309,7 @@ def _candidate_evidence(connection, hits_by_branch):
         ch.end_offset, ch.text, d.original_filename, d.metadata_json, d.source_url, d.document_version,
         p.text AS page_text, e.document_id AS evidence_document_id, e.identity_version, e.source_sha256,
         e.parser_spec_json, e.page_manifest_json, e.revision_id,
-        e.chunking_spec_json,
+        e.chunking_spec_json, json_extract(u.unit_json, '$.kind') AS source_kind,
         CASE WHEN json_extract(d.metadata_json, '$.source_format') != 'pdf'
              THEN json_extract(u.unit_json, '$.label') END AS source_section
         {_CHUNK_SOURCE}
@@ -251,6 +342,12 @@ def _verified_branches(hits_by_branch, chunks_by_id, index_id):
             observation = {**verified[chunk_id], 'candidate_rank': rank, 'bm25_score': bm25_score}
             if lexical and score is None:
                 observation['candidate_source'] = 'unindexed_exact_literal'
+            # A Word table row is one assertion with its own keys and headers.
+            # Keep the verified chunk in diagnostics, but select and budget the
+            # entire stored row for quoting, even for older split indexes.
+            if row['source_kind'] == 'table_row' and row['text'] != row['page_text']:
+                row = {**row, 'text': row['page_text'], 'start_offset': 0, 'end_offset': len(row['page_text'])}
+                observation['quote_range'] = [0, row['end_offset']]
             candidates.append({
                 **row, 'index_id': index_id, 'revision_id': observation['identity']['revision_id'],
                 'branch': branch_name, 'branch_rank': rank, 'raw_score': score,
@@ -277,7 +374,8 @@ def _select_fused(branches, chunks_by_id, token_count, trace):
     return selected, observations
 
 
-def _search(store, question, ids, mode, encoder, trace, snapshot=None, priority_question=None):
+def _search(store, question, ids, mode, encoder, trace, snapshot=None, priority_question=None,
+            allow_single_term=False, dialogue=False):
     # 1. 先确认指定文档可查询，再准备查询词或查询向量。
     if trace is not None:
         trace.update(status='running', candidates=[])
@@ -299,14 +397,31 @@ def _search(store, question, ids, mode, encoder, trace, snapshot=None, priority_
         scope = 'AND ch.document_id IN (SELECT value FROM json_each(?))' if ids is not None else ''
         params = (json.dumps(sorted(set(ids))),) if ids is not None else ()
         query_terms = lexical_tokens(question, index_info['lexical'], query=True)
+        current_terms = query_terms
         if priority_question is not None:
             current_terms = lexical_tokens(priority_question, index_info['lexical'], query=True)
             query_terms = current_terms + [term for term in query_terms if term not in current_terms]
         query_terms = query_terms[:MAX_QUERY_TERMS]
-        literal_policy = _literal_policy(question, query_terms, index_info['lexical']) if mode == 'lexical' else None
+        focus = priority_question or question
+        literal_policy = _literal_policy(focus, query_terms, index_info['lexical']) if mode == 'lexical' else None
+        identifier = (_compound_identifier(focus, query_terms, index_info['lexical'])
+                      if mode == 'lexical' else None)
+        editions = mode == 'lexical' and _has_editions(connection, ids, params)
+        # Scope constrains the SQL. Its spelling must not change relevance.
+        # Never rescue a missing identifier by its suffix or a generic word.
+        allow_single_term = bool(allow_single_term and mode == 'lexical'
+                                 and literal_policy['state'] == 'none'
+                                 and not any(c.isdigit() for c in focus))
+        # A reference consisting of a single Chinese character may have no
+        # bigrams. In that case its entire searchable content is the subject.
+        weak_terms = query_terms if dialogue and not current_terms else current_terms
+        fallback_terms = set(weak_terms[:MAX_QUERY_TERMS]) if allow_single_term else set()
         hits_by_branch = {}
         if mode != 'dense':
-            hits_by_branch['lexical'] = _bm25_hits(connection, query_terms, scope, params, literal_policy)
+            hits = _ranked_hits(connection, query_terms, scope, params, identifier=identifier,
+                                editions=editions, question=focus,
+                                focus_terms=current_terms[:MAX_QUERY_TERMS] if dialogue else ())
+            hits_by_branch['lexical'] = _include_unindexed_symbols(connection, hits, scope, params, literal_policy)
         if mode != 'lexical':
             hits_by_branch['dense'] = _dense_hits(connection, ids, params, scope, index_info['embedding'],
                                                   encoder, query_vector)
@@ -314,6 +429,15 @@ def _search(store, question, ids, mode, encoder, trace, snapshot=None, priority_
     if trace is not None:
         config = retrieval_spec(store.chunking, mode=mode, selection=store.selection,
                                 lexical=index_info['lexical'], active_chunking=index_info['chunking'])
+        if fallback_terms:
+            config['single_term_fallback'] = 'first_per_visible_document_if_no_strong_current_match'
+        if dialogue:
+            config['dialogue'] = 'joint_then_first_current_and_subject'
+        if identifier or editions:
+            priorities = (['complete_identifier_first'] if identifier else []) + (
+                ['requested_version_first', 'first_match_per_document'] if editions else [])
+            config['ordering'] = priorities + config['ordering']
+            config['branches']['lexical']['ordering'] = config['ordering']
         if any(score is None for _, score in hits_by_branch.get('lexical', ())):
             config['ordering'] = config['literal_policy']['legacy_completion_order']
             config['branches']['lexical'] = {
@@ -324,14 +448,15 @@ def _search(store, question, ids, mode, encoder, trace, snapshot=None, priority_
                      snapshot_scope='single_active_index_sql_read_transaction', lexical_mode=index_info['lexical'],
                      query_terms=query_terms, query_input_tokens=query_token_counts, ready_document_count=ready_count,
                      literal_policy=literal_policy)
-    if mode == 'lexical' and not query_terms:
+    if mode == 'lexical' and not query_terms and not (literal_policy or {}).get('check_source'):
         return result([], clarification=True)
 
     # 3. 核验来源后按分支策略选原文。混合检索中同一块共享身份，保留各自的排名和分数。
     branches = _verified_branches(hits_by_branch, chunks_by_id, index_info['index_id'])
     if mode == 'lexical':
         selected_evidence, observations = select_lexical(
-            branches['lexical'], query_terms, index_info['lexical'], store.selection, literal_policy=literal_policy)
+            branches['lexical'], query_terms, index_info['lexical'], store.selection,
+            literal_policy=literal_policy, identifier=identifier, fallback_terms=fallback_terms, dialogue=dialogue)
     else:
         selected_evidence, observations = _select_fused(branches, chunks_by_id, encoder.token_count, trace)
 
@@ -340,17 +465,23 @@ def _search(store, question, ids, mode, encoder, trace, snapshot=None, priority_
         raise ServiceError(409, 'SOURCE_REVOKED', '来源已删除，请重新查询。')
     if trace is not None:
         trace['candidates'] = observations
-        selection_fields = {'decision', 'citation_id', 'overlap_terms', 'effective_overlap_terms', 'literal_match'}
+        selection_fields = {'decision', 'citation_id', 'overlap_terms', 'effective_overlap_terms',
+                            'literal_match', 'identifier_match', 'quote_range', 'single_term_fallback'}
         candidate_snapshot = [{key: value for key, value in observation.items() if key not in selection_fields}
                               for observation in observations]
         trace['candidate_snapshot_sha256'] = fingerprint(candidate_snapshot)
     return result(selected_evidence)
 
 
-def select_lexical(candidates, tokens, lexical, policy, *, literal_policy=None):
+def select_lexical(candidates, tokens, lexical, policy, *, literal_policy=None, identifier=None,
+                   fallback_terms=frozenset(), dialogue=False):
     """Apply the narrow literal exception, then retain complementary full quotes."""
     selected, observed = [], []
+    related = {}
+    subject = {}
     active_literal = literal_policy is not None and literal_policy['state'] == 'active'
+    minimum = 2 if active_literal else min(2, len(tokens))
+    pattern = _whole_name(identifier[0]) if identifier else None
     for candidate in candidates:
         # 直接补充候选已有的观测对象；达到上限后保留其未评估状态。
         observation = candidate['observed']
@@ -365,12 +496,25 @@ def select_lexical(candidates, tokens, lexical, policy, *, literal_policy=None):
             if not literal_match:
                 overlap.difference_update(literal_policy['folded_terms'])
             observation.update(literal_match=literal_match, effective_overlap_terms=sorted(overlap))
-        # The threshold always uses the ORIGINAL query terms, never a reduced
-        # empty query. A collapsed numeric base cannot supply the digit exception.
-        if not literal_match and ((active_literal and not overlap) or len(overlap) < min(2, len(tokens))):
+        if identifier:
+            exact = bool(pattern.search(candidate['text']))
+            if not exact:
+                overlap.difference_update(identifier[1])
+            literal_match |= exact
+            observation.update(identifier_match=exact, effective_overlap_terms=sorted(overlap))
+        # An unindexed symbol still counts as a term. A collapsed numeric
+        # base cannot supply the digit exception.
+        # A one-term focus can stand on its own, just as it would if queried
+        # without the history or an agent's extra description of the gap.
+        complete_focus = bool(fallback_terms) and fallback_terms <= overlap
+        if not literal_match and not complete_focus and len(overlap) < minimum:
             has_numeric_term = any(any(character.isdigit() for character in term) for term in overlap)
             if not has_numeric_term:
                 observation['decision'] = 'insufficient_term_overlap'
+                if fallback_terms.intersection(overlap) and len(related) < MAX_CITATIONS:
+                    related.setdefault(candidate['document_id'], candidate)
+                elif dialogue and fallback_terms and overlap and len(subject) < MAX_CITATIONS:
+                    subject.setdefault(candidate['document_id'], candidate)
                 continue
 
         duplicate = False
@@ -388,5 +532,23 @@ def select_lexical(candidates, tokens, lexical, policy, *, literal_policy=None):
             observation['decision'] = 'duplicate_document_page'
             continue
         selected.append(candidate)
-        observation.update(decision='selected', citation_id=len(selected))
+    # Strong matches can cover only one side of a follow-up. Fill the gap
+    # before assigning citation numbers. Tool queries have no dialogue subject.
+    covered = {term for c in selected for term in c['observed']['overlap_terms']}
+    weak = [] if covered & fallback_terms else list(related.values())
+    if subject and not (covered - fallback_terms):
+        if selected or weak:
+            weak.insert(0 if selected else 1, next(iter(subject.values())))
+        else:
+            weak = list(subject.values())
+    if dialogue and weak and selected:
+        selected.insert(1, weak.pop(0))
+        selected[1]['observed']['single_term_fallback'] = True
+        if len(selected) > MAX_CITATIONS:
+            selected.pop()['observed']['decision'] = 'displaced_by_followup'
+    for candidate in weak[:MAX_CITATIONS - len(selected)]:
+        candidate['observed']['single_term_fallback'] = True
+        selected.append(candidate)
+    for number, candidate in enumerate(selected, 1):
+        candidate['observed'].update(decision='selected', citation_id=number)
     return selected, observed

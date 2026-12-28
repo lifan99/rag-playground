@@ -1,4 +1,4 @@
-"""Bounded local development traces. Text belongs here, never in normal logs.
+"""Bounded local diagnostics. Full traces require an explicit isolated test run.
 
 This archive is independent of the knowledge database and is not an evaluator.
 Retention is best effort at save/read time; exported copies are user-managed.
@@ -170,6 +170,66 @@ class QueryTrace:
         return self.record
 
 
+def _fields(source, names):
+    """Select app-controlled scalars only. Never include new nested fields by default."""
+    return {key: source[key] for key in names if key in source
+            and (source[key] is None or type(source[key]) in (str, int, float, bool))}
+
+
+def _model_diagnostics(generation):
+    from .retrieval.model_call import safe_response_diagnostic
+
+    model = _fields(generation, ('status', 'execution_kind', 'attempted', 'error_code', 'validation_reason',
+                                 'usage_status', 'cost_status', 'count_status', 'input_estimate', 'input_limit',
+                                 'output_reserved', 'latency_ms', 'elapsed_ms', 'cost'))
+    for key, fields in (
+        ('usage', ('input_tokens', 'output_tokens')),
+        ('known_usage', ('input_tokens', 'output_tokens')),
+        ('usage_details', ('cache_read_input_tokens', 'cache_miss_input_tokens',
+                           'cache_write_input_tokens', 'reasoning_output_tokens')),
+        ('transport_diagnostic', ('phase', 'error_type', 'status_code', 'elapsed_ms')),
+        ('agent', ('mode', 'model_rounds', 'tool_calls', 'stop_reason')),
+        ('retry', ('performed', 'model_requests', 'stop_reason')),
+    ):
+        if isinstance(generation.get(key), dict):
+            model[key] = _fields(generation[key], fields)
+    if 'response_diagnostic' in generation:
+        model['response_diagnostic'] = safe_response_diagnostic(generation['response_diagnostic'])
+    return model
+
+
+def _diagnostics(record, references):
+    """Project v1 into the same readable envelope without any free text.
+
+    Keep the union of source IDs even for discarded hits, later hops and
+    comparison sides. Tombstone checks and purge still cover every source.
+    This projection must also be safe to apply to already projected rows.
+    """
+    result = _fields(record, ('schema_version', 'trace_id', 'created_at', 'completed_at', 'endpoint',
+                              'validation', 'http_status', 'error_code'))
+    retrieval, generation = record['retrieval'], record['generation']
+    read = _fields(retrieval, ('status', 'requested_mode', 'ready_document_count', 'error_code',
+                               'index_id', 'lexical_mode', 'evidence_tokens'))
+    read['document_ids'] = sorted(references)
+    read['candidates'] = [_fields(item, ('document_id', 'candidate_rank', 'decision', 'citation_id',
+                                         'single_term_fallback')) for item in retrieval['candidates']]
+    if isinstance(retrieval.get('config'), dict):
+        read['config'] = _fields(retrieval['config'], ('mode', 'retrieval_contract_version'))
+    if isinstance(retrieval.get('branch_candidates'), dict):
+        read['branch_candidates'] = {
+            name: [_fields(item, ('chunk_id', 'rank')) for item in rows if isinstance(item, dict)]
+            for name, rows in retrieval['branch_candidates'].items()
+            if name in ('lexical', 'dense') and isinstance(rows, list)}
+    model = _model_diagnostics(generation)
+    if isinstance(generation.get('rounds'), list):
+        model['rounds'] = [_model_diagnostics(item) for item in generation['rounds'] if isinstance(item, dict)]
+    model['response'] = None
+    result.update(query=None, document_ids=record['document_ids'], retrieval=read, generation=model,
+                  business_response=None, evaluation={'kind': 'diagnostics_only', 'generated_answer': None,
+                  'eligible_for_live_answer_evaluation': False, 'official_scores': None})
+    return result
+
+
 class TraceArchive:
     """One bounded archive per app, with a nonblocking single-writer gate.
 
@@ -177,11 +237,12 @@ class TraceArchive:
     for a worker at 500 ms. A stuck filesystem worker holds the gate, so later
     requests cannot accumulate more stuck archive writers.
     """
-    def __init__(self, root: Path, *, blocked_documents=None):
+    def __init__(self, root: Path, *, blocked_documents=None, detailed=False):
         self.root = absolute_path(root)
         self.path = self.root / "query-traces.sqlite3"
         self._writer = threading.Lock()
         self.blocked_documents = blocked_documents or (lambda ids: False)
+        self.detailed = detailed
         self._root_identity = None
 
     def _storage_boundary(self, *, create=False):
@@ -230,6 +291,8 @@ class TraceArchive:
 
     def save(self, record: dict) -> None:
         references = validated_references(record)
+        if not self.detailed:
+            record = _diagnostics(record, references)
         encoded = json.dumps(record, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
         if len(encoded.encode()) > MAX_RECORD_BYTES:
             raise ValueError("Trace exceeds local development record limit")
@@ -261,8 +324,15 @@ class TraceArchive:
         # A fixed developer-controlled path, never one supplied by the request.
         with self._connection(readonly=True) as conn:
             row = conn.execute("SELECT record FROM query_traces WHERE trace_id=? AND created_at>=?", (ident, self._cutoff())).fetchone()
-        if row and not self.blocked_documents(validated_references(json.loads(row[0]))):
-            return row[0]
+        if row:
+            record = json.loads(row[0])
+            references = validated_references(record)
+            if not self.blocked_documents(references):
+                if self.detailed:
+                    return row[0]
+                # Older installations may have stored full v1 rows. Filter
+                # detail and export without modifying the user's old data.
+                return json.dumps(_diagnostics(record, references), ensure_ascii=False, allow_nan=False)
         return None
 
     def purge_document(self, ident: str) -> int:

@@ -21,7 +21,7 @@ function node(attrs={}) {
     add(option){options.push(option);},contains(){return false;},getClientRects(){return [{}];},
     insertAdjacentHTML(_position,text){this.innerHTML+=text;},
     querySelectorAll(selector){return this===element('#askForm')&&selector==='button,select'
-      ? [element('#askScope'),element('#answerMode'),element('#askForm button[type="submit"]')] : [];},
+      ? [element('#answerMode'),element('#askForm button[type="submit"]')] : [];},
     querySelector(selector){
       if(selector!=='#citationHighlight')return null;
       if(mark)return mark;
@@ -34,10 +34,6 @@ function node(attrs={}) {
     selectedOptions:{get:()=>options.filter(option=>option.value===value)},
     innerHTML:{get:()=>html,set:text=>{
       html=String(text);mark=null;
-      if(item===elements.get('#askScope')){
-        options=[...html.matchAll(/<option\b([^>]*)>([\s\S]*?)<\/option>/g)].map(([,attrs,text])=>({value:attributes(attrs).value,textContent:decode(text)}));
-        value=options[0]?.value||'';
-      }
     }},
   });
   for(const [key,text] of Object.entries(attrs))if(key.startsWith('data-'))item.dataset[key.slice(5).replace(/-([a-z])/g,(_,letter)=>letter.toUpperCase())]=text;
@@ -76,25 +72,27 @@ async function click(button){assert.ok(button,'Expected rendered button');for(co
 function reset(reload=false){elements.clear();listeners.clear();calls.length=0;timers.clear();
   if(!reload){storage.clear();tabStorage.clear();}
   document.body={classList:classes(),dataset:{}};document.activeElement=null;
-  element('#askScope').innerHTML='<option value="all">全部可检索文档</option>';
   element('#answerMode').value='search';element('#retrievalMode').value='lexical';element('#questionInput').value='Question A';
   fetchHandler=()=>{throw new Error('Unexpected controlled request');};
 }
-async function setup(title='Synthetic scope A', chat=false, visitorMode=null, {reload=false,library=false,initialFetch}={}) {
+async function setup(title='Synthetic scope A', chat=false, initialMode=null, {reload=false,library=false,initialFetch}={}) {
   reset(reload);const questions=await fresh('questions'),documents=await fresh('documents'),operations=await fresh('operations');
   if(chat){element('#chatTranscript').dataset.chat='enabled';fetchHandler=async()=>reply({conversations:[]});}
   if(initialFetch)fetchHandler=initialFetch;
-  const catalog=library?(await fresh('library')).initLibrary({context:questions.visitorLibraryContext,select:questions.selectVisitorSource,isUnavailable:documents.isUnavailable}):null;
+  const catalog=library?(await fresh('library')).initLibrary({context:questions.sourceContext,select:questions.selectSources,isUnavailable:documents.isUnavailable}):null;
   const model={session:{config_revision:'cfg_synthetic'},formRevision:'cfg_synthetic',busy:false};
   const snapshot=()=>({documents:documents.state(),questions:questions.state(),model,retrievalMode:element('#retrievalMode').value});
   const can=action=>operations.availableOperations(snapshot())[action],changed=()=>operations.renderOperationControls(snapshot());
   // Same controller connection as app.js, without its automatic initial GETs.
   documents.initDocuments({changed,can,listChanged:records=>questions.updateScope(records),unavailable:id=>questions.invalidateDocument(id)});
-  questions.initQuestions({changed,can,renderLibraryScope:catalog?.renderScope,visitorScopeUnavailable:catalog?.isScopeUnavailable,
-    isVisitor:()=>visitorMode!==null,visitorMode:()=>visitorMode,navigate(){},openCitation:item=>documents.openArticle(item.document_id,item.page_number,item),
+  questions.initQuestions({changed,can,renderLibraryScope:catalog?.renderScope,scopeUnavailable:catalog?.isScopeUnavailable,
+    canGenerate:()=>initialMode!=='search',navigate(){},openCitation:item=>documents.openArticle(item.document_id,item.page_number,item),
     retrieval:()=>({vector:{state:'ready'}}),modelRevision:()=> 'cfg_synthetic',isUnavailable:documents.isUnavailable,
     invalidateDocument:documents.invalidateDocument,refreshModel:async()=>{},refreshRetrieval:async()=>{}});
-  questions.updateScope([metadata(title)]);element('#askScope').value=DOC;return {questions,documents};
+  questions.updateScope([metadata(title)]);
+  if(initialMode) element('#answerMode').value=initialMode;
+  else questions.selectSources([{document_id:DOC,title,document_version:'v1'}]);
+  return {questions,documents};
 }
 const results=[];
 async function check(name,fn){try{await fn();results.push({name,passed:true});}catch(error){results.push({name,passed:false,error:error.message});console.error(error.stack);process.exitCode=1;}}
@@ -102,33 +100,33 @@ async function check(name,fn){try{await fn();results.push({name,passed:true});}c
 await check('waiting and empty-evidence result retain original question, scope UUID/label and modes despite form edits',async()=>{
   const {questions}=await setup(),pending=deferred();fetchHandler=()=>pending.promise;
   const run=questions.runQuestion();const original=context();
-  assert.ok(original);assert.equal(submitted('question'),'Question A');assert.equal(submitted('scope'),'Synthetic scope A');assert.ok(original.includes(DOC));
+  assert.ok(original);assert.equal(submitted('question'),'Question A');assert.equal(submitted('scope'),'Synthetic scope A · v1');assert.ok(original.includes(DOC));
   assert.equal(submitted('mode'),'原文证据 · 词法 TF / BM25');assert.equal(element('#questionInput').disabled,false);
   element('#questionInput').value='Question B';questions.updateScope([metadata('Renamed later')]);
   assert.equal(context(),original);
   pending.resolve(reply(result('Answer for A')));await run;
-  element('#askScope').value='all';element('#answerMode').value='ask';element('#retrievalMode').value='dense';
-  element('#askScope').emit('change');assert.equal(context(),original);
+  element('#answerMode').value='ask';element('#retrievalMode').value='dense';
+  questions.updateScope([]);assert.equal(context(),original);
   assert.deepEqual(calls[0].body,{question:'Question A',document_ids:[DOC],retrieval_mode:'lexical'});assert.equal(calls.length,1);
 });
 
 await check('generated answer shows all-documents and captured hybrid mode without inventing a document ID',async()=>{
-  const {questions}=await setup();element('#askScope').value='all';element('#answerMode').value='ask';element('#retrievalMode').value='hybrid';
+  const {questions}=await setup();questions.selectSources(null);element('#answerMode').value='ask';element('#retrievalMode').value='hybrid';
   fetchHandler=async()=>reply({...result('Generated [1]',[citation()]),outcome:'answered'});await questions.runQuestion();
   assert.equal(calls[0].url,'/ask');assert.equal(calls[0].body.document_ids,null);
   assert.equal(submitted('scope'),'全部可检索文档');assert.equal(submitted('mode'),'生成回答 · 词法 + 向量混合');
   assert.equal(context().includes('文档 ID'),false);assert.equal(context().includes(DOC),false);
 });
 
-await check('failed request retains its snapshot and explicit retry captures current input and scope',async()=>{
+await check('failed request retains its snapshot, prevents a mid-flight scope change and retries current input',async()=>{
   const {questions}=await setup(),pending=deferred();fetchHandler=()=>pending.promise;const run=questions.runQuestion(),original=context();
-  element('#questionInput').value='Question B';element('#askScope').value='all';
+  element('#questionInput').value='Question B';assert.equal(questions.selectSources(null),false);
   pending.resolve(reply({error:{code:'SYNTHETIC_FAILURE',message:'Controlled failure'}},500));await run;
   assert.equal(context(),original);assert.equal(calls.length,1);
   const retry=renderedButton('#answerPanel',button=>button.id==='retryQuestion');assert.equal(retry.textContent,'按当前输入重新提交');
   fetchHandler=async()=>reply(result('Answer B'));await click(retry);
-  assert.equal(calls.length,2);assert.equal(calls[1].body.question,'Question B');assert.equal(calls[1].body.document_ids,null);
-  assert.equal(submitted('question'),'Question B');assert.equal(submitted('scope'),'全部可检索文档');
+  assert.equal(calls.length,2);assert.equal(calls[1].body.question,'Question B');assert.deepEqual(calls[1].body.document_ids,[DOC]);
+  assert.equal(submitted('question'),'Question B');assert.equal(submitted('scope'),'Synthetic scope A · v1');
 });
 
 await check('switch-to-evidence explicitly submits current input as a new snapshot',async()=>{
@@ -145,7 +143,7 @@ await check('snapshot safely preserves multiline Chinese emoji and hostile HTML 
   const question='中文 😀 <img src=x onerror="boom"> &\nsecond line',title='<svg onload="boom">标题 & 😀';
   const {questions}=await setup(title);element('#questionInput').value='  '+question+'  ';
   fetchHandler=async()=>reply(result('Plain result'));await questions.runQuestion();
-  assert.equal(submitted('question'),question);assert.equal(submitted('scope'),title);
+  assert.equal(submitted('question'),question);assert.equal(submitted('scope'),title+' · v1');
   assert.doesNotMatch(context(),/<(?:img|svg|script)\b/);assert.ok(context().includes('&lt;img'));assert.ok(context().includes('&lt;svg'));
   assert.equal(JSON.stringify([...storage]).includes(DOC),false);
 });
@@ -169,13 +167,13 @@ await check('PAGE_NOT_FOUND preserves answer/scope and first-page button opens o
   const {questions,documents}=await setup();fetchHandler=async()=>reply(result('Existing answer',[citation()]));await questions.runQuestion();const existing=panel();
   fetchHandler=async url=>url.includes('/pages/')?reply({error:{code:'PAGE_NOT_FOUND',message:'Missing page'}},404):reply(metadata());
   await documents.openArticle(DOC,2,citation('SYNTHETIC_QUOTE'));
-  assert.equal(documents.isUnavailable(DOC),false);assert.equal(panel(),existing);assert.equal(element('#askScope').value,DOC);
+  assert.equal(documents.isUnavailable(DOC),false);assert.equal(panel(),existing);assert.equal(questions.sourceContext().documentIds[0],DOC);
   assert.match(element('#articleContent').innerHTML,/data-page-error="PAGE_NOT_FOUND"/);
   assert.ok(renderedButton('#articleContent',button=>button.hasAttribute('data-retry-article')));
   const first=renderedButton('#articleContent',button=>button.dataset.doc===DOC&&button.dataset.sourcePage==='1');
   fetchHandler=async url=>reply(url.includes('/pages/')?{document:metadata(),text:'SYNTHETIC_QUOTE appears here'}:metadata());await click(first);
   assert.equal(calls.at(-1).url,`/documents/${DOC}/pages/1`);assert.equal(element('#articleContent').querySelector('#citationHighlight'),null);
-  assert.equal(panel(),existing);assert.equal(element('#askScope').value,DOC);
+  assert.equal(panel(),existing);assert.equal(questions.sourceContext().documentIds[0],DOC);
 });
 
 await check('retry after PAGE_NOT_FOUND preserves the same physical page and exact quote',async()=>{
@@ -191,7 +189,7 @@ await check('explicit document-not-found and actual410 still invalidate document
   for(const [status,code] of [[404,'DOCUMENT_NOT_FOUND'],[410,'DOCUMENT_DELETED']]){
     const {questions,documents}=await setup();fetchHandler=async()=>reply(result('Old answer',[citation()]));await questions.runQuestion();
     fetchHandler=async()=>reply({error:{code,message:'Missing document'}},status);await documents.openArticle(DOC,1);
-    assert.equal(documents.isUnavailable(DOC),true);assert.equal(panel().includes('Old answer'),false);assert.equal(element('#askScope').value,DOC);
+    assert.equal(documents.isUnavailable(DOC),true);assert.equal(panel().includes('Old answer'),false);assert.equal(questions.sourceContext().documentIds[0],DOC);
   }
 });
 
@@ -214,7 +212,7 @@ await check('late page-not-found cannot replace a newer page or reopen a closed 
 });
 
 await check('agent selection sends explicit strategy and shows safe tool actions on success and failure',async()=>{
-  const {questions}=await setup();element('#answerMode').value='ask';element('#generationStrategy').value='agent';
+  const {questions}=await setup();element('#answerMode').value='agent';
   const agent={mode:'agent',model_rounds:2,max_model_rounds:3,tool_calls:1,max_tool_calls:3,
     actions:[{tool:'search_documents',status:'completed',evidence_count:1}],stop_reason:'completed'};
   fetchHandler=async()=>reply({...result('Supported answer',[citation()]),outcome:'answered',generation:{agent}});
@@ -226,9 +224,9 @@ await check('agent selection sends explicit strategy and shows safe tool actions
 });
 
 await check('search ignores agent selection and cancelling agent discards late tool result',async()=>{
-  const {questions}=await setup();element('#generationStrategy').value='agent';fetchHandler=async()=>reply(result('Evidence'));
+  const {questions}=await setup();element('#answerMode').value='search';fetchHandler=async()=>reply(result('Evidence'));
   await questions.runQuestion();assert.equal(calls[0].body.generation_strategy,undefined);
-  element('#answerMode').value='ask';const pending=deferred();fetchHandler=()=>pending.promise;
+  element('#answerMode').value='agent';const pending=deferred();fetchHandler=()=>pending.promise;
   const run=questions.runQuestion();questions.stopQuestion();const stopped=panel();
   pending.resolve(reply({...result('Late answer'),generation:{agent:{mode:'agent',actions:[],stop_reason:'completed'}}}));
   await run;assert.equal(panel(),stopped);assert.ok(panel().includes('已停止等待'));
@@ -244,7 +242,8 @@ function chatServer(){
     if(url.startsWith('/conversations/')&&method==='DELETE'){records.delete(url.split('/').at(-1));return reply({deleted:true});}
     if(url==='/ask'){
       const record=records.get(body.conversation_id),n=++turn;
-      const source={...citation('QUOTE_'+n,n),document_id:body.document_ids?.[0] || DOC};
+      const source={...citation('QUOTE_'+n,n),document_id:body.document_ids?.[0] || DOC,
+        start_offset:0,end_offset:('QUOTE_'+n).length};
       const answer={...result('Answer '+n+' [1]',[source]),outcome:'answered',generation:{agent:{mode:'agent',model_rounds:2,tool_calls:1,max_model_rounds:3,max_tool_calls:3,stop_reason:'completed',actions:[{tool:'search_documents',status:'completed',evidence_count:1}]}}};
       const saved={id:'turn-'+n,question:body.question,status:'completed',result:answer};
       if(body.source_anchor)saved.source_anchor=body.source_anchor;
@@ -259,7 +258,7 @@ for (const sourceValid of [true,false]) {
   await check('only a confirmed, source-valid turn keeps the live agent query after refresh: '+sourceValid,async()=>{
     const {questions}=await setup('Scope',true);await settle();
     const records=chatServer(), ordinary=fetchHandler;
-    element('#answerMode').value='ask';element('#generationStrategy').value='agent';
+    element('#answerMode').value='agent';
     const query='Pump-99 acceptance test';
     fetchHandler=async(url,options)=>{
       const response=await ordinary(url,options);
@@ -280,7 +279,7 @@ for (const sourceValid of [true,false]) {
 }
 await check('two chat turns keep independent citation 1 links and expandable tool histories',async()=>{
   const {questions}=await setup('Scope',true);await settle();chatServer();
-  element('#answerMode').value='ask';element('#generationStrategy').value='agent';
+  element('#answerMode').value='agent';
   await questions.runQuestion();element('#questionInput').value='Then how?';await questions.runQuestion();
   const transcript=element('#chatTranscript').innerHTML;
   assert.match(transcript,/Answer 1/);assert.match(transcript,/Answer 2/);
@@ -293,10 +292,10 @@ await check('two chat turns keep independent citation 1 links and expandable too
   assert.equal(calls.filter(c=>c.url==='/ask').length,2);
   assert.equal([...storage.values()].some(value=>value.includes('Question A')||value.includes('Then how?')),false);
 });
-await check('visitor asks and follows up in the same chat despite previous workbench selections',async()=>{
+await check('asking and following up in the same chat after leaving comparison',async()=>{
   const {questions}=await setup('Scope',true,'ask');await settle();
   const records=chatServer();
-  element('#answerMode').value='compare';element('#retrievalMode').value='hybrid';element('#generationStrategy').value='tools';
+  comparisonMode(questions,true);comparisonMode(questions,false);
   await questions.runQuestion();
   element('#questionInput').value='Which page explains that?';await questions.runQuestion();
   assert.equal(records.size,1);
@@ -321,14 +320,14 @@ await check('visitor library keeps successive questions on one manual and starts
   await settle();
   const records=chatServer();
   const firstManual=libraryBook(DOC),nextManual=libraryBook(OTHER_MANUAL);
-  questions.selectVisitorSource(firstManual);
+  questions.selectSources([firstManual]);
   assert.equal(element('#questionInput').value,'Question A');
-  assert.deepEqual(questions.visitorLibraryContext().documentIds,[DOC]);
+  assert.deepEqual(questions.sourceContext().documentIds,[DOC]);
   assert.deepEqual(writes(),[]);
 
   await questions.runQuestion();await settle();
   const [original]=records.values();
-  questions.selectVisitorSource(firstManual);
+  questions.selectSources([firstManual]);
   element('#questionInput').value='How does that work?';
   await questions.runQuestion();await settle();
   assert.deepEqual(calls.filter(call=>call.url==='/ask').map(call=>[call.body.document_ids,call.body.conversation_id]),[
@@ -340,7 +339,7 @@ await check('visitor library keeps successive questions on one manual and starts
   const draft='How does the other model work?';
   element('#questionInput').value=draft;
   const before=writes().length;
-  questions.selectVisitorSource(nextManual);
+  questions.selectSources([nextManual]);
   assert.equal(element('#questionInput').value,draft);
   assert.equal(element('#questionAnchor').hidden,true);
   assert.equal(element('#chatTranscript').innerHTML,'');
@@ -353,7 +352,7 @@ await check('visitor library keeps successive questions on one manual and starts
   assert.equal(records.size,2);
 
   await click(renderedButton('#historyPanel',button=>button.dataset.conversation===original.id));
-  assert.deepEqual(questions.visitorLibraryContext().documentIds,[DOC]);
+  assert.deepEqual(questions.sourceContext().documentIds,[DOC]);
   assert.match(visibleQuestion(),/How does that work/);
   assert.doesNotMatch(visibleQuestion(),/How does the other model work/);
   assert.equal(calls.filter(call=>call.url==='/ask').length,3);
@@ -364,7 +363,7 @@ await check('visitor library scopes evidence search across catalog pages and nev
   await settle();
   questions.updateScope([]);
   const scoped=libraryBook(OTHER_MANUAL);
-  questions.selectVisitorSource(scoped);
+  questions.selectSources([scoped]);
   fetchHandler=async url=>url==='/search'?reply(result('Synthetic evidence')):reply({conversations:[]});
   await questions.runQuestion();await settle();
   assert.deepEqual(writes().map(call=>[call.url,call.body.document_ids]),[['/search',[OTHER_MANUAL]]]);
@@ -372,8 +371,8 @@ await check('visitor library scopes evidence search across catalog pages and nev
   element('#questionInput').value='Another step?';
   await questions.runQuestion();
   assert.equal(writes().length,1);
-  assert.deepEqual(questions.visitorLibraryContext().documentIds,[OTHER_MANUAL]);
-  questions.selectVisitorSource(null);
+  assert.deepEqual(questions.sourceContext().documentIds,[OTHER_MANUAL]);
+  questions.selectSources(null);
   assert.equal(element('#questionInput').value,'Another step?');
   await questions.runQuestion();
   assert.deepEqual(writes().map(call=>[call.url,call.body.document_ids]),[['/search',[OTHER_MANUAL]],['/search',null]]);
@@ -387,17 +386,17 @@ await check('opening an existing multi-document conversation preserves its full 
   records.set(original.id,original);
   questions.renderHistory();await settle();
   await click(renderedButton('#historyPanel',button=>button.dataset.conversation===original.id));
-  assert.deepEqual(questions.visitorLibraryContext().documentIds,original.settings.document_ids);
+  assert.deepEqual(questions.sourceContext().documentIds,original.settings.document_ids);
   element('#questionInput').value='About the pair';
   await questions.runQuestion();await settle();
   assert.deepEqual(calls.find(call=>call.url==='/ask').body,{
     question:'About the pair',...original.settings,conversation_id:original.id
   });
-  questions.selectVisitorSource(libraryBook(OTHER_MANUAL));
+  questions.selectSources([libraryBook(OTHER_MANUAL)]);
   element('#questionInput').value='Only this manual';
   await questions.runQuestion();
   const created=writes().filter(call=>call.url==='/conversations');
-  assert.deepEqual(created.map(call=>call.body),[{document_ids:[OTHER_MANUAL],retrieval_mode:'lexical',generation_strategy:'fixed'}]);
+  assert.deepEqual(created.map(call=>call.body),[{document_ids:[OTHER_MANUAL],retrieval_mode:'hybrid',generation_strategy:'agent'}]);
   assert.deepEqual(records.get(original.id).settings,original.settings);
 });
 
@@ -405,7 +404,7 @@ await check('visitor library ignores late catalog pages and uses only the result
   const {questions,documents}=await setup('Scope',true,'ask');
   await settle();
   const library=await fresh('library');
-  const {renderScope}=library.initLibrary({context:questions.visitorLibraryContext,select:questions.selectVisitorSource,isUnavailable:documents.isUnavailable});
+  const {renderScope}=library.initLibrary({context:questions.sourceContext,select:questions.selectSources,isUnavailable:documents.isUnavailable});
   const older=deferred(),newer=deferred();
   const page=book=>reply({items:[book],total:1,limit:10,offset:0});
   fetchHandler=async url=>new URL(url,'http://localhost').searchParams.get('q')==='RX-20'?newer.promise:older.promise;
@@ -421,10 +420,10 @@ await check('visitor library ignores late catalog pages and uses only the result
   assert.match(element('#libraryStatus').textContent,/RX-20/);
   const button=renderedButton('#libraryResults',item=>item.dataset.libraryDocument===OTHER_MANUAL);
   assert.ok(button);
-  element('#libraryResults').emit('click',{target:{closest:()=>button}});
+  element('#libraryResults').emit('click',{target:{closest:()=>button}});element('#libraryApply').emit('click');
   renderScope();
   assert.equal(element('#libraryDialog').open,false);
-  assert.deepEqual(questions.visitorLibraryContext().documentIds,[OTHER_MANUAL]);
+  assert.deepEqual(questions.sourceContext().documentIds,[OTHER_MANUAL]);
   assert.match(element('#visitorScopeLabel').textContent,/RX-20 Manual/);
   assert.deepEqual(writes(),[],'browsing or selecting a manual must not send a question');
 });
@@ -435,7 +434,7 @@ const manualDetail='/library/'+OTHER_MANUAL;
 await check('the same visitor tab restores its explicit manual before any ask and after evidence-only use',async()=>{
   const initial=await setup('Scope',true,'search');
   await settle();
-  initial.questions.selectVisitorSource(libraryBook(OTHER_MANUAL));
+  initial.questions.selectSources([libraryBook(OTHER_MANUAL)]);
   assert.equal(sessionStorage.getItem(draftScopeKey),OTHER_MANUAL);
   assert.deepEqual(writes(),[]);
 
@@ -461,18 +460,18 @@ await check('the same visitor tab restores its explicit manual before any ask an
   assert.deepEqual(writes().map(call=>[call.url,call.body.document_ids]),[['/conversations',[OTHER_MANUAL]],['/ask',[OTHER_MANUAL]]]);
   assert.equal(sessionStorage.getItem(draftScopeKey),null,'the saved conversation now owns the scope');
   chat.questions.newQuestion();
-  chat.questions.selectVisitorSource(libraryBook(DOC));
+  chat.questions.selectSources([libraryBook(DOC)]);
   chat.questions.newQuestion();
   assert.equal(sessionStorage.getItem(draftScopeKey),null);
-  chat.questions.selectVisitorSource(libraryBook(DOC));
-  chat.questions.selectVisitorSource(null);
+  chat.questions.selectSources([libraryBook(DOC)]);
+  chat.questions.selectSources(null);
   assert.equal(sessionStorage.getItem(draftScopeKey),null);
 });
 
 await check('a restored manual blocks search only on confirmed withdrawal and can be selected again when queryable',async()=>{
   for(const [status,code] of [[404,'LIBRARY_DOCUMENT_UNAVAILABLE'],[503,'TEMPORARILY_UNAVAILABLE']]){
     const initial=await setup('Scope',true,'search');await settle();
-    initial.questions.selectVisitorSource(libraryBook(OTHER_MANUAL));
+    initial.questions.selectSources([libraryBook(OTHER_MANUAL)]);
     const book=libraryBook(OTHER_MANUAL);
     const initialFetch=url=>{
       if(url===manualDetail)return reply({error:{code,message:'Controlled catalog failure'}},status);
@@ -483,14 +482,14 @@ await check('a restored manual blocks search only on confirmed withdrawal and ca
     const {questions}=await setup('Scope',true,'search',{reload:true,library:true,initialFetch});
     questions.renderQuestionComposer();await settle();
     assert.ok(calls.some(call=>call.url===manualDetail));
-    assert.deepEqual(questions.visitorLibraryContext().documentIds,[OTHER_MANUAL]);
+    assert.deepEqual(questions.sourceContext().documentIds,[OTHER_MANUAL]);
     await questions.runQuestion();await settle();
     if(status===404){
       assert.deepEqual(writes(),[]);
       element('#openLibrary').emit('click');await settle();
       const button=renderedButton('#libraryResults',item=>item.dataset.libraryDocument===OTHER_MANUAL);
       assert.ok(button,'the same manual is queryable again');
-      element('#libraryResults').emit('click',{target:{closest:()=>button}});
+      element('#libraryResults').emit('click',{target:{closest:()=>button}});element('#libraryApply').emit('click');
       await questions.runQuestion();await settle();
     }
     assert.deepEqual(writes().map(call=>[call.url,call.body.document_ids]),[['/search',[OTHER_MANUAL]]]);
@@ -529,7 +528,7 @@ await check('cold restore reads the remembered conversation independently of the
   await click(node({id:'retryVisitorConversation'}));
   assert.equal(detailReads,2);
   assert.deepEqual(writes(),[],'retry only restores the source settings');
-  assert.deepEqual(questions.visitorLibraryContext().documentIds,[OTHER_MANUAL]);
+  assert.deepEqual(questions.sourceContext().documentIds,[OTHER_MANUAL]);
   element('#questionInput').value='Continue after recovery';
   await questions.runQuestion();await settle();
   assert.deepEqual(writes().map(call=>[call.url,call.body.conversation_id,call.body.document_ids]),[
@@ -558,7 +557,7 @@ await check('a missing conversation cannot turn into an all-library search until
       else{
         const button=renderedButton('#libraryResults',item=>item.dataset.libraryDocument===OTHER_MANUAL);
         assert.ok(button);
-        element('#libraryResults').emit('click',{target:{closest:()=>button}});
+        element('#libraryResults').emit('click',{target:{closest:()=>button}});element('#libraryApply').emit('click');
       }
     }
     assert.deepEqual(writes(),[],'opening a different history or choosing a scope performs no search');
@@ -588,7 +587,7 @@ await check('visitor source anchor asks about an earlier physical page without o
   await click(node({id:'clearQuestionAnchor'}));
   assert.equal(element('#questionAnchor').hidden,true);
   assert.equal(element('#questionInput').value,draft);
-  assert.equal(element('#questionInput').placeholder,'接着上一个回答，写下你的问题…');
+  assert.equal(element('#questionInput').placeholder,'继续追问…');
   await click(firstSource());
   assert.equal(calls.length,before,'choosing or clearing a source does not call the service');
   await questions.runQuestion();await settle();
@@ -716,7 +715,6 @@ await check('visitor evidence-only submission opens the source without creating 
   const {questions}=await setup('Scope',true,'search');await settle();
   chatServer();const ordinary=fetchHandler;
   fetchHandler=(url,options)=>url==='/search'?reply(result('Matching passage',[citation('QUOTE_2',2)])):ordinary(url,options);
-  element('#answerMode').value='ask';
   await questions.runQuestion();
   assert.doesNotMatch(visibleQuestion(),/data-anchor-citation/);
   await click(citationButton());
@@ -758,7 +756,7 @@ await check('chat completion preserves the next question drafted while waiting',
 
 
 await check('fixed retry sends explicit strategy and displays actual request count without changing search',async()=>{
-  const {questions}=await setup();element('#answerMode').value='ask';element('#generationStrategy').value='fixed_retry';
+  const {questions}=await setup();element('#answerMode').value='fixed_retry';
   fetchHandler=async()=>reply({...result('Supported answer',[citation()]),outcome:'answered',
     generation:{retry:{performed:true,model_requests:2,stop_reason:'answered_after_retry'}}});
   await questions.runQuestion();assert.equal(calls[0].body.generation_strategy,'fixed_retry');
@@ -773,9 +771,9 @@ await check('refresh keeps an unavailable PDF selected and submit never widens i
   const {questions}=await setup();
   questions.updateScope([{...metadata(),queryable:false}]);
   await questions.runQuestion();assert.equal(calls.length,0);
-  assert.equal(element('#askScope').value,DOC);
+  assert.equal(questions.sourceContext().documentIds[0],DOC);
   assert.match(element('#toast').textContent,/不可|就绪|选择/);
-  element('#askScope').value='all';fetchHandler=async()=>reply(result('All explicitly selected'));
+  questions.selectSources(null);fetchHandler=async()=>reply(result('All explicitly selected'));
   await questions.runQuestion();assert.equal(calls.at(-1).body.document_ids,null);
 });
 await check('a selected PDF absent from the current page keeps its explicit ID',async()=>{
@@ -787,8 +785,8 @@ await check('confirmed missing scope stays blocked until an explicit replacement
   const {questions}=await setup();fetchHandler=async()=>reply({error:{code:'DOCUMENT_NOT_FOUND',message:'Missing'}},404);
   await questions.runQuestion();const before=calls.length;
   await questions.runQuestion();assert.equal(calls.length,before);
-  assert.equal(element('#askScope').value,DOC);
-  element('#askScope').value='all';fetchHandler=async()=>reply(result('All explicitly selected'));
+  assert.equal(questions.sourceContext().documentIds[0],DOC);
+  questions.selectSources(null);fetchHandler=async()=>reply(result('All explicitly selected'));
   await questions.runQuestion();assert.equal(calls.at(-1).body.document_ids,null);
 });
 await check('saved-history GET failure cannot turn a rendered successful ask into generation failure',async()=>{
@@ -850,7 +848,7 @@ await check('failed refresh of a second answer preserves both turns with separat
   fetchHandler=async url=>url.includes('/pages/')?reply({document:metadata(),text:'QUOTE_'+url.split('/').at(-1)}):reply(metadata());
   await click(renderedButton('#chatTranscript',b=>b.dataset.citationId==='turn-1:1'));
   assert.equal(calls.at(-1).url,`/documents/${DOC}/pages/1`);
-  await click(renderedButton('#chatTranscript',b=>b.dataset.citationId!=='turn-1:1'));
+  await click(renderedButton('#chatTranscript',b=>b.hasAttribute('data-citation-id') && b.dataset.citationId!=='turn-1:1'));
   assert.equal(calls.at(-1).url,`/documents/${DOC}/pages/2`);
 });
 await check('reopening the same saved chat replaces the local display without duplicating a successful turn',async()=>{
@@ -955,7 +953,8 @@ for (const scope of ['all',DOC]) {
   await check('failed history refresh handles unrelated deletion for '+(scope==='all'?'an unscoped':'a scoped')+' temporary turn',async()=>{
     const {questions,documents}=await setup('Scope',true);await settle();const records=chatServer(),ordinary=fetchHandler;
     fetchHandler=failHistory(ordinary);
-    element('#askScope').value=scope;element('#answerMode').value='ask';await questions.runQuestion();await settle();
+    if(scope==='all')questions.selectSources(null);
+    element('#answerMode').value='ask';await questions.runQuestion();await settle();
     assert.match(visibleQuestion(),/Question A/);assert.match(visibleQuestion(),/Answer 1/);
     const ask=calls.find(c=>c.url==='/ask'),id=ask.body.conversation_id;
     assert.deepEqual(ask.body.document_ids,scope==='all'?null:[DOC]);
@@ -967,7 +966,7 @@ for (const scope of ['all',DOC]) {
       assert.match(visibleQuestion(),/Question A/);assert.match(visibleQuestion(),/Answer 1/);
     }
     records.get(id).turns[0].sources=[{document_id:DOC,page_number:1}];
-    fetchHandler=ordinary;
+    fetchHandler=ordinary;await settle();
     await click(renderedButton('#historyPanel',button=>button.dataset.conversation===id));
     assert.match(visibleQuestion(),/Question A/);assert.match(visibleQuestion(),/Answer 1/);
     assert.equal(calls.filter(c=>c.url==='/ask').length,1);
@@ -1018,12 +1017,12 @@ await check('manual find reads only the selected PDF, adds physical pages, and i
 await check('choosing a found passage preserves a draft, requires an explicit send and never follows it into another manual', async()=>{
   const anchor={document_id:DOC,page_number:2,start_offset:4,match:'READY'};
   let {questions}=await setup('Manual',true,'search');await settle();
-  questions.selectVisitorSource(libraryBook(DOC));
+  questions.selectSources([libraryBook(DOC)]);
   assert.equal(questions.selectManualMatch(anchor),false);
   assert.equal(writes().length,0);
   ({questions}=await setup('Manual',true,'ask'));await settle();
   const records=chatServer();
-  questions.selectVisitorSource(libraryBook(DOC));
+  questions.selectSources([libraryBook(DOC)]);
   const draft='为什么 READY 灯闪烁？';element('#questionInput').value=draft;
   assert.ok(questions.selectManualMatch(anchor,'This READY lamp flashes blue.'));
   assert.equal(element('#questionAnchorPreview').textContent,'This READY lamp flashes blue.');
@@ -1037,7 +1036,7 @@ await check('choosing a found passage preserves a draft, requires an explicit se
   assert.equal(asked[0].body.question,draft);
   assert.match(element('#chatTranscript').innerHTML,/关于第 2 页的「READY」/);
   assert.equal(records.size,1);
-  assert.ok(questions.selectManualMatch(anchor));questions.selectVisitorSource(libraryBook(OTHER_MANUAL));
+  assert.ok(questions.selectManualMatch(anchor));questions.selectSources([libraryBook(OTHER_MANUAL)]);
   assert.equal(element('#questionAnchor').hidden,true);
   assert.equal(questions.selectManualMatch(anchor),false);
   assert.equal(calls.filter(call=>call.url==='/ask').length,1);
@@ -1048,7 +1047,7 @@ await check('a draft reopens its exact manual occurrence without sending and dro
   const text='READY red. Calibration: rEaDy blue.', offset=text.indexOf('rEaDy');
   const draft='Which color confirms calibration?';
   const anchor={document_id:DOC,page_number:2,start_offset:offset,match:'rEaDy'};
-  questions.selectVisitorSource(libraryBook(DOC));
+  questions.selectSources([libraryBook(DOC)]);
   element('#questionInput').value=draft;
   assert.ok(questions.selectManualMatch(anchor,text));
   const button=element('#openQuestionAnchor');button.id='openQuestionAnchor';
@@ -1063,7 +1062,7 @@ await check('a draft reopens its exact manual occurrence without sending and dro
   element('#articleDialog').close();
   assert.equal(element('#questionInput').value,draft);
   assert.equal(element('#questionAnchorPreview').textContent,text);
-  questions.selectVisitorSource(libraryBook(OTHER_MANUAL));
+  questions.selectSources([libraryBook(OTHER_MANUAL)]);
   assert.equal(button.hidden,true);
   await click(button);
   assert.deepEqual(calls.slice(start).map(call=>call.url),['/documents/'+DOC+'/pages/2']);
@@ -1075,6 +1074,108 @@ await check('page lookup uses verified Unicode code point offsets even when a wo
   assert.deepEqual(locatePageMatch(page,2,'READY'),{status:'position',start:3,end:8});
   assert.equal(locatePageMatch(page,3,'READY').status,'missing');
   assert.equal(locateQuote(page,'READY').status,'multiple');
+});
+
+
+await check('source selection is explicit, ordered, versioned and retained across reload without auto-sending',async()=>{
+  const ids=[DOC,OTHER_MANUAL];
+  for(const order of [ids,ids.slice().reverse()]){
+    const {questions}=await setup('Scope',true,'search');await settle();
+    const books=order.map(id=>({...libraryBook(id),title:'同一标题',document_version:id===DOC?'2024.08':'2026.09'}));
+    assert.ok(questions.selectSources(books));
+    assert.deepEqual(questions.sourceContext().documentIds,order);
+    assert.equal(questions.selectSources([]),false,'an empty explicit selection must never expand to the library');
+    assert.equal(questions.selectSources([books[0],books[0]]),false);
+    assert.equal(writes().length,0);
+    const restored=await setup('Scope',true,'search',{reload:true});await settle();
+    assert.equal(writes().length,0);
+    fetchHandler=async()=>reply(result('Scoped evidence'));
+    await restored.questions.runQuestion();
+    assert.deepEqual(writes().map(r=>r.body.document_ids),[order]);
+    restored.documents.invalidateDocument(order[1]);
+    await restored.questions.runQuestion();
+    assert.equal(writes().length,1);
+    assert.deepEqual(restored.questions.sourceContext().documentIds,order);
+  }
+});
+
+await check('switching from a chat to Agent keeps both books, keeps a draft and opens a different conversation before sending',async()=>{
+  const {questions}=await setup('Scope',true,'ask');await settle();chatServer();
+  const ids=[OTHER_MANUAL,DOC];
+  questions.selectSources(ids.map(libraryBook));
+  await questions.runQuestion();await settle();
+  const original=calls.find(r=>r.url==='/ask').body;
+  element('#questionInput').value='Second independent problem';
+  element('#answerMode').value='agent';element('#answerMode').emit('change');
+  assert.equal(calls.filter(r=>r.url==='/ask').length,1);
+  assert.doesNotMatch(visibleQuestion(),/Answer 1/);
+  assert.deepEqual(questions.sourceContext().documentIds,ids);
+  await questions.runQuestion();await settle();
+  const next=calls.filter(r=>r.url==='/ask').at(-1).body;
+  assert.equal(next.generation_strategy,'agent');
+  assert.equal(next.question,'Second independent problem');
+  assert.deepEqual(next.document_ids,ids);
+  assert.notEqual(next.conversation_id,original.conversation_id);
+});
+
+await check('Enter submits once while IME confirmation and Shift-Enter leave the draft alone',async()=>{
+  await setup('Scope',true,'search');await settle();
+  fetchHandler=async()=>reply(result('Local result'));
+  const type=async options=>{element('#questionInput').emit('keydown',{key:'Enter',preventDefault(){},...options});await settle();};
+  await type({isComposing:true});await type({keyCode:229});await type({shiftKey:true});await type({repeat:true});
+  assert.equal(writes().length,0);
+  await type({});
+  assert.deepEqual(writes().map(call=>[call.url,call.body.question]),[['/search','Question A']]);
+});
+
+await check('an explicit tab conversation and its manual win over another tab opening a different chat',async()=>{
+  const {remembered,other,ordinary}=savedVisitorTab();
+  const first=await setup('Scope',true,'ask',{reload:true,initialFetch:ordinary});await settle();
+  assert.equal(first.questions.state().activeId,remembered.id);
+  localStorage.setItem('ragActiveConversation',other.id);
+  const reopened=await setup('Scope',true,'ask',{reload:true,initialFetch:ordinary});await settle();
+  assert.equal(reopened.questions.state().activeId,remembered.id);
+  assert.deepEqual(reopened.questions.sourceContext().documentIds,[OTHER_MANUAL]);
+  assert.deepEqual(writes(),[]);
+});
+
+await check('a query string missing from all excerpts can be checked in the selected book without a second automatic query',async()=>{
+  const {questions}=await setup();
+  fetchHandler=async()=>reply(result('Related passages',[citation('ABC/723 only')]));
+  element('#questionInput').value='MN/723';
+  await questions.runQuestion();
+  assert.match(panel(),/没有连续出现/);
+  assert.match(panel(),/data-find-term="MN\/723"/);
+  assert.equal(writes().length,1);
+  for (const query of ['abc/723','怎样看到检修记录？','Where is a control?']) {
+    element('#questionInput').value=query;await questions.runQuestion();
+    assert.doesNotMatch(panel(),/没有连续出现|data-find-term/);
+  }
+  for (const outcome of ['insufficient_evidence','needs_clarification']) {
+    fetchHandler=async()=>reply({...result('No evidence'),outcome});
+    for (const term of ['I#','T++','k*','Unit:020','MR/824']) {
+      element('#questionInput').value=term;await questions.runQuestion();
+      const button=renderedButton('#answerPanel',node=>node.hasAttribute('data-find-in-manual'));
+      assert.equal(button.dataset.findTerm,term);
+      assert.doesNotMatch(panel(),/没有连续出现/);
+    }
+  }
+  fetchHandler=async()=>reply(result('Related passages',[citation('ABC/723 only')]));
+  questions.selectSources(null);
+  element('#questionInput').value='MN/723';await questions.runQuestion();
+  assert.match(panel(),/没有连续出现/);assert.doesNotMatch(panel(),/data-find-term/);
+});
+
+await check('changing modes keeps the chat draft separate from a PDF comparison draft',async()=>{
+  const {questions}=await setup('Draft',true,'ask');await settle();
+  element('#questionInput').value='Regular follow-up';
+  comparisonMode(questions,true);
+  element('#questionInput').value='Difference between editions';
+  comparisonMode(questions,false);assert.equal(element('#questionInput').value,'Regular follow-up');
+  comparisonMode(questions,true);assert.equal(element('#questionInput').value,'Difference between editions');
+  questions.newQuestion({keepScope:true});assert.equal(element('#questionInput').value,'');
+  comparisonMode(questions,true);assert.equal(element('#questionInput').value,'');
+  assert.deepEqual(writes(),[]);
 });
 
 console.log(JSON.stringify({tests:results.length,passed:results.filter(item=>item.passed).length,failed:results.filter(item=>!item.passed).length,

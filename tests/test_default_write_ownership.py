@@ -22,7 +22,7 @@ import httpx
 from starlette.requests import Request
 
 from rag_app.api import create_app
-from rag_app.documents import records
+from rag_app.documents import parsing
 from rag_app.lifecycle import DocumentBusy
 from rag_app.retrieval import embedding, index as retrieval_index
 from rag_app.worker_lease import WorkerLockLease
@@ -342,7 +342,7 @@ class DefaultWriteOwnershipTests(unittest.TestCase):
                 await wait_until(lambda: not self.locked())
                 actual_ingest.stop()
 
-        with patch.object(records, 'parse_pdf', side_effect=self.blocked(records.parse_pdf, entered, release)):
+        with patch.object(parsing, 'parse_pdf', side_effect=self.blocked(parsing.parse_pdf, entered, release)):
             asyncio.run(scenario())
 
     def test_cancelled_startup_initializer_retains_lock_until_its_transaction_finishes(self):

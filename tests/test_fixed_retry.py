@@ -44,7 +44,8 @@ class RetryHTTPTests(unittest.TestCase):
             if isinstance(item, BaseException):
                 raise item
             return httpx.Response(200, json={**model_reply(item, 'openai'), 'usage': {'prompt_tokens': 100, 'completion_tokens': 20}})
-        self.app = create_app(self.temp.name, generation_enabled=True, model_transport=httpx.MockTransport(respond))
+        self.app = create_app(self.temp.name, generation_enabled=True, detailed_traces=True,
+                              model_transport=httpx.MockTransport(respond))
         self.client = TestClient(self.app)
         self.client.__enter__()
         self.addCleanup(self.client.__exit__, None, None, None)

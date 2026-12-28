@@ -32,7 +32,7 @@ class AnsweringLifecycleTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_followup_prioritizes_current_lexical_terms_and_preserves_dense_input(self):
-        from langchain_core.messages import HumanMessage
+        from langchain_core.messages import AIMessage, HumanMessage
         for strategy,mode,priority in [('fixed','lexical','new topic'),('fixed_retry','hybrid','new topic'),
             ('fixed','dense',None),('fixed_retry','dense',None),('agent','lexical','new topic'),
             ('agent','hybrid','new topic'),('agent','dense',None),('tools','lexical',None)]:
@@ -41,11 +41,13 @@ class AnsweringLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 captured.append((question,kwargs.get('priority_question')))
                 return {'outcome':'insufficient_evidence','answer':'No evidence','citations':[],'follow_up_questions':[]}
             with patch('rag_app.answering.search_documents',side_effect=read):
-                await answer_question('new topic',None,mode=mode,store=self.store,encoder=None,
-                    trace=self.trace,sessions=self.sessions,session_id=None,expected_revision=None,
-                    model_client=self.model,generation_enabled=True,generation_strategy=strategy,
-                    conversation_messages=[HumanMessage(content='old topic')])
-            self.assertEqual(captured,[('old topic\nnew topic',priority)])
+                for question in ('new topic', 'what about its cost?'):
+                    await answer_question(question,None,mode=mode,store=self.store,encoder=None,
+                        trace=self.trace,sessions=self.sessions,session_id=None,expected_revision=None,
+                        model_client=self.model,generation_enabled=True,generation_strategy=strategy,
+                        conversation_messages=[HumanMessage(content='old topic'), AIMessage(content='old reply')])
+            independent = ('new topic', None) if strategy in ('fixed', 'agent') else ('old topic\nnew topic',priority)
+            self.assertEqual(captured, [independent, ('old topic\nwhat about its cost?', 'what about its cost?' if priority else None)])
         self.model.call.assert_not_called()
 
     async def test_external_cancel_keeps_worker_fence_and_discards_late_trace(self):

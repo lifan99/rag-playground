@@ -100,7 +100,7 @@ async def generate_with_retry(question, citations, snapshot, *, retrieve, trace,
         await active()
         messages, sent, budget = prepared
         attempt = {'attempted': False, 'execution_kind': 'not_called', **budget}
-        attempt['prompt_version'] = 'technical-support-retry/1' if first else budget['prompt_version']
+        attempt['prompt_version'] = 'technical-support-retry/4' if first else budget['prompt_version']
         rounds.append(attempt)
         for source in budget['sent_evidence']:
             if source not in sources:
@@ -109,7 +109,7 @@ async def generate_with_retry(question, citations, snapshot, *, retrieve, trace,
         try:
             response = await cancellable_call(model_client.call(messages, 'json', config, until, attempt=attempt), cancel_event, is_disconnected)
             attempt.update(response.metadata)
-            payload, answer = parse_grounded_answer(response.content, sent)
+            payload, answer = parse_grounded_answer(response.content, sent, allow_short=True)
             return payload, answer, sent
         finally:
             state['model_requests'] = sum(bool(r.get('attempted')) for r in rounds)
