@@ -69,11 +69,12 @@ button:focus-visible, a:focus-visible, [tabindex]:focus-visible {
   padding: max(24px, env(safe-area-inset-top)) var(--gutter) 20px;
   justify-content: space-between;
 }
-.brand { gap: 10px; font-size: 21px; font-weight: 650; letter-spacing: .04em; }
+.brand { gap: 10px; font-size: 21px; font-weight: 650; letter-spacing: -.02em; white-space: nowrap; }
 .brand svg { width: 33px; height: 33px; }
 .topbar nav { gap: 12px; }
 .topbar button {
   height: 40px;
+  white-space: nowrap;
   padding: 0 15px;
   font-size: 14px;
   border-radius: 30px;
@@ -367,10 +368,15 @@ dialog::backdrop { background: #142f2a40; }
   .citation { min-width: 26px; line-height: 26px; }
   #history, #source-panel { --pad: 22px; }
 }
+@media (max-width: 445px) {
+  .brand { font-size: clamp(15px, 4.5vw, 18px); }
+  .topbar .icon { display: none; }
+  #history-toggle { padding: 0 4px; }
+}
 @media (max-width: 355px) {
   :root { --gutter: 12px; }
-  #history-toggle { padding: 0 5px; }
-  .brand { font-size: 16px; }
+  .topbar button { padding: 0 6px; }
+  #history-toggle { padding: 0; }
   .suggestions button { font-size: 14px; }
 }
 @media (max-height: 540px) {

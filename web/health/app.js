@@ -10,7 +10,8 @@ const mobileSource = window.matchMedia("(max-width: 999px)");
 const historyPanel = byId("history");
 const historyList = byId("history-list");
 const confirmation = byId("confirmation");
-const sessionKey = "zhiwei.health.current";
+const sessionKey = "rag-demo.health.current";
+const legacySessionKey = "zhiwei.health.current";
 const initialPlaceholder = question.placeholder;
 let conversationId = null;
 let request = null;
@@ -75,6 +76,7 @@ function selectConversation(id) {
   try {
     if (id) sessionStorage.setItem(sessionKey, id);
     else sessionStorage.removeItem(sessionKey);
+    sessionStorage.removeItem(legacySessionKey);
   } catch { /* Storage may be disabled. History is still available. */ }
 }
 
@@ -235,7 +237,7 @@ const outcomeLabels = {
 
 function renderResult(response, result) {
   const header = element("h3", "assistant");
-  header.append(icon("mark"), "知微");
+  header.append(icon("mark"), "Health");
   const label = outcomeLabels[result.outcome];
   if (label) header.append(element("span", "outcome", label));
   response.classList.toggle("urgent", result.outcome === "urgent");
@@ -496,7 +498,9 @@ async function initialize() {
   try {
     const { conversations } = await api("/conversations");
     let savedId;
-    try { savedId = sessionStorage.getItem(sessionKey); } catch { /* optional */ }
+    try {
+      savedId = sessionStorage.getItem(sessionKey) ?? sessionStorage.getItem(legacySessionKey);
+    } catch { /* optional */ }
     if (conversations.some(chat => chat.id === savedId && chat.turn_count)) {
       await openChat(savedId, true);
     }

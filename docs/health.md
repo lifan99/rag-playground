@@ -1,4 +1,4 @@
-# 知微健康使用与维护
+# rag-demo · Health 使用与维护
 
 在已安装 [requirements-mvp.txt](../requirements-mvp.txt) 的 Linux 或 WSL 虚拟环境中启动。默认监听本机 8766 端口。
 
