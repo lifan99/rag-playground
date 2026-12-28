@@ -15,7 +15,7 @@ from rag_app.medical.catalog import prepare
 
 
 def main():
-    parser = argparse.ArgumentParser(description="rag-demo · Health 本地医疗知识助手")
+    parser = argparse.ArgumentParser(description="HealthRAG 本地医疗知识助手")
     parser.add_argument("--data-dir", type=Path, default=Path(__file__).resolve().parent / "health-data")
     parser.add_argument("--port", type=int, default=8766)
     parser.add_argument("--model-proxy", help="仅支持本机 HTTP 代理，默认直连")

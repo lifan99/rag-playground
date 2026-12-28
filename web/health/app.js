@@ -237,7 +237,7 @@ const outcomeLabels = {
 
 function renderResult(response, result) {
   const header = element("h3", "assistant");
-  header.append(icon("mark"), "Health");
+  header.append(icon("mark"), "HealthRAG");
   const label = outcomeLabels[result.outcome];
   if (label) header.append(element("span", "outcome", label));
   response.classList.toggle("urgent", result.outcome === "urgent");
