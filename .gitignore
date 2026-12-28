@@ -240,3 +240,9 @@
 !/tests/test_medical.py
 !/docs/health.md
 !/docs/health-bge-manifest.json
+
+# Public README illustrations only.
+!/preview/
+!/preview/chat.png
+!/preview/sources.png
+!/preview/mobile.png
