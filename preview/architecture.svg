@@ -1,0 +1,107 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="490" viewBox="0 0 960 490" role="img" aria-labelledby="title desc" lang="zh-CN">
+  <title id="title">HealthRAG 系统架构</title>
+  <desc id="desc">浏览器通过本机 FastAPI 服务提问或读取历史。服务将问题和近期对话交给医疗 Agent。Agent 检索本机资料，调用选定的模型，并核验原句、引用和回答边界。结果经服务返回浏览器。</desc>
+  <defs>
+    <style>
+      text { font-family: "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #183d39; text-anchor: middle }
+      .heading { font-size: 25px; font-weight: 700; text-anchor: start }
+      .name { font-size: 22px; font-weight: 680 }
+      .detail { font-size: 17px; fill: #425f5b }
+      .label { font-size: 16px; font-weight: 550; fill: #316b62 }
+      .node { fill: #fff; stroke: #bbd5ce; stroke-width: 1.5 }
+      .link { stroke: #398276; stroke-width: 2.2; fill: none; marker-end: url(#arrow) }
+      .icon { fill: none; stroke: #117769; stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round }
+      .on-dark { fill: #fff }
+    </style>
+    <marker id="arrow" markerWidth="10" markerHeight="12" refX="9" refY="6" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0 0 10 6 0 12Z" fill="#398276"/>
+    </marker>
+  </defs>
+  <rect x="1" y="1" width="958" height="488" rx="20" fill="#f6faf8" stroke="#d4e5e0" stroke-width="2"/>
+  <g transform="translate(28 20) scale(.83)">
+    <path d="M18.6 18.6C7.5 19.4 1 13.2 2 2c11.1-1 17.4 5.4 16.6 16.6Z" fill="#58b8a2"/>
+    <path d="M21.4 18.6C20.6 7.5 26.8 1 38 2c1 11.1-5.4 17.4-16.6 16.6Z" fill="#138674"/>
+    <path d="M18.6 21.4C19.4 32.5 13.2 39 2 38c-1-11.1 5.4-17.4 16.6-16.6Z" fill="#0d7365"/>
+    <path d="M21.4 21.4C32.5 20.6 39 26.8 38 38c-11.1 1-17.4-5.4-16.6-16.6Z" fill="#7bc8ac"/>
+  </g>
+  <text class="heading" x="73" y="46">Health<tspan fill="#117769">RAG</tspan> 系统架构</text>
+  <path d="M345 37H932" stroke="#c9dfd9" stroke-width="1.5"/>
+
+  <!-- Browser, local HTTP service and conversation store. -->
+  <rect class="node" x="28" y="78" width="216" height="118" rx="14"/>
+  <g class="icon" transform="translate(72 110)">
+    <rect width="26" height="22" rx="4"/>
+    <path d="M0 7H26M5 3.5h.1m4 0h.1M6 13h13m-13 4h8"/>
+  </g>
+  <text class="name" x="155" y="129">对话界面</text>
+  <text class="detail" x="136" y="166">提问、追问、查看引用</text>
+
+  <rect class="node" x="350" y="78" width="260" height="118" rx="14"/>
+  <g class="icon" transform="translate(399 109)">
+    <rect width="26" height="10" rx="3"/><rect y="14" width="26" height="10" rx="3"/>
+    <path d="M5 5h1m-1 14h1M12 5h8m-8 14h8"/>
+  </g>
+  <text class="name" x="499" y="129">FastAPI 服务</text>
+  <text class="detail" x="480" y="166">/ask  ·  /conversations</text>
+
+  <rect class="node" x="716" y="78" width="216" height="118" rx="14"/>
+  <g class="icon" transform="translate(760 108)">
+    <ellipse cx="13" cy="5" rx="12" ry="4.5"/>
+    <path d="M1 5v17c0 6 24 6 24 0V5M1 13.5c0 6 24 6 24 0"/>
+  </g>
+  <text class="name" x="843" y="129">会话存储</text>
+  <text class="detail" x="824" y="166">本机 SQLite 数据库</text>
+
+  <!-- Requests and responses use separate arrows. -->
+  <path class="link" d="M245 122H347"/>
+  <text class="label" x="297" y="113">本轮问题</text>
+  <path class="link" d="M349 176H247"/>
+  <text class="label" x="297" y="167">回答与引用</text>
+  <path class="link" d="M611 122H713"/>
+  <text class="label" x="663" y="113">保存对话</text>
+  <path class="link" d="M715 176H613"/>
+  <text class="label" x="663" y="167">读取历史</text>
+  <path class="link" d="M420 197V286"/>
+  <text class="label" x="354" y="248">问题与上下文</text>
+  <path class="link" d="M540 288V199"/>
+  <text class="label" x="592" y="248">核验结果</text>
+
+  <!-- The agent coordinates retrieval and the configured model. -->
+  <rect x="28" y="289" width="216" height="173" rx="14" fill="#e4f4ee" stroke="#8fcab7" stroke-width="1.5"/>
+  <g class="icon" transform="translate(60 316)">
+    <path d="M1 2Q8 0 14 4Q20 0 27 2V23Q20 21 14 25Q8 21 1 23ZM14 4V25"/>
+  </g>
+  <text class="name" x="155" y="337">本地科普库</text>
+  <path d="M48 359H224" stroke="#aed6c8"/>
+  <text class="detail" x="136" y="394">SQLite FTS5 全文检索</text>
+  <text class="detail" x="136" y="428">BGE 语义检索（可选）</text>
+
+  <rect x="350" y="289" width="260" height="173" rx="14" fill="#106b60"/>
+  <g class="icon" transform="translate(401 316)" style="stroke:#b4efda">
+    <rect x="8" width="12" height="8" rx="2"/><rect y="18" width="10" height="8" rx="2"/>
+    <rect x="18" y="18" width="10" height="8" rx="2"/><path d="M14 8v5M5 18v-5h18v5"/>
+  </g>
+  <text class="name on-dark" x="500" y="337">医疗 Agent</text>
+  <path d="M371 359H589" stroke="#50988a"/>
+  <text class="detail on-dark" x="480" y="394">组织检索、补查与复核</text>
+  <text class="detail on-dark" x="480" y="428">核对原句、出处和回答范围</text>
+
+  <rect x="716" y="289" width="216" height="173" rx="14" fill="#eaf2fc" stroke="#abc7e5" stroke-width="1.5"/>
+  <g class="icon" transform="translate(759 316)" style="stroke:#366ca6">
+    <rect x="4" y="3" width="20" height="20" rx="4"/><rect x="10" y="9" width="8" height="8" rx="1"/>
+    <path d="M10 0v3m8-3v3M10 23v3m8-3v3M1 9h3m-3 8h3m20-8h3m-3 8h3"/>
+  </g>
+  <text class="name" x="843" y="337">问答模型</text>
+  <path d="M737 359H911" stroke="#bdd3ea"/>
+  <text class="detail" x="824" y="394">云端 DeepSeek</text>
+  <text class="detail" x="824" y="428">或本机 Qwen3.5:4B</text>
+
+  <path class="link" d="M349 349H247"/>
+  <text class="label" x="297" y="340">检索或补读</text>
+  <path class="link" d="M245 418H347"/>
+  <text class="label" x="297" y="409">候选摘编</text>
+  <path class="link" d="M611 349H713"/>
+  <text class="label" x="663" y="340">问题与资料</text>
+  <path class="link" d="M715 418H613"/>
+  <text class="label" x="663" y="409">选句或补查</text>
+</svg>

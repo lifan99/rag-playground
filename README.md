@@ -20,31 +20,15 @@ HealthRAG（原名 `rag-demo`）是一款在本机运行的中文医疗知识助
 
 ## Agent 架构与执行流程
 
-```mermaid
-flowchart TD
-    ask[用户提问或追问] --> urgent{明确的紧急求助？}
-    urgent -->|是| help[本机直接给出急救求助提示]
-    urgent -->|否| context[结合近期对话理解本轮问题]
-    context --> search[检索本地科普摘编]
-    search --> read[模型阅读候选原句]
-    read -->|有具体缺口且预算允许| more[按目录补查一次]
-    more --> read
-    read -->|选出候选句| check[核对适用条件、用药边界和引用位置]
-    read -->|需要澄清或没有依据| explain[追问关键信息或说明限制]
-    check -->|有可用依据| reply[展示回答和句末编号]
-    check -->|没有可用依据| explain
-    reply --> source[查看高亮摘编和发布原文]
+![HealthRAG 系统架构。浏览器通过本机 FastAPI 服务访问对话历史，医疗 Agent 检索本地科普库，调用问答模型并核验引用。](preview/architecture.png)
 
-    style search fill:#e0f2ee,stroke:#58a594,color:#143d35
-    style read fill:#e0f2ee,stroke:#58a594,color:#143d35
-    style check fill:#fff2dc,stroke:#d59c4f,color:#634316
-```
+检索默认使用 SQLite FTS5。启用本机 BGE 后，系统会补充语义相关的段落，同时保留检查项目缩写等关键词的精确匹配。问答模型在启动时选定，可使用云端 DeepSeek 或通过 Ollama 运行的本机 Qwen。
 
-默认使用 SQLite FTS5 检索关键词。配置本机 BGE 后，系统还会按语义查找相关段落，同时保留检查缩写等精确命中。每轮最多请求问答模型 3 次，总时限 60 秒。
+![单轮问答流程。明确的紧急求助由本机直接提示。常规问题先检索再选句，必要时补查一次。服务端核验后，给出完整或部分回答，或请求澄清、说明限制。](preview/workflow.png)
 
-模型从本轮读到的资料中选择原句，服务端核对编号、版本和文字位置。页面展示的是本地摘编中的完整句子。摘编依据公开资料编写，发布机构的完整表述可通过外链核对。
+模型从本轮资料中选择完整原句，服务端核对编号、版本和文字位置。点击句末编号可以查看高亮的本地摘编，再通过链接核对发布机构的原文。每轮最多调用问答模型 3 次，总时限 60 秒。
 
-[执行流程与源码](rag_app/medical/agent.py) · [资料与引用机制](docs/health.md#数据与处理过程) · [Agent 评测](#agent-评测)
+[架构图 SVG](preview/architecture.svg) · [流程图 SVG](preview/workflow.svg) · [执行流程与源码](rag_app/medical/agent.py) · [资料与引用机制](docs/health.md#数据与处理过程) · [Agent 评测](#agent-评测)
 
 ## 环境要求
 
