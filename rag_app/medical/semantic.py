@@ -20,6 +20,17 @@ def blocks(text, limit=168):
         yield pending
 
 
+def query_texts(question, focus, previous=""):
+    """Give the current message a full vote even when the user refers back."""
+    inputs = [s for s in blocks(question, 320) if s.strip()]
+    if focus and focus != question:
+        inputs.append(focus)
+    if previous:
+        # Keep both sides of the turn boundary in a single bounded query.
+        inputs.append(previous[-160:] + " " + question[:159])
+    return inputs
+
+
 class PassageSearch:
     """Keep only temporary vectors for approved text. No query cache or extra database."""
 
@@ -37,14 +48,10 @@ class PassageSearch:
                 offset += len(part.text) + 1
         self.matrix, _ = self.encoder.encode(inputs, "document")
 
-    def rank(self, question, focus):
+    def rank(self, question, focus, *, previous=""):
         if not self.keys:
             return []
-        # Keep the literal question and the resolved follow-up. Process long
-        # questions in full, even when they exceed the encoder's token budget.
-        inputs = [s for s in blocks(question, 320) if s.strip()]
-        if focus and focus != question:
-            inputs.append(focus)
+        inputs = query_texts(question, focus, previous)
         with self.lock:
             queries, _ = self.encoder.encode(inputs, "query")
         scores = (self.matrix @ queries.T).mean(axis=1)

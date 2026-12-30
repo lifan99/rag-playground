@@ -37,6 +37,24 @@ class ModelCallBoundaryTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(attempt['attempted'])
                 self.assertEqual(attempt['execution_kind'], 'mock_or_custom_transport')
 
+    async def test_ollama_schema_is_local_only_and_counts_towards_the_request_budget(self):
+        remote = ModelConfig('synthetic', 'openai', 'example', 'https://model.invalid', None)
+        local = ModelConfig('synthetic', 'ollama', 'example', 'http://127.0.0.1:11434', None)
+        schema = {'type': 'string', 'description': '词' * local.context_window}
+        messages = [{'role': 'user', 'content': 'test'}]
+
+        def unexpected(request):
+            self.fail('No network requests expected')
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(unexpected)) as client:
+            for config, mode, error in [(remote, 'json', ValueError), (local, 'text', ValueError),
+                                        (local, 'json', ServiceError)]:
+                with self.subTest(protocol=config.protocol, mode=mode), self.assertRaises(error) as failure:
+                    await ModelClient(client).call(messages, mode, config, time.monotonic() + 2,
+                                                   ollama_schema=schema)
+                if error is ServiceError:
+                    self.assertEqual(failure.exception.code, 'CONTEXT_BUDGET_EXCEEDED')
+
     async def test_malformed_protocol_responses_keep_the_public_error_contract(self):
         for protocol in ('openai', 'ollama'):
             for body in (b'not-json', b'null', b'{}', b'{"choices": []}'):

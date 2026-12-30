@@ -263,7 +263,7 @@ class ModelClient:
         self.ollama_temperature = ollama_temperature
 
     async def call(self, messages, output_mode, config: ModelConfig, deadline, *, attempt=None,
-                   tools=None, tool_choice='auto'):
+                   tools=None, tool_choice='auto', ollama_schema: dict | None = None):
         """发送一次调用并返回文本/元数据；deadline 是 monotonic 时钟的绝对时刻。
 
         attempt 是调用方的可选记录：标记发送尝试，收到响应后保留安全用量，不代表成功。
@@ -272,6 +272,8 @@ class ModelClient:
         # 1. 检查整个请求。探针和官方评测不经过产品证据筛选，仍需要窗口检查。
         if output_mode not in ('json', 'text'):
             raise ValueError('Unsupported output mode')
+        if ollama_schema is not None and (config.protocol != 'ollama' or output_mode != 'json'):
+            raise ValueError('A local JSON schema requires Ollama JSON output')
         if tools is not None and (config.protocol != 'openai' or tool_choice not in ('auto', 'required', 'none')):
             raise ValueError('Unsupported tool protocol or choice')
         remaining_seconds = deadline - time.monotonic()
@@ -280,6 +282,8 @@ class ModelClient:
         margin = max(256, config.context_window // 20)
         input_estimate = (estimated_tokens(messages) if tools is None
                           else estimated_tool_input(messages, tools, tool_choice))
+        if ollama_schema is not None:
+            input_estimate += len(json.dumps(ollama_schema, ensure_ascii=False).encode('utf-8'))
         if input_estimate + config.max_output_tokens + margin > config.context_window:
             raise ServiceError(413, 'CONTEXT_BUDGET_EXCEEDED', '消息与输出预留超过已配置模型窗口。')
 
@@ -310,7 +314,7 @@ class ModelClient:
             if self.ollama_temperature is not None:
                 payload['options']['temperature'] = self.ollama_temperature
             if output_mode == 'json':
-                payload['format'] = 'json'
+                payload['format'] = ollama_schema if ollama_schema is not None else 'json'
 
         # 3. 网络等待只转换网络错误；本地代码异常交给调用方定位。
         if tools is not None:

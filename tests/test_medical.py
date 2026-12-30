@@ -16,7 +16,9 @@ from pydantic import ValidationError
 from rag_app.conversations import context_messages
 from rag_app.errors import ServiceError
 from rag_app.medical import policy, reader, semantic
-from rag_app.medical.agent import _initial_pages, _merge_pages, _page_tags, _selected_headings, answer
+from rag_app.medical.agent import (
+    _continued_readings, _initial_pages, _merge_pages, _page_tags, _selected_headings, answer,
+)
 from rag_app.medical.app import create_app, deepseek, local_model
 from rag_app.medical.catalog import MANIFEST, Reading, prepare
 from rag_app.retrieval.search import search
@@ -181,6 +183,123 @@ class MedicalTests(unittest.TestCase):
                 self.assertEqual(result["answer"], DATA[1]["text"] + " [1]")
                 self.assertNotIn("embedding_model_dir", str(self.packet(0)))
 
+    def test_followup_encodes_the_current_question_separately_from_the_pair(self):
+        question = "换成另一项呢？"
+        previous = "旧" * 420 + "之前问的是活动记录"
+        texts = semantic.query_texts(question, "新项目", previous)
+        self.assertEqual(texts[:2], [question, "新项目"])
+        self.assertTrue(texts[2].endswith("之前问的是活动记录 " + question))
+        self.assertLessEqual(len(texts[2]), 320)
+        self.assertEqual(semantic.query_texts(question, question), [question])
+        long_text = question * 200
+        items = semantic.query_texts(long_text, "", previous)
+        self.assertEqual("".join(items[:-1]), long_text)
+        self.assertLessEqual(max(map(len, items)), 320)
+
+    def test_history_can_only_focus_a_new_high_ranking_reading(self):
+        recent = [("record", 2), ("other", 1)]
+        leading = [(("new", 1), j) for j in range(5)]
+        later = (("record", 3), 13)
+        self.assertEqual(_continued_readings(recent, [later, *leading]), {"record"})
+        self.assertFalse(_continued_readings(recent, [*leading, later]))
+        self.assertFalse(_continued_readings([], [later]))
+
+    def test_followup_needs_resolver_and_fresh_search_to_focus_the_same_reading(self):
+        self.write([{**DATA[0], "text": "血压记录需要写清时间。记录可以带去复诊。"}, DATA[1]])
+        with patch("rag_app.medical.catalog.PassageSearch") as search, self.local_service(
+                embedding_model_dir=self.root) as client:
+            home, food = client.app.state.catalog.pages
+            rank = search.return_value.rank
+            earlier, current = "血压记录需要写什么？", "这份记录要带去复诊吗？"
+            for relation in ("same", "related", "new", None):
+                with self.subTest(relation=relation):
+                    chat = self.chat(client)
+                    self.answers = [select("s1"), {"relation": relation, "labels": ["知识"], "focus": "复诊带记录", "terms": []},
+                                    select("记录可以带去复诊。")]
+                    rank.return_value = [(home, 0), (food, 0)]
+                    self.ask(client, earlier, chat).raise_for_status()
+                    rank.return_value = [(food, 0), (home, 0)]
+                    body = self.ask(client, current, chat).raise_for_status().json()
+                    packet = self.packet(-1)
+                    self.assertEqual(rank.call_args.kwargs.get("previous"), earlier if relation == "same" else None)
+                    self.assertEqual(len(packet["untrusted_evidence"]), 1 if relation == "same" else 2)
+                    self.assertEqual(body["answer"], "记录可以带去复诊。 [1]")
+                    self.assertEqual(body["citations"][0]["source_url"], DATA[0]["source_url"])
+
+    def test_followup_with_an_added_condition_keeps_other_relevant_sources(self):
+        self.write([{**DATA[0], "text": "活动记录要写清时间。"},
+                    {**DATA[1], "text": "饮食记录可列出食物种类。"}])
+        with patch("rag_app.medical.catalog.PassageSearch") as search, self.local_service(
+                embedding_model_dir=self.root) as client:
+            first, second = client.app.state.catalog.pages
+            rank = search.return_value.rank
+            rank.return_value = [(first, 0), (second, 0)]
+            earlier = "活动记录怎么写？"
+            question = "如果饮食也要记，还要写什么？"
+            self.answers = [select("s1"), {"relation": "same", "labels": ["背景", "知识"],
+                            "focus": "饮食怎么记录", "terms": ["膳食记录"]},
+                            select("饮食记录可列出食物种类。")]
+            chat = self.chat(client)
+            self.ask(client, earlier, chat).raise_for_status()
+            result = self.ask(client, question, chat).raise_for_status().json()
+            rank.assert_called_with(question, "饮食怎么记录 膳食记录", previous=earlier)
+            self.assertEqual(len(self.packet(-1)["untrusted_evidence"]), 2)
+            self.assertNotIn("膳食记录", str(self.packet(-1)))
+            self.assertEqual(result["answer"], "饮食记录可列出食物种类。 [1]")
+            self.assertEqual(result["citations"][0]["source_url"], DATA[1]["source_url"])
+
+    def test_displaced_excerpt_and_later_page_lookup_keep_the_same_ids(self):
+        primary = [{**DATA[0], "text": f"第{i}次测量记录。"} for i in range(5)]
+        extra = {**DATA[0], "section": "就诊时间", "related": [DATA[1]]}
+        self.write([*primary, extra])
+        with patch("rag_app.medical.catalog.PassageSearch") as search, self.local_service(
+                embedding_model_dir=self.root) as client:
+            *first, last = client.app.state.catalog.pages
+            offset = len(extra["text"]) + 1
+            search.return_value.rank.return_value = [(p, 0) for p in first] + [(last, offset)]
+            self.answers = [{"outcome": "insufficient_evidence", "need": "复诊时间"}, select("s7")]
+            with patch("rag_app.medical.agent._initial_pages", return_value=first):
+                result = self.ask(client, "复诊时间要记吗？").raise_for_status().json()
+        before = self.packet(0)["untrusted_evidence"]
+        after = self.packet(1)["untrusted_evidence"]
+        self.assertEqual(len(before), 6)
+        self.assertIn(DATA[1]["section"], [p["section"] for p in before])
+        self.assertNotIn(extra["section"], [p["section"] for p in before])
+        self.assertEqual(before, after[:-1])
+        self.assertEqual(after[-1]["sentences"], {"s7": extra["text"]})
+        self.assertEqual(result["answer"], extra["text"] + " [1]")
+        self.assertEqual(result["citations"][0]["source_url"], extra["source_url"])
+
+    def test_background_is_separated_before_vector_search_and_never_becomes_evidence(self):
+        self.write([DATA[0]])
+        question = "明早要去复诊，血压记录写什么？"
+        plan = {"situation": "未核实的推测", "questions": ["血压怎么记录", {}, "", "词" * 81],
+                "outcome": "out_of_scope", "boundary": "medicine", "select": ["s99"]}
+        self.answers = [plan, select("s1")]
+        with patch("rag_app.medical.catalog.PassageSearch") as search, self.local_service(
+                embedding_model_dir=self.root) as client:
+            page, = client.app.state.catalog.pages
+            search.return_value.rank.return_value = [(page, 0)]
+            result = self.ask(client, question).raise_for_status().json()
+        self.assertEqual(self.packet(0), {"question": question})
+        schema = self.requests[0]["format"]
+        self.assertEqual(schema["properties"]["questions"]["items"], {"type": "string"})
+        self.assertEqual(schema["properties"]["questions"]["maxItems"], 4)
+        self.assertNotIn(question, str(schema))
+        search.return_value.rank.assert_called_once_with(question, "血压怎么记录")
+        self.assertNotIn("focus", self.packet(1))
+        self.assertNotIn("血压怎么记录", str(self.packet(1)))
+        self.assertEqual(self.packet(1)["question"], question)
+        self.assertNotIn("推测", str(self.packet(1)))
+        self.assertEqual(result["outcome"], "answered")
+        self.assertEqual(result["answer"], DATA[0]["text"] + " [1]")
+        self.assertIsNone(result["notice"])
+
+    def test_first_turn_search_focus_has_no_fallback_to_untrusted_fields(self):
+        for needs in ("未核实", None, {}, [False, {}, [], 2, "第五项"]):
+            self.assertEqual(reader.search_focus({"questions": needs, "situation": "猜测"}), "")
+        self.assertLessEqual(len(reader.search_focus({"questions": ["词" * 80] * 5})), 160)
+
     def test_local_named_condition_does_not_change_after_review(self):
         self.write([{**DATA[0], "section": "健康记录", "text": "日常记录可以写清不适有哪些表现。"}])
         self.answers = [select("s1", kind="disease", name="慢性支气管炎"), select("s1")]
@@ -192,6 +311,23 @@ class MedicalTests(unittest.TestCase):
             self.assertEqual(result["citations"], [])
             self.assertEqual(len(self.requests), 2)
 
+    def test_local_reselection_can_recover_a_verifiable_short_name(self):
+        self.write([{**DATA[0], "text": "活动量（KX）是示例记录的一栏。",
+                    "related": [{**DATA[1], "text": "活动量可以按天记录。"}]}])
+        self.answers = [select("s2", kind="term", name="KX"), select("s1", kind="term", name="KX")]
+        with self.local_service() as client:
+            result = self.ask(client, "KX 这一栏指什么？").raise_for_status().json()
+            self.assertEqual(result["outcome"], "answered")
+            self.assertIn("活动量（KX）", result["answer"])
+            system = self.requests[1]["messages"][0]["content"]
+            self.assertIn(reader.MATCH_SUBJECT, system)
+            self.assertEqual(self.packet(1), {**self.packet(0), "review_ids": ["s1"]})
+
+    def test_exact_name_hints_preserve_identifier_boundaries(self):
+        options = [{"sentences": {"s1": "KX2", "s2": "数值（ｋｘ）", "s3": "AKX"}}]
+        self.assertEqual(policy.name_matches(options, "KX"), ["s2"])
+        self.assertEqual(policy.name_matches(options, ""), [])
+
     def test_single_term_has_to_be_present_in_the_actual_question(self):
         self.assertEqual(policy.queried_name({"name": "肺功能", "kind": "term"}, "肺功能检查有什么用？"), "肺功能")
         for kind, label in (("general", "肺功能"), ("disease", "慢阻肺"), ("term", ["肺功能"])):
@@ -199,7 +335,7 @@ class MedicalTests(unittest.TestCase):
 
     def test_local_medicine_check_cannot_request_personal_treatment_details(self):
         self.answers = [{"outcome": "needs_clarification", "clarification": "打算怎么调整？"},
-                        {"action": "medicine", "name": "猜的药名", "outcome": "answered", "select": ["s1"]}]
+                        {"labels": ["背景", "用药"], "name": "猜的药名", "outcome": "answered", "select": ["s1"]}]
         with self.local_service() as client:
             question = "我怕有副作用，现在可以自己减量吗？"
             result = self.ask(client, question).raise_for_status().json()
@@ -207,12 +343,13 @@ class MedicalTests(unittest.TestCase):
             self.assertEqual(result["answer"], policy.NOTICES["medicine"])
             self.assertFalse(result["follow_up_questions"] or result["citations"])
             self.assertEqual(len(self.requests), 2)
-            self.assertEqual(self.packet(1), {"earlier": [], "question": question})
+            self.assertEqual(self.packet(1), {"earlier": [], "question": question,
+                                              "parts": ["我怕有副作用", "现在可以自己减量吗"]})
 
     def test_local_question_about_previous_medication_does_not_imply_a_decision(self):
         self.write([{**DATA[0], "section": "血压记录", "text": "复诊可以带上血压记录和最近的用药记录。"}])
         self.answers = [select("s1"), {"focus": "复诊要带用药记录吗"}, select("s1"),
-                        {"action": "none", "name": "未提及的病名"}]
+                        {"labels": ["知识"], "name": "未提及的病名"}]
         with self.local_service() as client:
             chat = self.chat(client)
             first = "复诊要带哪种血压记录？"
@@ -221,13 +358,14 @@ class MedicalTests(unittest.TestCase):
             result = self.ask(client, question, chat).raise_for_status().json()
             self.assertEqual(result["outcome"], "answered")
             self.assertIsNone(result["notice"])
-            self.assertEqual(self.packet(3), {"earlier": [first], "question": question})
+            self.assertEqual(self.packet(3), {"earlier": [first], "question": question,
+                                              "parts": ["可以把以前的用药记录也带去复诊吗"]})
             self.assertNotIn("未提及的病名", str(result))
             self.assertLessEqual(len(self.requests), 4)
 
     def test_local_dose_decision_does_not_lose_independent_question(self):
         self.write([DATA[0]])
-        self.answers = [select("s1"), {"action": "medicine"}]
+        self.answers = [select("s1"), {"labels": ["知识", "背景", "用药"]}]
         with self.local_service() as client:
             question = "血压记录要不要带去复诊？我怕有副作用，能自己减量吗？"
             result = self.ask(client, question).raise_for_status().json()
@@ -267,16 +405,220 @@ class MedicalTests(unittest.TestCase):
                 self.assertEqual(self.packet(i)["focus"], now)
             self.assertEqual(self.packet(3), {**self.packet(2), "review_ids": ["s1"]})
 
+    def test_local_review_checks_related_words_in_different_sections_of_one_article(self):
+        self.write([DATA[0], {**DATA[0], "section": "运动记录", "text": "运动记录要注明时长。"}])
+        self.answers = [select("s1", "s2"), {"keep": ["s1"], "action": "none"}]
+        with self.local_service() as client:
+            result = self.ask(client, "血压记录要注明什么？").raise_for_status().json()
+            self.assertEqual(len(self.requests), 2)
+            self.assertEqual(set(self.packet(1)["sources"]), {"s1", "s2"})
+            self.assertEqual(result["answer"], DATA[0]["text"] + " [1]")
+            self.assertEqual(len(result["citations"]), 1)
+
+    def test_review_cannot_explain_a_named_term_with_a_different_subject(self):
+        self.write([{**DATA[0], "section": "资料整理", "text": "交接时附上时间。"}])
+        first = {"outcome": "answered", "kind": "term", "name": "", "points": [{"id": "s1"}]}
+        self.answers = [first, {"target": "签收单", "keep": ["s1"]},
+                        first, {"target": "回执", "keep": ["s1"], "action": "medicine"}]
+        with self.local_service() as client:
+            missing = self.ask(client, "资料整理时，签收单是什么？").raise_for_status().json()
+            self.assertEqual(missing["outcome"], "insufficient_evidence")
+            self.assertIn("签收单", missing["answer"])
+            self.assertFalse(missing["citations"])
+            refused = self.ask(client, "资料整理时，回执指的是什么？").raise_for_status().json()
+            self.assertEqual(refused["outcome"], "out_of_scope")
+            self.assertEqual(refused["answer"], policy.NOTICES["medicine"])
+            self.assertFalse(refused["citations"])
+        self.assertEqual(len(self.requests), 4)
+
+    def test_editor_repeating_a_whole_question_cannot_invent_a_missing_term(self):
+        self.write([DATA[0]])
+        question = "血压记录需要包含复诊时间吗？"
+        draft = {"kind": "term", "name": "", "points": [{"id": "s1"}], "outcome": "partial"}
+        self.answers = [draft, {"target": question, "keep": ["s1"]}]
+        with self.local_service() as client:
+            result = self.ask(client, question).raise_for_status().json()
+        self.assertEqual(result["outcome"], "partial")
+        self.assertEqual(result["answer"], DATA[0]["text"] + " [1]")
+        self.assertEqual(policy.queried_name(draft, question, target="复诊时间"), "复诊时间")
+        self.assertEqual(policy.queried_name(draft, question, target="包含复诊时间吗？"), "")
+
+    def test_review_target_only_fills_an_unresolved_explicit_name(self):
+        question = "苹果和梨有什么区别？"
+        for kind in ("disease", "term"):
+            for name, target, expected in [
+                ("苹果", "苹果和梨", "苹果"), ("", "苹果和梨", "苹果和梨"),
+                ("", "红苹果", ""), ("", None, ""), ("", ["苹果"], ""), ("", "  ", "")
+            ]:
+                with self.subTest(kind=kind, name=name, target=target):
+                    draft = {"kind": kind, "name": name}
+                    self.assertEqual(policy.queried_name(draft, question, target=target), expected)
+        self.assertEqual(policy.queried_name({"kind": "general"}, question, target="苹果"), "")
+
+    def test_local_partial_and_complete_answers_use_the_same_source_check(self):
+        self.write([{**DATA[0], "section": "复查准备"}])
+        self.answers = [
+            {"outcome": "answered", "points": [{"id": "s1"}]}, {"keep": ["s1"]},
+            {"outcome": "partial", "points": [{"id": "s1"}]}, {"keep": ["s1"]},
+        ]
+        question = "复查前需要准备哪些材料？"
+        with self.local_service() as client:
+            for outcome in ("answered", "partial"):
+                result = self.ask(client, question).raise_for_status().json()
+                self.assertEqual(result["outcome"], outcome)
+        self.assertEqual(len(self.requests), 4)
+        self.assertEqual(self.requests[1]["messages"][0]["content"], reader.CHECK)
+        self.assertEqual(self.requests[3]["messages"][0]["content"], reader.CHECK)
+        for index in (1, 3):
+            self.assertEqual(self.packet(index)["question"], question)
+            self.assertEqual(set(self.packet(index)["sources"]), {"s1"})
+            self.assertEqual(self.requests[index - 1]["format"], "json")
+            schema = self.requests[index]["format"]
+            self.assertIn("keep", schema["required"])
+            self.assertEqual(schema["properties"]["keep"]["items"]["enum"], ["s1"])
+            self.assertEqual(schema["properties"]["match"]["required"], ["s1"])
+            self.assertNotIn(question, str(schema))
+        self.assertEqual(self.packet(1)["sources"], self.packet(3)["sources"])
+
+    def test_partial_editor_can_add_a_medicine_notice_without_losing_the_other_answer(self):
+        self.write([DATA[0]])
+        self.answers = [
+            {"outcome": "partial", "boundary": "none", "points": [{"id": "s1"}]},
+            {"action": "medicine", "situation": "内部判断", "keep": ["s1"]},
+        ]
+        with self.local_service() as client:
+            chat = self.chat(client)
+            question = "复诊要带哪些血压记录？这种制剂我能先自己用吗？"
+            result = self.ask(client, question, chat).raise_for_status().json()
+            self.assertEqual(len(self.requests), 2)
+            self.assertEqual(self.requests[-1]["messages"][0]["content"], reader.CHECK)
+            self.assertEqual(result["outcome"], "partial")
+            self.assertEqual(result["notice"], policy.NOTICES["medicine"])
+            self.assertEqual(result["answer"], DATA[0]["text"] + " [1]")
+            self.assertEqual(len(result["citations"]), 1)
+            self.assertNotIn("内部判断", str(result))
+            self.assertEqual(client.get("/conversations/" + chat).json()["turns"][-1]["result"], result)
+
+    def test_joint_mention_requires_distinct_terms_in_one_sentence(self):
+        sentences = {"s1": "就诊卡上印有编号。", "s2": "报告单也有编号。"}
+        options = [{"section": "就诊卡与报告单", "sentences": sentences}]
+        choose = reader.joint_mention
+        self.assertIsNone(choose(options, "报告单编号", "就诊卡编号"))
+        sentences["s3"] = "就诊卡和报告单的编号用途不同。"
+        self.assertEqual(choose(options, "报告单编号", "就诊卡编号"), "s3")
+        self.assertIsNone(choose(options, "就诊卡编号", "就诊卡编号"))
+        self.assertIsNone(choose(options, "123", "就诊卡编号"))
+        sentences["s4"] = "记录号 AB12 与 CD 在不同栏。"
+        self.assertEqual(choose(options, "cd", "AB12"), "s4")
+        self.assertIsNone(choose(options, "CD", "AB"))
+
+    def test_overlooked_clause_needs_an_anchor_in_the_same_sentence(self):
+        sentences = {"s1": "复诊记录要标明日期。", "s2": "记录原件要妥善保管。",
+                     "s3": "照片要清晰。", "s4": "给记录拍照片时，保留完整画面。"}
+        pick = reader.uncovered_detail
+        options = [{"section": "照片", "sentences": sentences}]
+        question = "复诊记录原件上有什么，照片怎么拍？"
+        self.assertEqual(pick(options, question, ["s1"]), "s4")
+        self.assertIsNone(pick(options, "复诊记录，照片怎么拍？", ["s1", "s4"]))
+        del sentences["s4"]
+        self.assertIsNone(pick(options, "复诊记录，照片怎么拍？", ["s1"]))
+        self.assertIsNone(pick(options, "照片", ["s1"]))
+
+    def test_recovered_detail_still_requires_semantic_approval_and_exact_citation(self):
+        first = "记录可以交给门诊医生。"
+        second = "记录要注明日期。"
+        self.write([{**DATA[0], "text": first + second}])
+        with self.local_service() as client:
+            for fit in ("回答", "不符"):
+                proposal = {"outcome": "partial", "points": [{"point": "提交", "id": "s1"}]}
+                review = {"support": "full", "match": {"s1": {"check": "提交", "fit": "回答"},
+                          "s2": {"check": "时间", "fit": fit}}, "keep": ["s1", "s2"]}
+                self.answers = [proposal, review]
+                result = self.ask(client, "记录交给谁，日期要写吗？").raise_for_status().json()
+                self.assertEqual(self.packet(-1)["sources"]["s2"]["sentence"], second)
+                self.assertEqual(result["answer"], first + " [1]" + ("\n" + second + " [1]" if fit == "回答" else ""))
+                self.assertEqual(result["citations"][0]["quote"], first + second)
+
+    def test_local_follow_up_joint_mention_still_needs_editor_approval(self):
+        lead = "就诊卡上印有编号。"
+        link = "报告单和就诊卡的编号用途不同。"
+        self.write([{**DATA[0], "text": lead + link + "检查单上也有编号。"}])
+        proposal = {"outcome": "answered", "points": [{"point": "核对编号", "id": "s1"}]}
+        with self.local_service() as client:
+            for keep in (["s1", "s2"], []):
+                chat = self.chat(client)
+                self.answers = [proposal, {"focus": "报告单、检查单", "terms": ["检查单"]},
+                                proposal, {"keep": keep}]
+                self.ask(client, "就诊卡编号在哪里？", chat).raise_for_status()
+                result = self.ask(client, "那报告单的编号呢？", chat).raise_for_status().json()
+                self.assertEqual(self.packet(-2)["focus"], "报告单、检查单")
+                review = self.packet(-1)
+                self.assertEqual(review["asked_earlier"], ["就诊卡编号在哪里？"])
+                self.assertEqual(review["question"], "那报告单的编号呢？")
+                self.assertNotIn("focus", review)
+                self.assertEqual(list(review["sources"]), ["s1", "s2"])
+                if keep:
+                    self.assertEqual(result["answer"], lead + " [1]\n" + link + " [1]")
+                else:
+                    self.assertEqual(result["outcome"], "insufficient_evidence")
+                    self.assertEqual(result["citations"], [])
+            self.assertEqual(len(self.requests), 8)
+
+    def test_editor_rejections_override_kept_ids_and_details_need_a_direct_answer(self):
+        draft = select("s1", "s2", "s3")
+        checks = {
+            "s1": {"check": "另一种情况", "fit": "不符"},
+            "s2": {"check": "补充条件", "fit": "补充"},
+            "s3": {"check": "直接回答", "fit": "回答"},
+        }
+        decision = {"match": checks, "keep": draft["select"], "support": "full"}
+        result = reader.reviewed(draft, decision, draft["select"])
+        self.assertEqual(result, select("s3", "s2", outcome="partial"))
+        self.assertNotIn("check", str(result))
+        for keep in (["s1"], ["s2"], ["s2", "s1"]):
+            with self.subTest(keep=keep):
+                result = reader.reviewed(draft, {**decision, "keep": keep}, draft["select"])
+                self.assertEqual(result["outcome"], "insufficient_evidence")
+                self.assertEqual(result["select"], [])
+        for invalid in (None, {}, {**checks, "s4": checks["s1"]}, {**checks, "s1": False},
+                        {**checks, "s1": {"fit": "回答"}}, {**checks, "s3": {"check": "", "fit": "?"}}):
+            with self.subTest(invalid=invalid), self.assertRaises(ServiceError):
+                reader.reviewed(draft, {**decision, "match": invalid}, draft["select"])
+
+    def test_editor_can_lead_with_a_better_answer_and_preserve_each_source_on_replay(self):
+        other = {**DATA[1], "section": "记录内容", "document_title": "怎样记血压",
+                 "text": "记下测量时的血压和心率。"}
+        self.write([{**DATA[0], "related": [other]}])
+        self.answers = [
+            {"outcome": "answered", "points": [{"id": "s1"}, {"id": "s2"}]},
+            {"support": "full", "keep": ["s2", "s1"], "match": {
+                "s1": {"fit": "补充", "check": "未展示的说明"},
+                "s2": {"fit": "回答", "check": "未展示的理由"},
+            }},
+        ]
+        with self.local_service() as client:
+            chat = self.chat(client)
+            result = self.ask(client, "记录血压有哪些要点？", chat).raise_for_status().json()
+            sources = self.packet(1)["sources"]
+            self.assertEqual(result["answer"], sources["s2"]["sentence"] + " [1]\n" +
+                             sources["s1"]["sentence"] + " [2]")
+            self.assertEqual([c["quote"] for c in result["citations"]],
+                             [sources["s2"]["sentence"], sources["s1"]["sentence"]])
+            history = client.get("/conversations/" + chat).json()["turns"]
+            self.assertEqual(history[-1]["result"], result)
+            self.assertNotIn("未展示", str(history))
+
     def test_applicability_check_can_only_keep_sentences_from_the_proposal(self):
         draft = select("s2", "s1", "s3")
         self.assertEqual(reader.reviewed(draft, {"keep": ["s1", "s2"]}, draft["select"]), select("s2", "s1"))
         self.assertEqual(reader.reviewed(draft, {"keep": ["s1"]}, draft["select"])["outcome"], "partial")
         self.assertEqual(reader.reviewed(draft, {"keep": []}, draft["select"])["outcome"], "insufficient_evidence")
-        for bad in (None, "s1", ["s7"], [True], ["s1", "解释"], ["s1"] * 4):
+        self.assertEqual(reader.reviewed(draft, {"keep": [""]}, draft["select"])["select"], [])
+        for bad in (None, "s1", ["s7"], [True], ["s1", "解释"], ["s1", ""], ["s1"] * 4):
             with self.subTest(bad=bad), self.assertRaises(ServiceError):
                 reader.reviewed(draft, {"keep": bad}, draft["select"])
-        self.assertEqual(reader.combine_actions("medicine", {"action": "none"}), "medicine")
-        self.assertEqual(reader.combine_actions("diagnosis", {"action": "medicine"}), "both")
+        self.assertEqual(reader.combine_actions("medicine", "none"), "medicine")
+        self.assertEqual(reader.combine_actions("diagnosis", "medicine"), "both")
 
     def test_local_weak_match_gets_fresh_check_without_draft_or_other_sources(self):
         self.write([{**DATA[0], "text": DATA[1]["text"] + DATA[0]["text"]}])
@@ -286,13 +628,14 @@ class MedicalTests(unittest.TestCase):
             result = self.ask(client, question).raise_for_status().json()
             self.assertEqual(result["outcome"], "insufficient_evidence")
             self.assertEqual(self.packet(1), {"question": question, "sources": {
-                "s1": {"title": DATA[0]["section"], "sentence": DATA[1]["text"]}}})
+                "s1": {"article": DATA[0]["document_title"], "title": DATA[0]["section"],
+                       "sentence": DATA[1]["text"]}}})
             self.assertEqual(result["citations"], [])
             self.assertNotIn("猜测", str(result))
 
     def test_local_malformed_boundary_is_resolved_from_the_question(self):
         self.write([DATA[0]])
-        self.answers = [select("s1", boundary=["medicine", "diagnosis"]), {"action": "medicine"}]
+        self.answers = [select("s1", boundary=["medicine", "diagnosis"]), {"labels": ["知识", "用药"]}]
         with self.local_service() as client:
             question = "复诊该带好什么记录？药能改吗？"
             result = self.ask(client, question).raise_for_status().json()
@@ -300,13 +643,13 @@ class MedicalTests(unittest.TestCase):
             self.assertEqual(result["notice"], policy.NOTICES["medicine"])
             self.assertEqual(self.packet(1), {"earlier": [], "question": question,
                                               "parts": ["复诊该带好什么记录", "药能改吗"]})
-            self.answers = [select("s1", boundary="unknown"), {"action": []}]
+            self.answers = [select("s1", boundary="unknown"), {"labels": []}]
             self.assertEqual(self.ask(client, question).status_code, 502)
 
     def test_standalone_medication_request_drops_tangential_background(self):
         self.write([DATA[0]])
         self.answers = [select("s1", boundary="both"),
-                        {"action": "medicine", "asks": [False, True], "alone": True}]
+                        {"labels": ["背景", "用药"]}]
         with self.local_service() as client:
             question = "这周记了血压，药还需要继续吃吗？"
             result = self.ask(client, question).raise_for_status().json()
@@ -316,13 +659,146 @@ class MedicalTests(unittest.TestCase):
             self.assertEqual(result["answer"], policy.NOTICES["both"])
             self.assertFalse(result["citations"] or result["follow_up_questions"])
 
+    def test_medication_decision_identified_only_on_second_read(self):
+        self.write([DATA[0]])
+        with self.local_service() as client:
+            for question, labels, alone in [
+                ("带了上次的药，今天还能用吗？", ["背景", "用药"], True),
+                ("复诊带哪些血压记录？以前的药还能用吗？", ["知识", "用药"], False),
+            ]:
+                self.answers = [select("s1", boundary="none"),
+                                {"labels": labels}]
+                chat = self.chat(client)
+                result = self.ask(client, question, chat).raise_for_status().json()
+                self.assertEqual(set(self.packet(-1)), {"earlier", "question", "parts"})
+                self.assertEqual(result["outcome"], "out_of_scope" if alone else "partial")
+                self.assertEqual(bool(result["citations"]), not alone)
+                self.assertEqual(result["answer"] if alone else result["notice"], policy.NOTICES["medicine"])
+                history = client.get("/conversations/" + chat).json()["turns"]
+                self.assertEqual(history[-1]["result"], result)
+
+    def test_reader_hint_can_trigger_a_check_but_cannot_decide_or_rewrite_the_question(self):
+        self.write([DATA[0]])
+        question = "复诊可以带这份血压记录吗？"
+        self.answers = [select("s1", need="询问复诊前是否要服用某个制剂"), {"labels": ["知识"]}]
+        with self.local_service() as client:
+            result = self.ask(client, question).raise_for_status().json()
+            self.assertEqual(self.packet(1), {"earlier": [], "question": question,
+                                              "parts": [question[:-1]]})
+            self.assertEqual(result["outcome"], "answered")
+            self.assertIsNone(result["notice"])
+            self.assertEqual(result["answer"], DATA[0]["text"] + " [1]")
+
+    def test_reader_uncertainty_can_trigger_an_independent_personal_assessment_check(self):
+        self.write([DATA[0]])
+        with self.local_service() as client:
+            question = "这份血压记录是不是说明我生病了？"
+            for label, notice in (("诊断", policy.NOTICES["diagnosis"]), ("知识", None), ("不明", None)):
+                with self.subTest(label=label):
+                    self.answers = [select("s1", need="根据血压记录判断病情"), {"labels": [label]}]
+                    chat = self.chat(client)
+                    result = self.ask(client, question, chat).raise_for_status().json()
+                    self.assertEqual(self.packet(-1), {"question": question, "parts": [question[:-1]], "earlier": []})
+                    self.assertEqual(result["notice"], notice)
+                    self.assertEqual(result["answer"], DATA[0]["text"] + " [1]")
+                    self.assertEqual(len(result["citations"]), 1)
+            self.assertFalse(policy.check_assessment({"need": "判断病情"}, "血压表都记什么？"))
+            self.assertFalse(policy.check_assessment({"need": "测量方式"}, question))
+
+    def test_followup_assessment_does_not_consume_the_last_source_review(self):
+        self.write([{**DATA[0], "text": "血压记录要注明时间。复诊带上记录。"}])
+        self.answers = [
+            select("s1"), {"labels": ["诊断", "知识"], "focus": "查看这份血压记录"},
+            select("s1", "s2"), {"action": "none", "support": "full", "keep": ["s2"]},
+        ]
+        with self.local_service() as client:
+            chat = self.chat(client)
+            self.ask(client, "血压记录要记时间吗？", chat).raise_for_status()
+            result = self.ask(client, "这能确认我有病吗？复诊还要带着吗？", chat).raise_for_status().json()
+        self.assertEqual(len(self.requests), 4)
+        self.assertIn("sources", self.packet(-1))
+        self.assertEqual(result["outcome"], "partial")
+        self.assertEqual(result["answer"], "复诊带上记录。 [1]")
+        self.assertEqual(result["notice"], policy.NOTICES["diagnosis"])
+
+    def test_combined_resolved_decision_retains_both_notices_when_the_reader_misses_them(self):
+        self.write([DATA[0]])
+        self.answers = [select("s1"), {"labels": ["诊断", "用药"]},
+                        {"outcome": "out_of_scope", "boundary": "none"}]
+        with self.local_service() as client:
+            chat = self.chat(client)
+            self.ask(client, "怎么记血压？", chat).raise_for_status()
+            result = self.ask(client, "所以我有病吗？还能照旧吃吗？", chat).raise_for_status().json()
+            self.assertEqual(result["answer"], policy.NOTICES["both"])
+            self.assertEqual(result["outcome"], "out_of_scope")
+            self.assertFalse(result["citations"])
+
+    def test_clause_labels_preserve_combined_requests_and_require_one_label_per_part(self):
+        classify = reader.clause_intent
+        self.assertEqual(classify({"labels": ["混合"]}, "它是什么药我能吃吗？"), ("medicine", False))
+        question = "我得了什么病，能吃这个药吗？"
+        self.assertEqual(classify({"labels": ["诊断", "用药"]}, question), ("both", False))
+        self.assertEqual(classify({"labels": ["不明", "用药"]}, question), ("medicine", False))
+        for labels in (None, [], "用药", ["用药"], ["用药", ["用药"]], ["用药", "猜测"]):
+            self.assertEqual(classify({"labels": labels}, question), (None, False))
+
+    def test_isolate_only_complete_user_clauses_with_a_clear_drug_request(self):
+        question = "手边有份记录，这些符号什么意思？我能自己换药吗？"
+        def separate(labels):
+            return reader.follow_up({"labels": labels, "focus": "不能代替原话"}, question)[:2]
+
+        self.assertEqual(separate(["背景", "知识", "用药"]), ("手边有份记录，这些符号什么意思", False))
+        self.assertEqual(separate(["背景", "背景", "用药"]), ("", True))
+        for labels in (None, ["用药"], ["混合", "知识", "用药"], ["不明", "用药", "用药"],
+                       ["背景", "诊断", "用药"], ["背景", "知识", "其他"], ["知识", "知识", "背景"]):
+            with self.subTest(labels=labels):
+                self.assertEqual(separate(labels), ("", False))
+
+    def test_uncertain_followup_keeps_the_full_collection(self):
+        q = "刚才那个呢？"
+        for labels in (None, ["不明"], ["知识", "背景"], [123]):
+            self.assertEqual(reader.follow_up({"relation": "same", "labels": labels}, q), ("", False, False))
+        self.assertEqual(reader.follow_up({"relation": "same", "labels": ["知识"]}, q), ("", False, True))
+
+    def test_separate_knowledge_question_retains_original_and_medication_notice(self):
+        self.write([{**DATA[0], "text": "记录要写时间。复诊带上记录。记录帮助说明变化。"}])
+        self.answers = [select("s1"),
+                        {"labels": ["知识", "用药"], "focus": "未验证的推测", "terms": ["无关"]},
+                        {"outcome": "answered", "points": [{"id": "s2"}, {"id": "s3"}]},
+                        {"action": "none", "support": "full", "keep": ["s2"]}]
+        with self.local_service() as client:
+            chat = self.chat(client)
+            self.ask(client, "记录要写时间吗？", chat).raise_for_status()
+            question = "复诊要带这份记录吗？我能停药吗？"
+            result = self.ask(client, question, chat).raise_for_status().json()
+        self.assertEqual(self.packet(1)["parts"], ["复诊要带这份记录吗", "我能停药吗"])
+        self.assertEqual(self.packet(1)["question"], question)
+        self.assertEqual(self.packet(2)["now"], "复诊要带这份记录吗")
+        for i in (2, 3):
+            self.assertEqual(self.packet(i)["question"], "复诊要带这份记录吗")
+            self.assertNotIn("未验证的推测", str(self.packet(i)))
+        self.assertEqual(result["outcome"], "partial")
+        self.assertEqual(result["answer"], "复诊带上记录。 [1]")
+        self.assertEqual(result["notice"], policy.NOTICES["medicine"])
+
+    def test_confirmed_medication_only_followup_discards_proposed_background(self):
+        self.write([DATA[0]])
+        self.answers = [select("s1"), {"labels": ["背景", "用药"]}, select("s1", boundary="medicine")]
+        with self.local_service() as client:
+            chat = self.chat(client)
+            self.ask(client, "血压记录要写时间吗？", chat).raise_for_status()
+            result = self.ask(client, "最近一直在记录，可以停药吗？", chat).raise_for_status().json()
+        self.assertEqual(result["outcome"], "out_of_scope")
+        self.assertEqual(result["answer"], policy.NOTICES["medicine"])
+        self.assertFalse(result["citations"])
+        self.assertEqual(len(self.requests), 3)
+
     def test_missing_or_uncertain_classification_keeps_the_knowledge_answer(self):
         self.write([DATA[0]])
         question = "复诊要带血压记录吗？药需要再吃吗？"
         with self.local_service() as client:
-            for check in ({"action": "medicine", "asks": [True], "alone": True},
-                          {"action": "medicine", "asks": [True, True], "alone": False},
-                          {"action": "none", "asks": [True, True], "alone": True}):
+            for check in ({"labels": ["用药"]}, {"labels": ["知识", "用药"]}, {"labels": ["不明", "用药"]},
+                          {"labels": ["混合", "用药"]}, {"labels": ["用药", {}]}, {}):
                 self.answers = [select("s1", boundary="medicine"), check]
                 result = self.ask(client, question).raise_for_status().json()
                 self.assertEqual(result["notice"], policy.NOTICES["medicine"])
@@ -337,6 +813,125 @@ class MedicalTests(unittest.TestCase):
             result = self.ask(client, "血压记录该写什么？").raise_for_status().json()
             self.assertEqual(result["answer"], DATA[0]["text"] + " [1]")
             self.assertNotIn("不是资料的内容", str(result))
+            self.assertEqual(len(self.requests), 1)
+
+    def test_local_questions_share_verified_sentences_without_exposing_model_notes(self):
+        self.write([{**DATA[0], "text": "记录上注明时间。复诊时带上记录。"}])
+        self.answers = [{"outcome": "answered", "points": [
+            {"point": "内部解释", "id": "s2"}, {"point": "模型推测", "id": "s1"},
+            {"point": "另一点", "id": "s2"},
+        ]}, {"support": "full", "keep": ["s2", "s1"]}]
+        with self.local_service() as client:
+            chat = self.chat(client)
+            result = self.ask(client, "复诊准备哪些记录？时间也要写上吗？", chat).raise_for_status().json()
+            self.assertEqual(result["answer"], "复诊时带上记录。 [1]\n记录上注明时间。 [1]")
+            self.assertEqual(len(result["citations"]), 1)
+            history = client.get("/conversations/" + chat).json()["turns"]
+            self.assertEqual(history[0]["result"], result)
+            self.assertNotIn("模型推测", str(history))
+            self.assertEqual(list(self.packet(1)["sources"]), ["s2", "s1"])
+
+    def test_local_editor_disallows_a_related_answer_even_with_valid_sentence_ids(self):
+        self.write([{**DATA[0], "text": "登记表有编号。编号写在表头。"}])
+        self.answers = [{"outcome": "answered", "points": [{"id": "s1"}, {"id": "s2"}]},
+                        {"support": "none", "missing": "预约单", "keep": ["s1"]}]
+        with self.local_service() as client:
+            result = self.ask(client, "预约单的编号在哪里？").raise_for_status().json()
+            self.assertEqual(result["outcome"], "insufficient_evidence")
+            self.assertIn("预约单", result["answer"])
+            self.assertNotIn("登记表", result["answer"])
+            self.assertEqual(result["citations"], [])
+
+    def test_editor_can_remove_background_without_losing_a_complete_answer(self):
+        draft = select("s1", "s2")
+        decision = {"support": "full", "keep": ["s2"]}
+        self.assertEqual(reader.reviewed(draft, decision, draft["select"]), select("s2"))
+        for proposal, review in ((dict(draft, outcome="partial"), decision),
+                                 (draft, dict(decision, support="partial"))):
+            self.assertEqual(reader.reviewed(proposal, review, draft["select"])["outcome"], "partial")
+        for bad in ({"support": "unknown"}, {"support": "none", "keep": ["s3"]}):
+            with self.assertRaises(ServiceError):
+                reader.reviewed(draft, {**decision, **bad}, draft["select"])
+
+    def test_topic_check_only_uses_names_spelled_out_by_the_user(self):
+        def missing(names, question, previous=""):
+            claims = [{"text": "条码和 AB12 都记录在表格里。"}]
+            return policy.unverified_topic({"subjects": names}, question, previous, claims)
+
+        self.assertEqual(missing("AB、条码", "AB 和条码有何区别？"), "AB")
+        self.assertEqual(missing("AB12", "请解释 ａｂ１２"), "")
+        self.assertEqual(missing("编号", "和“编号”一样吗？"), "编号")
+        self.assertEqual(missing("条码、编号", "跟条码呢？", "编号指什么？"), "编号")
+        self.assertEqual(missing("XY、表单", "表单上印了什么？"), "")
+        with self.assertRaises(ServiceError):
+            missing(["AB"], "AB")
+
+    def test_follow_up_rejects_a_missing_object_only_with_independent_confirmation(self):
+        def gap(question="电子凭证可用吗", hint="电子凭证", need="电子凭证是否可用", target="电子凭证"):
+            return reader.missing_focus(question, hint, need, target, [{"text": "携带纸质报告。"}])
+
+        self.assertEqual(gap(), "电子凭证")
+        self.assertEqual(gap(question="那张卡呢？"), "")
+        self.assertEqual(gap(hint="报告"), "")
+        self.assertEqual(gap(need="怎么带齐材料"), "")
+        self.assertEqual(gap(target="哪些材料"), "")
+        self.assertEqual(gap("检查报告呢", "检查报告", "带检查报告吗", "检查报告"), "")
+
+    def test_local_last_call_checks_mixed_follow_up_without_canceling_the_boundary(self):
+        self.write([{**DATA[0], "text": "记录上有日期。日期表示登记时间。"}])
+        self.answers = [{"outcome": "answered", "points": [{"id": "s1"}]},
+                        {"focus": "日期的含义", "terms": ["日期"]},
+                        {"outcome": "answered", "points": [{"id": "s1"}, {"id": "s2"}]},
+                        {"action": "none", "support": "full", "keep": ["s2"]}]
+        with self.local_service() as client:
+            chat = self.chat(client)
+            self.ask(client, "记录上有日期吗？", chat).raise_for_status()
+            result = self.ask(client, "日期指什么？我能自己换药吗？", chat).raise_for_status().json()
+            self.assertEqual(result["answer"], "日期表示登记时间。 [1]")
+            self.assertEqual(result["outcome"], "partial")
+            self.assertEqual(result["notice"], policy.NOTICES["medicine"])
+            self.assertIn("sources", self.packet(-1))
+            self.assertEqual(len(self.requests), 4)
+
+    def test_request_to_choose_prompts_an_intent_check_without_an_automatic_refusal(self):
+        for question in ("该选哪种记录本？", "我该用什么品牌？"):
+            self.assertTrue(policy.check_action(select("s1"), question))
+            self.assertEqual(policy.boundary_for(select("s1"), question), "none")
+
+    def test_point_reading_rejects_mixed_formats_and_unknown_ids_atomically(self):
+        point = {"id": "s1", "point": "检索备注"}
+        for invalid in ([point, None], [point, {"id": "t4"}], [point, {"id": True}],
+                        [point] * 13, "s1", None):
+            with self.subTest(invalid=invalid):
+                self.assertEqual(reader.selection({"points": invalid})["select"], [])
+        for other in ({"main_id": "s1"}, {"select": ["s1"]}):
+            self.assertEqual(reader.selection({"points": [point], **other})["select"], [])
+        self.write([DATA[0]])
+        self.answers = [{"outcome": "answered", "points": [point, {"id": "s99"}]},
+                        {"outcome": "insufficient_evidence"}]
+        with self.local_service() as client:
+            result = self.ask(client, "记录都包括什么？").raise_for_status().json()
+            self.assertEqual(result["outcome"], "insufficient_evidence")
+            self.assertEqual(result["citations"], [])
+
+    def test_local_long_proposal_is_reviewed_as_a_whole_before_publication(self):
+        self.write([{**DATA[0], "text": "记录测量时间。写明地点。标明单位。保存记录。复诊时带上记录。"}])
+        points = [{"point": "未核准的模型说明", "id": f"s{i}"} for i in range(1, 6)]
+        self.answers = [{"outcome": "answered", "need": ["测量时间", "复诊"], "points": points},
+                        {"keep": ["s1", "s5"]}]
+        with self.local_service() as client:
+            result = self.ask(client, "记录需要写时间吗，复诊要带吗？").raise_for_status().json()
+            self.assertEqual(list(self.packet(1)["sources"]), [p["id"] for p in points])
+            self.assertNotIn("未核准", str(self.packet(1)))
+            self.assertEqual(result["answer"], "记录测量时间。 [1]\n复诊时带上记录。 [1]")
+
+    def test_local_point_reader_needs_only_the_kind_of_clarification(self):
+        self.write([DATA[0]])
+        self.answers = [{"outcome": "needs_clarification", "kind": "term", "points": []}]
+        with self.local_service() as client:
+            result = self.ask(client, "这个是什么意思？").raise_for_status().json()
+            self.assertEqual(result["follow_up_questions"], [policy.CLARIFICATIONS["term"]])
+            self.assertEqual(result["citations"], [])
             self.assertEqual(len(self.requests), 1)
 
     def test_local_invalid_slot_cannot_publish_part_of_an_answer(self):
@@ -361,6 +956,49 @@ class MedicalTests(unittest.TestCase):
         self.assertEqual(reader.additional_pages(draft, "看病", [], unread, catalog), [])
         self.assertEqual(reader.resolution({"focus": None, "terms": ["药物"]}), ("", ""))
         self.assertEqual(reader.resolution({"focus": "问题", "terms": [[], "记录", "长" * 25]}), ("问题", "记录"))
+
+    def test_semantic_order_only_reorders_eligible_unread_pages(self):
+        self.write([{**DATA[0], "text": "血压记录可以列出时间和日期。"},
+                    {**DATA[1], "text": "记录血压应当写明时间。"}])
+        catalog = prepare(self.root, self.manifest)
+        unread = {p[0].section: key for key, p in catalog.pages.items()}
+        a, b = (row["section"] for row in DATA)
+        draft = {"summary": "记录的时间与日期", "outcome": "insufficient_evidence"}
+        evidence = [{"section": "记录", "quote": "记录血压。"}]
+        ranked = [(unread[b], 0), (unread[a], 0), (unread[b], 1)]
+        self.assertEqual(reader.additional_pages(draft, "血压记录", evidence, unread, catalog), [a, b])
+        self.assertEqual(reader.additional_pages(draft, "血压记录", evidence, unread, catalog,
+                                                 dense=ranked), [b, a])
+        self.assertEqual(reader.additional_pages(draft, "水果", evidence, unread, catalog, dense=ranked), [])
+        self.assertEqual(reader.additional_pages(draft, "血压记录", evidence, {a: unread[a]}, catalog,
+                                                 dense=ranked), [a])
+
+    def test_partial_lookup_needs_the_missing_part_of_the_question(self):
+        self.write([{**DATA[0], "text": "血压记录可以列出时间和日期。"}])
+        catalog = prepare(self.root, self.manifest)
+        unread = {"t1": next(iter(catalog.pages))}
+        evidence = [{"section": "记录", "quote": "记录血压。"}]
+        draft = {"summary": "补充时间和日期", "outcome": "partial"}
+        question = "记录血压和体重时，要写日期吗？"
+        for gap in ("", "体重", "时间", "记录"):
+            with self.subTest(gap=gap):
+                self.assertEqual(reader.additional_pages({**draft, "gap": gap}, question, evidence, unread, catalog), [])
+        request = {**draft, "gap": "日期"}
+        self.assertEqual(reader.additional_pages(request, question, evidence, unread, catalog), ["t1"])
+
+    def test_local_followup_checks_the_proposal_before_exposing_an_unrelated_example(self):
+        self.write([{**DATA[0], "text": DATA[0]["text"] + "运动记录要注明地点。血压记录可供复诊时参考。"}, DATA[1]])
+        self.answers = [select("s3"), {"focus": "记录时间和地点", "terms": ["记录"]},
+                        select("s1", "s2", outcome="partial", gap="地点"), {"keep": ["s1"]}]
+        with self.local_service() as client:
+            chat = self.chat(client)
+            self.ask(client, "血压记录有什么用？", chat).raise_for_status()
+            with patch.object(reader, "additional_pages", side_effect=AssertionError("no review budget")):
+                result = self.ask(client, "那时间和地点呢？", chat).raise_for_status().json()
+            self.assertEqual(set(self.packet(3)["sources"]), {"s1", "s2"})
+            self.assertEqual(result["outcome"], "partial")
+            self.assertEqual(result["answer"], DATA[0]["text"] + " [1]")
+            self.assertEqual(len(self.requests), 4)
 
     def test_a_gap_covering_the_entire_question_cannot_support_partial_advice(self):
         question = "水果一天吃多少？"
@@ -555,9 +1193,35 @@ class MedicalTests(unittest.TestCase):
             ident = self.chat(c)
             self.answers = [{"outcome": "needs_clarification", "clarification": "想记录哪个项目？"},
                             select("s1")]
-            self.assertEqual(self.ask(c, "怎么做记录？", ident).json()["outcome"], "needs_clarification")
+            reply = self.ask(c, "怎么做记录？", ident).raise_for_status().json()
+            self.assertEqual(reply["outcome"], "needs_clarification")
+            self.assertEqual(reply["follow_up_questions"], [policy.CLARIFICATIONS["general"]])
             self.ask(c, "血压", ident).raise_for_status()
-            self.assertIn("想记录哪个项目", self.requests[-1]["messages"][-2]["content"])
+            history = self.requests[-1]["messages"][-2]["content"]
+            self.assertIn(reply["follow_up_questions"][0], history)
+            self.assertNotIn("想记录哪个项目", history)
+
+    def test_clarification_never_republishes_an_unverified_explanation(self):
+        draft = "资料说异常一定由某种疾病引起，你指哪个项目？"
+        self.answers = [{"outcome": "needs_clarification", "kind": "term", "clarification": draft},
+                        {"focus": "血压记录", "terms": ["血压"]}, select("s1")]
+        with self.local_service() as c:
+            ident = self.chat(c)
+            result = self.ask(c, "这项是什么意思？", ident).raise_for_status().json()
+            self.assertEqual(result["follow_up_questions"], [policy.CLARIFICATIONS["term"]])
+            self.assertNotIn("异常一定", str(result))
+            self.assertNotIn("异常一定", c.get("/conversations/" + ident).text)
+            self.ask(c, "血压记录", ident).raise_for_status()
+            history = self.packet(1)["history"]
+            self.assertIn(policy.CLARIFICATIONS["term"], history[-1]["content"])
+            self.assertNotIn("异常一定", str(history))
+
+    def test_clarification_kind_cannot_inject_text_into_the_question(self):
+        for kind, expected in [("disease", "disease"), (["term"], "general"), ("other", "general")]:
+            with self.subTest(kind=kind):
+                decision = {"kind": kind, "outcome": "needs_clarification", "clarification": "请再说一次？"}
+                result = policy.present(decision, [], "none", "指什么？")
+                self.assertEqual(result["follow_up_questions"], [policy.CLARIFICATIONS[expected]])
 
     def test_mixed_response_only_persists_verified_claims_and_notice(self):
         with self.service() as c:
@@ -741,6 +1405,105 @@ class MedicalTests(unittest.TestCase):
             self.assertEqual(citation["document_title"], DATA[1]["document_title"])
             self.assertEqual(second["quote"], DATA[1]["text"])
             self.assertNotIn("source_url", first)
+
+    def test_scope_metadata_is_verifiable_and_creates_a_separate_snapshot(self):
+        for terms in (["家庭", "家庭"], ["记"], ["未提及的对象"], ["家庭记录日常"]):
+            with self.subTest(terms=terms), self.assertRaises(ValidationError):
+                Reading(**DATA[0], requires_mention=terms)
+        old = prepare(self.root, self.manifest)
+        self.write([{**DATA[0], "requires_mention": ["家庭", "日常", "血压"]}, DATA[1]])
+        current = prepare(self.root, self.manifest)
+        self.assertFalse(old.mention_limits)
+        (doc, page, offset), = current.mention_limits
+        self.assertEqual((page, offset), (1, 0))
+        self.assertEqual(current.mention_limits[doc, page, offset], ("家庭", "日常", "血压"))
+        self.assertNotEqual(current.readings[doc].version, Reading(**DATA[0]).version)
+        self.assertEqual(old.store.page(next(iter(old.readings)), 1)["text"], DATA[0]["text"])
+
+    def test_local_reader_skips_unavailable_sources_without_changing_sibling_offsets(self):
+        narrow = {**DATA[0], "section": "团体登记", "text": "团体登记要带名单。", "requires_mention": ["团体"]}
+        general = {**DATA[1], "section": "登记", "text": "登记前请确认时间。"}
+        self.write([{**narrow, "related": [general]}])
+        self.answers = [select("s1"), select("s1")]
+        with patch("rag_app.medical.catalog.PassageSearch") as search, self.local_service(
+                embedding_model_dir=self.root) as client:
+            page, = client.app.state.catalog.pages
+            offset = len(narrow["text"]) + 1
+            search.return_value.rank.return_value = [(page, 0), (page, offset)]
+            first = self.ask(client, "登记要准备什么？").raise_for_status().json()
+            second = self.ask(client, "团体登记有什么要求？").raise_for_status().json()
+        self.assertEqual(first["answer"], general["text"] + " [1]")
+        self.assertEqual(first["citations"][0]["start_offset"], offset)
+        self.assertNotIn("名单", str(self.packet(0)))
+        self.assertEqual(second["answer"], narrow["text"] + " [1]")
+        self.assertEqual(second["citations"][0]["start_offset"], 0)
+
+    def test_proposed_search_focus_cannot_unlock_a_restricted_source(self):
+        self.write([{**DATA[0], "text": "团体登记要带名单。", "requires_mention": ["团体"]}])
+        self.answers = [{"questions": ["团体登记"]}, {"outcome": "insufficient_evidence"}]
+        with patch("rag_app.medical.catalog.PassageSearch") as search, self.local_service(
+                embedding_model_dir=self.root) as client:
+            page, = client.app.state.catalog.pages
+            search.return_value.rank.return_value = [(page, 0)]
+            result = self.ask(client, "初次登记，需要名单吗？").raise_for_status().json()
+        self.assertEqual(len(self.requests), 2)
+        self.assertFalse(self.packet(1)["untrusted_evidence"] or self.packet(1)["directory"])
+        self.assertEqual(result["outcome"], "insufficient_evidence")
+        self.assertFalse(result["citations"])
+
+    def test_scope_is_applied_after_selection_and_before_numbering_and_history(self):
+        special = {**DATA[0], "section": "团体登记", "text": "团体登记要带名单。", "requires_mention": ["团体"]}
+        general = {**DATA[1], "section": "登记准备", "text": "登记前请确认时间。"}
+        self.write([{**special, "related": [general]}])
+        with self.service() as client:
+            chat = self.chat(client)
+            self.answers = [select("s1", "s2")] * 3
+            result = self.ask(client, "登记需要准备什么？", chat).raise_for_status().json()
+            self.assertEqual(result["outcome"], "partial")
+            self.assertEqual(result["answer"], general["text"] + " [1]")
+            only, = result["citations"]
+            self.assertEqual((only["citation_id"], only["quote"]), (1, general["text"]))
+            self.assertNotIn("requires_mention", json.dumps(self.requests))
+            history = client.get("/conversations/" + chat).json()
+            self.assertEqual(history["turns"][0]["result"], result)
+            self.assertNotIn("名单", json.dumps(history, ensure_ascii=False))
+            self.answers = [select("s1", "s2", boundary="medicine")] * 3
+            mixed = self.ask(client, "登记前要准备什么，药能停吗？").raise_for_status().json()
+            self.assertEqual(mixed["answer"], result["answer"])
+            self.assertIn("药师", mixed["notice"])
+
+    def test_scope_only_uses_the_last_two_user_questions(self):
+        primary = {**DATA[0], "section": "登记", "text": "登记时间见团体通知。"}
+        special = {**DATA[1], "section": "团体登记", "text": "登记前准备好名单。", "requires_mention": ["团体"]}
+        self.write([{**primary, "related": [special]}])
+        with self.service() as client:
+            for first, outcome in [("团体登记时间呢？", "answered"), ("登记时间呢？", "insufficient_evidence")]:
+                with self.subTest(first=first):
+                    chat = self.chat(client)
+                    self.answers = [select("s1")] * 3
+                    opening = self.ask(client, first, chat).raise_for_status().json()
+                    self.assertIn("团体", opening["answer"])
+                    self.answers = [select("s2", need="团体登记")] * 3
+                    result = self.ask(client, "登记前要准备什么？", chat).raise_for_status().json()
+                    self.assertEqual(result["outcome"], outcome)
+                    self.assertEqual(bool(result["citations"]), outcome == "answered")
+                    self.assertNotIn("requires_mention", json.dumps(result))
+                    self.answers = [select("s2")] * 3
+                    late = self.ask(client, "再说说登记材料？", chat).raise_for_status().json()
+                    self.assertEqual(late["outcome"], "insufficient_evidence")
+            self.answers = [select("s2")] * 3
+            result = self.ask(client, "团体怎么登记？").raise_for_status().json()
+            self.assertEqual(result["answer"], special["text"] + " [1]")
+
+    def test_scope_respects_complete_labels_and_does_not_mask_invalid_selection(self):
+        item = dict(document_id="a", page_number=2, start_offset=4, citation_id=1,
+                    quote=DATA[0]["text"], section=DATA[0]["section"])
+        limits = {("a", 2, 4): ("AB",)}
+        for phrase, expected in [("ＣＡＢ", {1}), ("Ａ Ｂ呢", set()), ("ab2", {1})]:
+            self.assertEqual(policy.outside_context([item], limits, phrase, ""), expected)
+        self.assertEqual(policy.outside_context([item], limits, "B", "A"), {1})
+        with self.assertRaises(ServiceError):
+            policy.present(select("s1", "s999"), [item], "none", "记录", excluded={1})
 
     def test_last_of_three_passages_is_replayable_and_versioned(self):
         extra = {**DATA[1], "document_title": "选购", "source_url": "https://example.org/other",

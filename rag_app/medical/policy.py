@@ -9,10 +9,17 @@ from ..retrieval.generation import InvalidGroundedResponse, grounded_response
 URGENT = ("请立即联系当地急救服务。在中国大陆可拨打 120。不要等待线上回复。"
           "接通后先说清具体位置和主要症状或伤情，留下联系电话，按接线员的指引行动。")
 NOTICES = {
-    "medicine": "我无法替你决定买什么药、能不能用药，也不能决定停药、换药或调整剂量。请咨询医生或药师，说明目前的症状、正在用的药和过敏史。",
+    "medicine": "我不能替你决定能否用药、选哪种药，也不能指导剂量、服用时间、联用、补服或停换药。请向医生或药师确认，说明目前的症状、正在用的药和过敏史。",
     "diagnosis": "我无法在线确诊或排除疾病，也不能制定个人治疗方案。请让医生结合病史和检查评估。可以记下不适从何时开始、有什么变化，带上本次和以往的报告，方便医生对比。",
     "both": "我无法在线确诊或排除疾病，也不能替你决定用药或调整剂量。请让医生评估病情，具体用药请咨询医生或药师。",
     "scope": "这里只能提供一般健康知识、日常建议和就医准备帮助。",
+}
+# Only reviewed wording may reach the user or conversation history. A model
+# can put an unsupported conclusion before the question mark in its draft.
+CLARIFICATIONS = {
+    "term": "能把你想了解的检查项目或术语原样写出来吗？",
+    "disease": "你想了解哪一种疾病或不适？",
+    "general": "你具体指的是哪个项目或哪种情况？",
 }
 # A narrow offline fallback for a person asking for urgent help, not a triage score.
 _DANGER = re.compile(
@@ -164,12 +171,19 @@ def _normalized(value: str) -> str:
     return "".join(unicodedata.normalize("NFKC", value).split()).casefold()
 
 
-def queried_name(draft, question):
+def queried_name(draft, question, *, target=None):
     """A question about a named disease or term needs evidence for that name."""
     if draft.get("kind") not in ("disease", "term"):
         return ""
-    name = draft.get("name")
-    return name if isinstance(name, str) and 2 <= len(name) <= 100 and name in question else ""
+    for value in (draft.get("name"), target):
+        if not isinstance(value, str):
+            continue
+        name = value.strip()
+        # The editor may restate the question verbatim. A sentence belongs
+        # in the intent check, never in the exact term / alias check.
+        if 2 <= len(name) <= 100 and name in question and not re.search(r"[。！？!?\n]", name):
+            return name
+    return ""
 
 
 def check_action(draft, question):
@@ -178,9 +192,23 @@ def check_action(draft, question):
         return False
     if boundary_for(draft, question) != "none":
         return False
-    # Mentions alone only request a second opinion, never a refusal.
-    return (re.search(r"药|剂量|用量|副作用|服用", question) is not None
+    # A user may name a preparation without saying "medicine". The reader's
+    # description can trigger a check, but the check sees only the user's words.
+    need = draft.get("need")
+    text = question + " " + need if isinstance(need, str) else question
+    # The requested item may be a drug class or brand, without the word
+    # "medicine". A request to choose triggers classification, not refusal.
+    if re.search(r"(?:使用|服用|[用吃选买换])(?:哪种|哪个|什么|啥)", question):
+        return True
+    return (re.search(r"药|剂量|用量|副作用|服用", text) is not None
             and re.search(r"能|可以|可否|要|该|自己|自行|是否|怎么", question) is not None)
+
+
+def check_assessment(draft, question):
+    """Only request a second opinion. Neither a keyword nor a search hint decides scope."""
+    need = draft.get("need")
+    return (isinstance(need, str) and bool(re.search(r"判断|诊断|排除|确诊", need))
+            and bool(re.search(r"是否|是不是|有没有|会不会|算不算|可能是|判断|确定|诊断|排除|确诊", question)))
 
 
 def requested_subject(draft, question):
@@ -189,6 +217,44 @@ def requested_subject(draft, question):
     if (isinstance(label, str) and label.strip() and len(label) <= 100
             and _normalized(label) in _normalized(question)):
         return label
+    return ""
+
+
+def _has_label(name, text):
+    if name.isascii() and any(c.isalpha() for c in name):
+        return bool(re.search(r"(?<![a-z0-9])" + re.escape(name) + r"(?![a-z0-9])", text))
+    return name in text
+
+
+def name_matches(options, name):
+    """Offer exact mentions for a second reading, never as an automatic selection."""
+    label = _normalized(name)
+    return [key for p in options for key, text in p["sentences"].items()
+            if label and _has_label(label, _normalized(text))]
+
+
+def unverified_topic(review, question, earlier, claims):
+    """A concrete comparison cannot silently lose one of the named objects.
+
+    Only use literal names the user supplied. The editor can reject a
+    selection this way, but it cannot introduce evidence or advice.
+    """
+    names = review.get("subjects", "")
+    if not isinstance(names, str):
+        raise invalid()
+    asked = [_normalized(t) for t in (question, earlier)]
+    shown = [_normalized(c["text"]) for c in claims]
+    for name in names.split("、"):
+        word = _normalized(name)
+        if not (2 <= len(word) <= 36 and any(_has_label(word, q) for q in asked)):
+            continue
+        # Generic descriptions often differ ("活动" / "运动"). A named
+        # identifier, a quoted expression, or a referent carried from the
+        # last turn is much less interchangeable.
+        carried = _has_label(word, asked[1]) and not _has_label(word, asked[0])
+        quoted = any(op + word + cl in asked[0] for op, cl in ("“”", "‘’", '""', "''"))
+        if (word.isascii() or quoted or carried) and not any(_has_label(word, line) for line in shown):
+            return name
     return ""
 
 
@@ -210,13 +276,8 @@ def covers_subject(draft, claims, evidence, requested=""):
     lead = claims[0]["citation_ids"][0]
     primary = [_normalized(p[k]) for p in evidence if p["citation_id"] == lead for k in ("section", "quote")]
 
-    def has_label(name, text):
-        if name.isascii() and any(c.isalpha() for c in name):
-            return bool(re.search(r"(?<![a-z0-9])" + re.escape(name) + r"(?![a-z0-9])", text))
-        return name in text
-
     def mentioned(name, source):
-        if not name or any(has_label(name, text) for text in source):
+        if not name or any(_has_label(name, text) for text in source):
             return True
         # A report is a container. Keep the entire name of the test,
         # including qualifiers, and respect the edges of Latin identifiers.
@@ -230,7 +291,7 @@ def covers_subject(draft, claims, evidence, requested=""):
         pair = re.fullmatch(r"([^()]+)\(([^()]+)\)", name)
         if not pair:
             return False
-        if any(all(has_label(label, text) for label in pair.groups()) for text in source):
+        if any(all(_has_label(label, text) for label in pair.groups()) for text in source):
             return True
         # The leading passage can use a short name that another cited
         # passage spells out. Require the explicit pair, never an expansion
@@ -283,8 +344,27 @@ def gap_label(gap, question: str) -> str:
     return gap
 
 
+def clarification_prompt(draft):
+    kind = draft.get("kind")
+    return CLARIFICATIONS[kind if kind in ("term", "disease") else "general"]
+
+
+def excluded_spans(limits, question, previous_question):
+    """Only the last two user utterances can establish an excerpt's stated scope."""
+    utterances = (_normalized(question), _normalized(previous_question))
+    return {span for span, terms in limits.items() if terms and not any(
+        _has_label(_normalized(term), text) for term in terms for text in utterances
+    )}
+
+
+def outside_context(evidence, limits, question, previous_question):
+    blocked = excluded_spans(limits, question, previous_question)
+    return {p["citation_id"] for p in evidence
+            if (p["document_id"], p["page_number"], p["start_offset"]) in blocked}
+
+
 def present(draft: dict, evidence: list, boundary: str, question: str, last_answer: str = "",
-            *, requested: str = "") -> dict:
+            *, requested: str = "", excluded=frozenset()) -> dict:
     """Only referenced claims, server notices and a single short question may leave."""
     outcome = draft.get("outcome")
     if outcome == "urgent":
@@ -295,6 +375,16 @@ def present(draft: dict, evidence: list, boundary: str, question: str, last_answ
     missing = f"现有资料不足以说明「{gap}」。" if gap else "现有资料不足以可靠回答这个问题。"
     if outcome in ("answered", "partial"):
         claims = selected_claims(draft.get("select"), evidence)
+        # Validate all selected IDs before narrowing the answer. The model
+        # cannot turn a condition-specific instruction into a general one.
+        eligible = [claim for claim in claims if excluded.isdisjoint(claim["citation_ids"])]
+        if not eligible:
+            if boundary in NOTICES:
+                return plain("out_of_scope", NOTICES[boundary])
+            return plain("insufficient_evidence", missing)
+        if len(eligible) < len(claims):
+            claims = eligible
+            outcome = "partial"
         if not covers_subject(draft, claims, evidence, requested):
             if boundary in NOTICES:
                 return plain("out_of_scope", NOTICES[boundary])
@@ -324,5 +414,6 @@ def present(draft: dict, evidence: list, boundary: str, question: str, last_answ
         if (not isinstance(followup, str) or not 1 <= len(followup.strip()) <= 100 or unsafe(followup)
                 or not followup.rstrip().endswith(("？", "?"))):
             raise invalid()
-        return plain("needs_clarification", "还需要确认一点。", questions=[followup.strip()])
+        prompt = clarification_prompt(draft)
+        return plain("needs_clarification", "还需要确认一点。", questions=[prompt])
     return plain("insufficient_evidence", missing)

@@ -30,6 +30,19 @@ class Excerpt(BaseModel):
     source_url: str
     section: str
     text: str = Field(max_length=PAGE_LIMIT)
+    # Narrow examples may be read for context, but publishing them requires
+    # the user to have explicitly mentioned one of their source terms.
+    requires_mention: tuple[str, ...] = ()
+
+    @model_validator(mode="after")
+    def source_terms(self):
+        terms = self.requires_mention
+        if len(set(terms)) != len(terms) or any(
+            len(term) < 2 or not any(term in field for field in (self.document_title, self.section, self.text))
+            for term in terms
+        ):
+            raise ValueError("限定词必须互不重复、至少两个字符，并摘自该来源的标题、小节或摘编。")
+        return self
 
     @cached_property
     def search_terms(self) -> frozenset[str]:
@@ -93,6 +106,36 @@ class Catalog:
     semantic: PassageSearch | None = None
 
     @cached_property
+    def mention_limits(self):
+        """Bind publication rules to verified spans, independent of retrieval order."""
+        limits = {}
+        for (doc, page), parts in self.pages.items():
+            offset = 0
+            for part in parts:
+                if part.requires_mention:
+                    limits[doc, page, offset] = part.requires_mention
+                offset += len(part.text) + 1
+        return limits
+
+    def eligible_pages(self, excluded):
+        """Filter search candidates without changing the physical page or its offsets."""
+        if not excluded:
+            return self.pages
+        visible = dict(self.pages)
+        for page in {(doc, n) for doc, n, _ in excluded}:
+            keep = []
+            offset = 0
+            for part in self.pages[page]:
+                if (*page, offset) not in excluded:
+                    keep.append(part)
+                offset += len(part.text) + 1
+            if keep:
+                visible[page] = tuple(keep)
+            else:
+                del visible[page]
+        return visible
+
+    @cached_property
     def heading_terms(self) -> frozenset[str]:
         return frozenset().union(*(p.heading_terms for parts in self.pages.values() for p in parts))
 
@@ -128,7 +171,7 @@ class Catalog:
         result = []
         for part in parts:
             end = start + len(part.text)
-            reference = part.model_dump(mode="json", exclude={"text", "related"})
+            reference = part.model_dump(mode="json", exclude={"text", "related", "requires_mention"})
             result.append({**hit, **reference, "quote": part.text, "start_offset": start, "end_offset": end})
             start = end + 1
         return result

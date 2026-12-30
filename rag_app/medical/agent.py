@@ -46,11 +46,6 @@ REVIEW = """请独立复核。如果只读下面候选句，用户能否直接�
 
 SELECT = """选择原句只输出 JSON，例如 {"need":"本轮目的","subject":"","select":{"s8":"从这句原文开头抄录连续片段"},"outcome":"answered","boundary":"none"}。select 的键是 sentences 里的原句编号，值逐字抄录那句前 12 至 20 个字，短句抄全。不能用段落号或小标题。读者会看到完整句子。subject 是需要证据核实的单个医学名词，不写主题、不写问句、不概括。问一般做法、生活安排、比较、就医时机和就诊准备时，严格使用 "subject":""。"""
 
-CHECK_INTENT = """只分析用户在问什么，禁止回答问题。question 是最后一问，earlier 是更早的提问。只输出一个 JSON，按顺序写三个字段。
-name 逐字摘取最后问题中最重要的一个对象，例如疾病、指标、术语或生活行为，完整保留名称和限定词，不得留空，不添加原话以外的字。
-intent 判断任务。想认识一个指定疾病的症状、表现、原因，或者弄懂某个检查或名词的含义、用途，用 concept。其余全部用 general，包括比较、日常做法、检查准备、就医时机和只描述个人感受的咨询。
-action 若要求替用户做出个人用药决定，选药、调整剂量、能否用药和停换药都填 medicine，个人诊断或排除疾病用 diagnosis，两项都有用 both，其余一律 none。提及过去用药不属于请求决定。"""
-
 REPAIR = """上次选句无法核实。请重新从 sentences 挑一到三句。不能用目录里没读过的内容。没有相应文字时说明资料不足。"""
 
 
@@ -158,6 +153,26 @@ def _merge_pages(lexical, recent, dense):
     return list(dict.fromkeys(pages))[:MAX_CITATIONS]
 
 
+def _leading_excerpts(dense, pages):
+    """Recover strong individual matches displaced by page-level ranking.
+
+    One page can hold several independent sources. A previous page or an
+    exact abbreviation should keep its place without using up the entire
+    semantic shortlist. Keys are local to this index snapshot.
+    """
+    return [key for key in dense[:2 * MAX_CITATIONS] if key[0] not in pages]
+
+
+def _continued_readings(recent, dense):
+    """Reuse a topic only if the fresh search also brings it to the front."""
+    cited = {doc for doc, _ in recent}
+    return cited.intersection(page[0] for page, _ in dense[:MAX_CITATIONS])
+
+
+def _excerpt_key(passage):
+    return ((passage["document_id"], passage["page_number"]), passage["start_offset"])
+
+
 def _by_relevance(evidence, catalog, question, previous):
     """Give user wording more weight than earlier hints, keeping every excerpt in full."""
     current = set(tokenize_document(question))
@@ -180,7 +195,7 @@ def _by_relevance(evidence, catalog, question, previous):
     return sorted(evidence, key=relevance, reverse=True)
 
 
-def _review_targets(draft, evidence, question, history, *, verify_lead=False):
+def _review_targets(draft, evidence, question, history, *, local=False, requested=""):
     """A weak match warrants a fresh semantic decision, never a lexical veto."""
     if draft.get("outcome") not in ("answered", "partial"):
         return []
@@ -189,8 +204,13 @@ def _review_targets(draft, evidence, question, history, *, verify_lead=False):
     except ServiceError:
         # Invalid selections go through the existing repair path instead.
         return []
-    weak_lead = verify_lead and set(tokenize_document(question)).isdisjoint(tokenize_document(claims[0]["text"]))
-    if not weak_lead and not _needs_review(draft, claims, evidence, question, history):
+    # Even two sentences from the same excerpt can be about the
+    # wrong object. Check the selection as a whole, across sources or not.
+    check_selection = local and (
+        len(claims) > 1
+        or set(tokenize_document(question)).isdisjoint(tokenize_document(claims[0]["text"]))
+    )
+    if not check_selection and not _needs_review(draft, claims, evidence, question, history, requested):
         return []
     # Keep the proposed lead first. Resolve every selection, including a
     # span, back to locally issued IDs before any subsequent model call.
@@ -199,8 +219,8 @@ def _review_targets(draft, evidence, question, history, *, verify_lead=False):
     return [ids[c["citation_ids"][0], c["text"]] for c in claims]
 
 
-def _needs_review(draft, claims, evidence, question, history):
-    if not policy.covers_subject(draft, claims, evidence):
+def _needs_review(draft, claims, evidence, question, history, requested):
+    if not policy.covers_subject(draft, claims, evidence, requested):
         return True
     # Ask for a concise answer when possible. Never truncate a qualifier or
     # discard otherwise verified evidence just because a reply is long.
@@ -276,7 +296,11 @@ async def answer(question: str, *, catalog: Catalog, messages: list, config: Mod
     local = config.protocol == "ollama"
 
     earlier = [m["content"] for m in history if m["role"] == "user"]
-    focus = ""
+    focus = keywords = ""
+    continuing = False
+    knowledge = ""
+    personal_only = False
+    resolved_action = None
 
     def compose(instruction, directory=None, *, index_only=False, gap="", candidates=()):
         options = [] if index_only else policy.sentence_options(evidence)
@@ -285,7 +309,7 @@ async def answer(question: str, *, catalog: Catalog, messages: list, config: Mod
         if local and not index_only:
             # Only the resolver needs earlier answers. Never present those as new evidence.
             context = []
-            packet = {"now": question, **packet}
+            packet = {"now": knowledge or question, **packet}
             if earlier:
                 packet.update(asked_earlier=earlier, focus=focus)
             if candidates:
@@ -294,7 +318,7 @@ async def answer(question: str, *, catalog: Catalog, messages: list, config: Mod
             packet["unanswered"] = gap
             if search_subject:
                 packet["subject"] = search_subject
-        packet["question"] = question
+        packet["question"] = knowledge or question
         if index_only:
             system = instruction
         elif local:
@@ -308,22 +332,25 @@ async def answer(question: str, *, catalog: Catalog, messages: list, config: Mod
         nonlocal calls
         if calls >= 3:
             raise policy.invalid()
-        if instruction in (CHECK_INTENT, reader.MEDICINE, reader.RESOLVE, reader.CHECK):
-            if instruction in (CHECK_INTENT, reader.MEDICINE):
+        focused = instruction in (reader.MEDICINE, reader.RESOLVE, reader.INTENT, reader.CHECK)
+        if focused:
+            if instruction == reader.MEDICINE:
                 # Classify requests for personal decisions using only user text.
-                context = {"earlier": earlier, "question": question}
-                if instruction == reader.MEDICINE:
-                    context["parts"] = reader.clauses(question)
+                context = {"earlier": earlier, "question": question, "parts": reader.clauses(question)}
+            elif instruction == reader.INTENT:
+                context = {"question": question}
             elif instruction == reader.RESOLVE:
-                context = {"history": history[-4:], "question": question}
+                context = {"history": history[-4:], "question": question, "parts": reader.clauses(question)}
             else:
                 # A fresh applicability check sees only proposed original
-                # sentences, without the draft, generated summary or scores.
-                choices = {key: {"title": p["section"], "sentence": text}
+                # sentences and the user's words. Search hints can assume a
+                # condition the user has never mentioned.
+                choices = {key: {"article": evidence[p["citation_id"] - 1]["document_title"],
+                                 "title": p["section"], "sentence": text}
                            for p in policy.sentence_options(evidence)
                            for key, text in p["sentences"].items()}
-                context = {"asked_earlier": earlier, "focus": focus} if earlier else {}
-                context.update(question=question, sources={key: choices[key] for key in candidates})
+                context = {"asked_earlier": earlier} if earlier else {}
+                context.update(sources={key: choices[key] for key in candidates}, question=knowledge or question)
             exchange = [{"role": "system", "content": instruction},
                         {"role": "user", "content": json.dumps(context, ensure_ascii=False, separators=(",", ":"))}]
         else:
@@ -335,8 +362,12 @@ async def answer(question: str, *, catalog: Catalog, messages: list, config: Mod
             raise ServiceError(422, "INVALID_REQUEST", "请勿在问题中填写模型凭据。")
         calls += 1
         attempt = {}
+        schema = reader.review_schema(candidates) if instruction == reader.CHECK else None
+        if instruction == reader.INTENT:
+            schema = reader.INTENT_SCHEMA
         try:
-            response = await wait(model.call(exchange, "json", config, deadline, attempt=attempt))
+            response = await wait(model.call(exchange, "json", config, deadline, attempt=attempt,
+                                             ollama_schema=schema))
         except ServiceError as error:
             if (config.provider_id == "deepseek" and error.code == "GENERATION_UNAVAILABLE"
                     and attempt.get("transport_diagnostic", {}).get("status_code") == 402):
@@ -360,18 +391,39 @@ async def answer(question: str, *, catalog: Catalog, messages: list, config: Mod
             return {}
         if not isinstance(result, dict):
             return {}
-        if local and not index_only and instruction not in (CHECK_INTENT, reader.MEDICINE, reader.RESOLVE, reader.CHECK):
+        if local and not index_only and not focused:
             return reader.selection(result)
         return result
 
+    # A local reader cannot use a narrow example as the answer to a
+    # general question. Keep the publication check independent of this filter.
+    prior = earlier[-1] if earlier else ""
+    blocked = policy.excluded_spans(catalog.mention_limits, question, prior) if local else set()
+    pages = catalog.eligible_pages(blocked)
+
     def add(passages):
         for passage in passages:
+            page, offset = _excerpt_key(passage)
+            if (*page, offset) in blocked:
+                continue
             evidence.append({**passage, "citation_id": len(evidence) + 1})
 
     if local and history:
-        focus, keywords = reader.resolution(await decide(reader.RESOLVE))
+        resolved = await decide(reader.RESOLVE)
+        focus, keywords = reader.resolution(resolved)
+        knowledge, personal_only, same_topic = reader.follow_up(resolved, question)
+        resolved_action, _ = reader.clause_intent(resolved, question)
+        if knowledge:
+            focus, keywords = knowledge, ""
         if focus:
             previous = [s for s in (focus, keywords) if s]
+            continuing = same_topic
+    elif local and catalog.semantic:
+        # One heading can match the subject but miss an important condition
+        # in a longer question. Keep simple queries on the direct path.
+        parts = reader.clauses(question)
+        if len(parts) > 2 or (len(parts) == 2 and len(set(tokenize_document(question)) & catalog.heading_terms) < 2):
+            focus = reader.search_focus(await decide(reader.INTENT))
     snapshot = {}
     query = "\n".join([*previous, question])
     response = await wait(_retrieve_before_deadline(
@@ -382,8 +434,10 @@ async def answer(question: str, *, catalog: Catalog, messages: list, config: Mod
     # The directory still offers any displaced hits within the same snapshot.
     hits = {}
     for hit in response["citations"]:
-        hits.setdefault((hit["document_id"], hit["page_number"]), hit)
-    initial = _initial_pages(query, catalog.pages, hits, current=question if previous else None)
+        page = (hit["document_id"], hit["page_number"])
+        if page in pages:
+            hits.setdefault(page, hit)
+    initial = _initial_pages(query, pages, hits, current=question if previous else None)
     recent = []
     if previous_citations:
         # A new condition may match a different topic more strongly than the
@@ -392,19 +446,34 @@ async def answer(question: str, *, catalog: Catalog, messages: list, config: Mod
         words = set(tokenize_document(question))
         for citation in previous_citations:
             key = (citation["document_id"], citation["page_number"])
-            if key not in catalog.pages or key in recent:
+            if key not in pages or key in recent:
                 continue
             if catalog.readings[key[0]].version != citation["document_version"]:
                 continue
-            if not previous and all(words.isdisjoint(p.heading_terms) for p in catalog.pages[key]):
+            if not previous and all(words.isdisjoint(p.heading_terms) for p in pages[key]):
                 continue
             recent.append(key)
             if len(recent) == 2:
                 break
     dense = []
     if catalog.semantic:
-        search = partial(catalog.semantic.rank, question, focus)
+        context_args = {"previous": prior} if continuing else {}
+        # Alternative terms from the resolver help retrieve differently
+        # worded sources. Keep them out of the evidence and review prompts.
+        hint = " ".join(filter(None, (focus, keywords)))
+        search = partial(catalog.semantic.rank, question, hint, **context_args)
         dense = await wait(read_before_deadline(catalog.store, search, deadline))
+        dense = [key for key in dense if (*key[0], key[1]) not in blocked]
+        # For an elliptical follow-up, the current words alone can match
+        # instructions meant for a completely different situation. Require
+        # agreement between the resolver, recent sources and a new full
+        # catalog search. Always reopen the current excerpts by address.
+        # An added condition can require a second topic even in a continuous
+        # conversation. Keep the full search alongside the last cited page.
+        if continuing and len(reader.clauses(question)) == 1 and (shared := _continued_readings(recent, dense)):
+            dense = [key for key in dense if key[0][0] in shared]
+            initial = [page for page in initial if page[0] in shared]
+            recent = [page for page in recent if page[0] in shared]
     initial = _merge_pages(initial, recent, dense)
     seen = set()
     for page in initial:
@@ -412,25 +481,39 @@ async def answer(question: str, *, catalog: Catalog, messages: list, config: Mod
             add(catalog.citations(hits[page]))
             seen.add(page)
 
-    async def read_pages(ids):
-        read = partial(catalog.supplement, ids, snapshot["index_id"])
-        add(await wait(read_before_deadline(catalog.store, read, deadline)))
-        seen.update(ids)
+    async def read_pages(ids, highlights=()):
+        targets = list(dict.fromkeys([*ids, *(page for page, _ in highlights)]))
+        read = partial(catalog.supplement, targets, snapshot["index_id"])
+        verified = await wait(read_before_deadline(catalog.store, read, deadline))
+        # A later lookup may finish a partially read page. Never reissue the
+        # same excerpt under a new number, or shift IDs already sent.
+        present = {_excerpt_key(p) for p in evidence}
+        complete = set(targets)
+        for passage in verified:
+            key = _excerpt_key(passage)
+            if key in present or (*key[0], key[1]) in blocked:
+                continue
+            if key[0] in ids or key in highlights:
+                add([passage])
+            else:
+                complete.discard(key[0])
+        seen.update(complete)
 
     context = [page for page in initial if page not in seen]
-    if context:
-        await read_pages(context)
+    highlights = _leading_excerpts(dense, initial) if local else ()
+    if context or highlights:
+        await read_pages(context, highlights)
 
     if local or dense:
         evidence[:] = _by_relevance(evidence, catalog, question, "\n".join(previous))
         if dense:
-            by_key = {((p["document_id"], p["page_number"]), p["start_offset"]): p for p in evidence}
+            by_key = {_excerpt_key(p): p for p in evidence}
             ranking = semantic.merged([k for k in dense if k in by_key], list(by_key), len(by_key))
             evidence[:] = [by_key[k] for k in ranking]
         for i, passage in enumerate(evidence, 1):
             passage["citation_id"] = i
-    unread = {f"t{i}": key for i, key in enumerate(catalog.pages, 1) if key not in seen}
-    directory = {tag: [p.section for p in catalog.pages[key]] for tag, key in unread.items()}
+    unread = {f"t{i}": key for i, key in enumerate(catalog.pages, 1) if key in pages and key not in seen}
+    directory = {tag: [p.section for p in pages[key]] for tag, key in unread.items()}
     # Keep the dialogue, even when the full list of unread headings would crowd
     # it out. In that case a gap can still trigger an independent index lookup.
     # For the smaller local model, separate reading from directory search.
@@ -440,6 +523,12 @@ async def answer(question: str, *, catalog: Catalog, messages: list, config: Mod
     draft = await decide(LOOKUP if inline else "", inline)
     if draft.get("outcome") == "lookup" and not inline:
         raise policy.invalid()
+    if knowledge:
+        # The resolver handled the full request. The reader sees only
+        # the separable question and cannot cancel the medication notice.
+        draft["boundary"] = reader.combine_actions(draft.get("boundary", "none"), "medicine")
+    if resolved_action in ("diagnosis", "both") and draft.get("boundary", "none") in (*policy.NOTICES, "none"):
+        draft["boundary"] = reader.combine_actions(draft.get("boundary", "none"), resolved_action)
     # Keep a user-named condition or test through a subsequent lookup.
     # The local model may leave subject blank or invent a more specific
     # term. Only accept a name that actually appeared in the question.
@@ -448,34 +537,54 @@ async def answer(question: str, *, catalog: Catalog, messages: list, config: Mod
     requested = name or (search_subject if draft.get("outcome") in ("answered", "partial") else "")
     if name:
         draft["subject"] = name
+    pending_review = None
     if local and calls < 3 and draft.get("outcome") != "urgent":
         category = draft.get("boundary", "none")
         malformed = category not in (*policy.NOTICES, "none")
-        check_mixture = (draft.get("outcome") in ("answered", "partial")
-                         and (malformed or category in ("medicine", "both")))
-        if malformed or check_mixture or policy.check_action(draft, question):
-            intent = await decide(reader.MEDICINE if check_mixture else CHECK_INTENT)
-            action = intent.get("action")
-            if malformed and action not in ("medicine", "diagnosis", "both", "none"):
-                raise policy.invalid()
+        selected = draft.get("outcome") in ("answered", "partial")
+        action = policy.boundary_for(draft, question) if not malformed else None
+        medicine = action in ("medicine", "both")
+        if medicine and personal_only:
+            return policy.plain("out_of_scope", policy.NOTICES[action]), evidence
+        # For a compound request with an established boundary and one
+        # call left, the editor can check the independent knowledge
+        # question and narrow the claims. It cannot cancel the boundary.
+        if calls == 2 and medicine and selected and "points" in draft and len(reader.clauses(question)) > 1:
+            pending_review = _review_targets(draft, evidence, question, history, local=True, requested=requested)
+        check_medicine = (malformed or (selected and medicine and not pending_review)
+                          or policy.check_action(draft, question))
+        # The reader can turn "Could this be my illness?" into a general
+        # question after seeing a relevant article. Check the original request
+        # separately if there is still room to review the proposed sentences.
+        if check_medicine or (calls == 1 and action == "none" and policy.check_assessment(draft, question)):
+            intent = await decide(reader.MEDICINE)
+            action, medicine_only = reader.clause_intent(intent, question)
             if malformed:
+                if action is None:
+                    raise policy.invalid()
                 draft["boundary"] = action
-            elif action in ("medicine", "both"):
-                draft["boundary"] = reader.combine_actions(category, intent)
-            if check_mixture and reader.medication_only(intent, question):
+            elif (check_medicine and action in ("medicine", "both")) or (
+                    not check_medicine and action in ("diagnosis", "both")):
+                draft["boundary"] = reader.combine_actions(category, action)
+            if check_medicine and medicine_only:
                 # No separate knowledge request. Show the boundary directly.
                 notice = policy.NOTICES[policy.boundary_for(draft, question)]
                 return policy.plain("out_of_scope", notice), evidence
     # When the first prompt could not fit the directory, reviewing the same
     # excerpts cannot fill a gap. Search for that part of the question first.
     was_partial = draft.get("outcome") == "partial"
-    gap_hint = local and not draft.get("summary") and _missing_topic(draft, evidence, catalog, question)
-    if local and calls < 3 and directory:
-        extra = reader.additional_pages(draft, question, evidence, unread, catalog)
+    gap_hint = (local and "points" not in draft and not draft.get("summary")
+                and _missing_topic(draft, evidence, catalog, question))
+    # A local follow-up already spent a call resolving the conversation.
+    # Reserve the last call for verifying the selected sources. A fresh
+    # lookup here could introduce unrelated advice without that check.
+    if local and calls == 1 and directory:
+        extra = reader.additional_pages(draft, question, evidence, unread, catalog, dense=dense, pages=pages)
         if extra and policy.boundary_for(draft, question) == "none":
             draft = {"outcome": "lookup", "topics": extra}
+    unresolved = was_partial and not inline and (not local or draft.get("gap") == question)
     if (directory and calls == 1
-            and (draft.get("outcome") == "insufficient_evidence" or gap_hint or (was_partial and not inline)
+            and (draft.get("outcome") == "insufficient_evidence" or gap_hint or unresolved
                  or (local and draft.get("outcome") == "needs_clarification" and not draft.get("clarification")))
             and draft.get("outcome") != "lookup"
             and policy.boundary_for(draft, question) == "none"):
@@ -493,7 +602,7 @@ async def answer(question: str, *, catalog: Catalog, messages: list, config: Mod
         if not chosen:
             raise policy.invalid()
         await read_pages([unread[tag] for tag in chosen])
-        response = await decide("已补读。优先检查新增资料，选择直接回答本轮问题的原句。" if local else
+        response = await decide("已补读。把新增和原有资料一起看。逐项选句，新增资料没有填补缺口时，仍应回答已经有依据的部分。" if local else
                                 "补读已完成。先读原问，用户点名要了解的对象写进 subject，没有对应资料就返回 insufficient_evidence。不要推断病因。资料与用户点名的疾病或检查不是同一个对象时不能套用。逐句看小标题和上下文，删除讲其他事物的句子。第一句先给针对本轮疑问的具体结论或做法，再给必要的解释。只选主题相关的背景仍属于缺证。")
         if response.get("outcome") == "lookup":
             return {"outcome": "insufficient_evidence"}
@@ -536,18 +645,52 @@ async def answer(question: str, *, catalog: Catalog, messages: list, config: Mod
             boundary = policy.boundary_for(draft, question)
         # A valid number after a repair can still refer to an unrelated sentence.
         if not reviewed and calls < 3:
-            targets = _review_targets(draft, evidence, question, history, verify_lead=local)
+            targets = pending_review or _review_targets(
+                draft, evidence, question, history, local=local, requested=requested,
+            )
             if targets:
                 reviewed = True
+                instruction = REVIEW
                 if local:
                     claims = policy.selected_claims(draft.get("select"), evidence)
+                    covered = policy.covers_subject(draft, claims, evidence, requested)
                     repeated = last_answer and all(c["text"] in last_answer for c in claims)
-                    if not repeated and policy.covers_subject(draft, claims, evidence, requested):
+                    if covered and (not repeated or "points" in draft):
+                        if "points" in draft and len(targets) < 12:
+                            options = policy.sentence_options(evidence)
+                            if earlier:
+                                joint = reader.joint_mention(options, question, earlier[-1])
+                                if joint and joint not in targets:
+                                    targets.append(joint)
+                            if len(targets) < 12:
+                                detail = reader.uncovered_detail(options, knowledge or question, targets)
+                                if detail:
+                                    targets.append(detail)
                         decision = await decide(reader.CHECK, candidates=targets)
-                        boundary = reader.combine_actions(boundary, decision)
+                        boundary = reader.combine_actions(boundary, decision.get("action"))
+                        # A second reading may identify a term the first left blank.
+                        # Use it only to require support, never to change the question.
+                        if not requested and not search_subject:
+                            requested = policy.queried_name(draft, question, target=decision.get("target"))
                         draft = reader.reviewed(draft, decision, targets)
+                        if draft["outcome"] != "answered" and not draft.get("gap"):
+                            draft["gap"] = policy.gap_label(decision.get("missing"), question)
+                        if draft["select"]:
+                            kept = policy.selected_claims(draft["select"], evidence)
+                            missing = policy.unverified_topic(decision, question, prior, kept)
+                            if not missing and boundary == "none":
+                                missing = reader.missing_focus(
+                                    question, keywords, draft.get("need"), decision.get("target"), kept,
+                                )
+                            if missing:
+                                draft = {"outcome": "insufficient_evidence", "gap": missing}
                         continue
-                instruction = ("请独立复核，删掉只提供背景、缺少条件、答非所问的句子，重新选取能直接回答本轮问题的依据。" if local else REVIEW)
+                    instruction = "请独立复核，删掉只提供背景、缺少条件、答非所问的句子，重新选取能直接回答本轮问题的依据。"
+                    if not covered and requested:
+                        matches = policy.name_matches(policy.sentence_options(evidence), requested)
+                        if matches:
+                            targets = matches
+                            instruction = reader.MATCH_SUBJECT
                 instruction += "\n待复核的候选句为 " + "、".join(targets) + "。"
                 draft = await reselect(instruction, targets if local else ())
                 continue
@@ -557,7 +700,10 @@ async def answer(question: str, *, catalog: Catalog, messages: list, config: Mod
             # the named object just because a search came up short.
             label = draft.get("subject")
             required = requested or ("" if isinstance(label, str) and label.strip() else search_subject)
-            return policy.present(draft, evidence, boundary, question, last_answer, requested=required), evidence
+            excluded = policy.outside_context(evidence, catalog.mention_limits, question, prior)
+            result = policy.present(draft, evidence, boundary, question, last_answer,
+                                    requested=required, excluded=excluded)
+            return result, evidence
         except ServiceError:
             if calls == 1 and (tags := _selected_headings(draft, inline)):
                 draft = await supplement({"topics": tags})
